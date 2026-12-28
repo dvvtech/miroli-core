@@ -9,7 +9,7 @@ import {
   type ServerToClientEvents,
   type SocketData,
 } from "@miroli/shared";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from "fastify";
 import { Server } from "socket.io";
 import packageJson from "../package.json" with { type: "json" };
 import {
@@ -55,40 +55,42 @@ const ACTION_ERRORS = {
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const version = options.version ?? packageJson.version;
-  const app = Fastify({ logger: options.logger ?? true });
+  const app = Fastify({
+    // Fastify logs incoming requests before the handler can reject query parameters.
+    logger:
+      options.logger === false
+        ? false
+        : {
+            serializers: {
+              req: (request: FastifyRequest) => ({
+                method: request.method,
+                url: request.url.split("?", 1)[0] ?? "",
+              }),
+            },
+          },
+  });
   const configurationManager =
     options.configurationManager ??
     new ConfigurationManager(new ConfigurationStorage(options.dataDir ?? resolveDataDir()));
 
-  // Raw string bodies: the retry route validates media type and JSON itself
-  // so malformed input yields fixed codes without parser diagnostics.
-  app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => {
-    done(null, body);
-  });
-  app.addContentTypeParser("*", { parseAs: "string" }, (_request, body, done) => {
-    done(null, body);
-  });
-
   // Configuration routes never leak exception text, stacks or file data.
-  app.setErrorHandler((error, request, reply) => {
-    if (request.url.startsWith("/api/v1/configuration")) {
-      reply.header("Cache-Control", "no-store");
-      const rawStatus =
-        typeof error === "object" && error !== null && "statusCode" in error
-          ? (error as { statusCode: unknown }).statusCode
-          : undefined;
-      const status = typeof rawStatus === "number" ? rawStatus : 500;
-      app.log.warn({ statusCode: status }, "configuration request failed");
-      const kind =
-        status === 403
-          ? ACTION_ERRORS.forbidden
-          : status === 415
-            ? ACTION_ERRORS.unsupportedMediaType
-            : ACTION_ERRORS.invalidBody;
-      return reply.status(status === 500 ? 400 : status).send({ code: kind.code });
+  const configurationError: NonNullable<Parameters<typeof app.setErrorHandler>[0]> = (
+    error,
+    _request,
+    reply,
+  ) => {
+    reply.header("Cache-Control", "no-store");
+    const status =
+      typeof error === "object" && error !== null && "statusCode" in error
+        ? error.statusCode
+        : undefined;
+    if (typeof status === "number" && status >= 400 && status < 500) {
+      const kind = status === 415 ? ACTION_ERRORS.unsupportedMediaType : ACTION_ERRORS.invalidBody;
+      return reply.status(status).send({ code: kind.code });
     }
-    return reply.send(error);
-  });
+    app.log.warn({ statusCode: 500 }, "configuration request failed");
+    return reply.status(500).send({ code: "configuration-error" });
+  };
 
   let retryInProgress = false;
   let activeRetry: Promise<void> | undefined;
@@ -97,21 +99,34 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     return { status: "ok", version };
   });
 
-  app.get("/api/v1/configuration/status", async (_request, reply) => {
-    reply.header("Cache-Control", "no-store");
-    return toConfigurationStatusResponse(configurationManager.getSnapshot());
-  });
+  app.get(
+    "/api/v1/configuration/status",
+    { errorHandler: configurationError },
+    async (_request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      return toConfigurationStatusResponse(configurationManager.getSnapshot());
+    },
+  );
 
-  app.post("/api/v1/configuration/retry", async (request, reply) => {
+  const retryOptions = {
+    errorHandler: configurationError,
+    // Check access and media type before the default Fastify JSON parser runs.
+    onRequest: async (request: FastifyRequest, reply: FastifyReply) => {
+      reply.header("Cache-Control", "no-store");
+      if (request.headers["x-miroli-action"] !== "retry")
+        return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
+      const mediaType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json")
+        return reply.code(415).send({ code: ACTION_ERRORS.unsupportedMediaType.code });
+    },
+  };
+  app.post("/api/v1/configuration/retry", retryOptions, async (request, reply) => {
     const fail = (kind: (typeof ACTION_ERRORS)[keyof typeof ACTION_ERRORS]) => {
       reply.header("Cache-Control", "no-store");
       return reply.status(kind.status).send({ code: kind.code });
     };
     // All checks below run synchronously until the busy flag is set, so a
     // concurrent retry observes it immediately.
-    if (request.headers["x-miroli-action"] !== "retry") return fail(ACTION_ERRORS.forbidden);
-    const mediaType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
-    if (mediaType !== "application/json") return fail(ACTION_ERRORS.unsupportedMediaType);
     if (
       request.query !== null &&
       typeof request.query === "object" &&
@@ -119,12 +134,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     ) {
       return fail(ACTION_ERRORS.invalidBody);
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(typeof request.body === "string" ? request.body : "");
-    } catch {
-      return fail(ACTION_ERRORS.invalidBody);
-    }
+    const parsed = request.body;
     if (
       typeof parsed !== "object" ||
       parsed === null ||

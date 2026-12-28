@@ -24,6 +24,7 @@ const retrying = ref(false);
 // Sequence guard: only the newest status/retry request may update the block,
 // so a slow earlier GET cannot overwrite a fresher POST result.
 let configSeq = 0;
+let refreshAfterRetry = false;
 
 let socket: Socket<ServerToClientEvents, ClientToServerEvents> | undefined;
 
@@ -63,6 +64,13 @@ async function loadConfigStatus(): Promise<void> {
 }
 
 async function refreshAll(): Promise<void> {
+  // A reconnect can happen before the POST has finished updating the server.
+  // Wait for that POST before issuing another status GET.
+  if (retrying.value) {
+    refreshAfterRetry = true;
+    await loadHealth();
+    return;
+  }
   await Promise.all([loadHealth(), loadConfigStatus()]);
 }
 
@@ -104,6 +112,10 @@ async function retryConfig(): Promise<void> {
       "Не удалось выполнить повторную загрузку. Обновите состояние, чтобы проверить результат.";
   } finally {
     retrying.value = false;
+    if (refreshAfterRetry) {
+      refreshAfterRetry = false;
+      void loadConfigStatus();
+    }
   }
 }
 
@@ -192,27 +204,31 @@ function recoveryMessage(code: string): string {
 function warningMessage(code: string): string {
   switch (code) {
     case "backup-damaged":
-      return "Резервная копия повреждена; основные настройки доступны.";
+      return "Резервная копия повреждена. Основные настройки доступны.";
     case "backup-unverifiable":
-      return "Резервную копию не удалось проверить; основные настройки доступны.";
+      return "Резервную копию не удалось проверить. Основные настройки доступны.";
     case "backup-unsupported-version":
-      return "Резервная копия сохранена в более новой версии; основные настройки доступны.";
+      return "Резервная копия сохранена в более новой версии. Проверьте версию Miroli.";
     case "backup-symlink":
-      return "Резервная копия недоступна по ссылке; основные настройки доступны.";
+      return "Резервная копия недоступна по ссылке. Основные настройки доступны.";
     case "backup-not-regular-file":
-      return "Резервная копия не является обычным файлом; основные настройки доступны.";
+      return "Резервная копия не является обычным файлом. Основные настройки доступны.";
     case "backup-unavailable":
-      return "Резервная копия недоступна; основные настройки доступны.";
+      return "Резервная копия недоступна. Основные настройки доступны.";
     case "interrupted-write-remnants":
-      return "Обнаружены остатки прерванной записи; основные настройки доступны.";
+      return "Обнаружены остатки прерванной записи. Основные настройки доступны.";
     default:
-      return "Есть предупреждение о конфигурации; основные настройки доступны.";
+      return "Есть предупреждение о конфигурации. Основные настройки доступны.";
   }
 }
 
 const readyStatus = computed(() =>
   configStatus.value?.status === "ready" ? configStatus.value : null,
 );
+const notices = computed(() => {
+  const ready = readyStatus.value;
+  return ready ? [...new Set([...ready.warnings, ...ready.writeObstacles])] : [];
+});
 const recoveryStatus = computed(() =>
   configStatus.value?.status === "recovery" ? configStatus.value : null,
 );
@@ -249,14 +265,11 @@ const recoveryStatus = computed(() =>
           <span>Ревизия:</span>
           <span>{{ readyStatus.revision }}</span>
         </p>
-        <p v-for="code in readyStatus.warnings" :key="`w-${code}`" class="hint">
+        <p v-for="code in notices" :key="`w-${code}`" class="hint">
           {{ warningMessage(code) }}
         </p>
         <p v-if="readyStatus.writeObstacles.length > 0" class="error">
           Настройки загружены, сохранение заблокировано.
-        </p>
-        <p v-for="code in readyStatus.writeObstacles" :key="`o-${code}`" class="hint">
-          {{ warningMessage(code) }}
         </p>
       </template>
       <p v-else-if="recoveryStatus" class="error">

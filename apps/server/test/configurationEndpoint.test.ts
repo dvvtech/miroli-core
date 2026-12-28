@@ -675,3 +675,36 @@ describe("API boundaries and confidentiality", () => {
     expect(recovery.body).not.toContain("revision");
   });
 });
+
+describe("MC-002E-R1", () => {
+  it("preserves normal JSON parsing outside the configuration endpoints", async () => {
+    const { manager } = makeManager(await makeRoot());
+    const instance = await appWithManager(manager);
+    instance.app.post("/test/json", async (request) => ({ parsed: request.body }));
+    const response = await instance.app.inject({
+      method: "POST",
+      url: "/test/json",
+      payload: { count: 1 },
+    });
+    expect(response.json()).toEqual({ parsed: { count: 1 } });
+    const unsupported = await instance.app.inject({
+      method: "POST",
+      url: "/test/json",
+      headers: { "content-type": "application/x-test" },
+      payload: "{}",
+    });
+    expect(unsupported.statusCode).toBe(415);
+  });
+
+  it("does not report unexpected server errors as invalid client input", async () => {
+    const { manager } = makeManager(await makeRoot());
+    const instance = await appWithManager(manager);
+    vi.spyOn(manager, "getSnapshot").mockImplementationOnce(() => {
+      throw new Error("SECRET");
+    });
+    const response = await getStatus(instance);
+    expect(response.statusCode).toBe(500);
+    expect(response.headers["cache-control"]).toBe("no-store");
+    expect(response.json()).toEqual({ code: "configuration-error" });
+  });
+});

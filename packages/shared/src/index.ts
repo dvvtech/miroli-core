@@ -52,6 +52,7 @@ export type ConfigurationStatusResponse = ConfigurationStatusReady | Configurati
 
 export interface ConfigurationActionErrorResponse {
   code:
+    | "configuration-error"
     | "forbidden"
     | "unsupported-media-type"
     | "invalid-body"
