@@ -1,0 +1,68 @@
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  color: #fff;
+  font-family:
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    sans-serif;
+}
+
+#app {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5rem;
+  text-align: center;
+}
+
+#title {
+  margin: 0;
+  font-size: clamp(2.5rem, 8vw, 5rem);
+  font-weight: 300;
+  letter-spacing: 0.08em;
+}
+
+#test-message {
+  margin: 0;
+  font-size: clamp(1.25rem, 4vw, 2.25rem);
+}
+
+#connection-status {
+  position: fixed;
+  left: 1rem;
+  bottom: 1rem;
+  margin: 0;
+  font-size: 0.9rem;
+  color: #999;
+}
+
+#connection-status::before {
+  content: "";
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  margin-right: 0.5rem;
+  border-radius: 50%;
+  background: #888;
+}
+
+#connection-status[data-state="connected"]::before {
+  background: #4caf50;
+}
+
+#connection-status[data-state="disconnected"]::before {
+  background: #f44336;
+}
