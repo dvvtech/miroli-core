@@ -15,6 +15,7 @@ export {
   defaultConfigurationFileSystem,
   PRIMARY_FILE_NAME,
   resolveDataDir,
+  syncAndClosePreservingError,
   type ConfigurationFileRole,
   type ConfigurationFileSystem,
   type ConfigurationReadResult,

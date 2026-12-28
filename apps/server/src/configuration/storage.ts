@@ -105,6 +105,31 @@ function toEntryInfo(stats: {
   };
 }
 
+/**
+ * Syncs a handle and closes it, preserving the primary error: if sync()
+ * fails, close() is best-effort and the sync error wins; if sync()
+ * succeeds, a close() error is reported.
+ */
+export async function syncAndClosePreservingError(handle: {
+  sync(): Promise<void>;
+  close(): Promise<void>;
+}): Promise<void> {
+  let syncError: unknown;
+  let syncFailed = false;
+  try {
+    await handle.sync();
+  } catch (error) {
+    syncFailed = true;
+    syncError = error;
+  }
+  try {
+    await handle.close();
+  } catch (closeError) {
+    if (!syncFailed) throw closeError;
+  }
+  if (syncFailed) throw syncError;
+}
+
 export const defaultConfigurationFileSystem: ConfigurationFileSystem = {
   async mkdir(path: string): Promise<void> {
     await nodeFs.mkdir(path, { recursive: true });
@@ -133,11 +158,7 @@ export const defaultConfigurationFileSystem: ConfigurationFileSystem = {
     // are durable.
     if (process.platform === "win32") return;
     const handle = await nodeFs.open(path, "r");
-    try {
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    await syncAndClosePreservingError(handle);
   },
 };
 
@@ -252,43 +273,53 @@ export class ConfigurationStorage {
   }
 
   createInitial(candidate: unknown): Promise<ConfigurationWriteResult> {
-    if (this.#writeBusy) return Promise.resolve({ status: "busy" });
-    this.#writeBusy = true;
-    // Synchronous validated snapshot before the first async pause: later
-    // mutation of the caller's object cannot affect the written bytes.
-    const snapshot = parseConfiguration(candidate);
-    if (!snapshot.success) {
-      this.#writeBusy = false;
-      return Promise.resolve({
-        status: "not-committed",
-        stage: "validate",
-        role: "primary",
-        message: "Candidate configuration is invalid",
-        issues: snapshot.issues,
-      });
-    }
-    return this.#createInitial(snapshot.value).finally(() => {
-      this.#writeBusy = false;
-    });
+    return this.#runWrite(candidate, (snapshot) => this.#createInitial(snapshot));
   }
 
   replace(candidate: unknown): Promise<ConfigurationWriteResult> {
-    if (this.#writeBusy) return Promise.resolve({ status: "busy" });
+    return this.#runWrite(candidate, (snapshot) => this.#replace(snapshot));
+  }
+
+  /**
+   * Single write gate for both operations: busy check first, then the lock,
+   * then synchronous validation snapshot (before the first async pause, so
+   * later mutation of the caller's object cannot affect written bytes) and
+   * the async operation — all inside one try/finally that always releases
+   * the lock. A validator that throws (e.g. a throwing getter on the input)
+   * becomes a not-committed `validate` result without leaking the thrown
+   * value's text.
+   */
+  async #runWrite(
+    candidate: unknown,
+    operation: (snapshot: MiroliConfiguration) => Promise<ConfigurationWriteResult>,
+  ): Promise<ConfigurationWriteResult> {
+    if (this.#writeBusy) return { status: "busy" };
     this.#writeBusy = true;
-    const snapshot = parseConfiguration(candidate);
-    if (!snapshot.success) {
+    try {
+      let snapshot: ReturnType<typeof parseConfiguration>;
+      try {
+        snapshot = parseConfiguration(candidate);
+      } catch {
+        return {
+          status: "not-committed",
+          stage: "validate",
+          role: "primary",
+          message: "Candidate configuration could not be validated",
+        };
+      }
+      if (!snapshot.success) {
+        return {
+          status: "not-committed",
+          stage: "validate",
+          role: "primary",
+          message: "Candidate configuration is invalid",
+          issues: snapshot.issues,
+        };
+      }
+      return await operation(snapshot.value);
+    } finally {
       this.#writeBusy = false;
-      return Promise.resolve({
-        status: "not-committed",
-        stage: "validate",
-        role: "primary",
-        message: "Candidate configuration is invalid",
-        issues: snapshot.issues,
-      });
     }
-    return this.#replace(snapshot.value).finally(() => {
-      this.#writeBusy = false;
-    });
   }
 
   async #read(role: ConfigurationFileRole): Promise<RawRead> {

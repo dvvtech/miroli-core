@@ -11,6 +11,7 @@ import {
   defaultConfigurationFileSystem,
   PRIMARY_FILE_NAME,
   resolveDataDir,
+  syncAndClosePreservingError,
   type ConfigurationFileSystem,
   type ConfigurationReadResult,
   type ConfigurationWriteResult,
@@ -117,50 +118,58 @@ function faultFileSystem(points: readonly string[]): {
     gates.set(name, { promise, resolve: resolveFn, enteredPromise, enteredResolve });
   };
   makeGate("backup-rename");
-  const has = (point: string): boolean => points.includes(point);
+  // One-shot faults: each named failure fires once, so a retry on the same
+  // storage instance can succeed. Callers must check their path/flag
+  // condition BEFORE has() so unrelated calls do not consume the fault.
+  const pending = new Set(points);
+  const has = (point: string): boolean => {
+    if (!pending.has(point)) return false;
+    pending.delete(point);
+    return true;
+  };
 
   const fileSystem: ConfigurationFileSystem = {
     ...real,
     open: async (path, flags, mode) => {
       const isPrimaryTemp = path.includes(".tmp-primary");
       const isBackupTemp = path.includes(".tmp-backup");
-      if (has("temp-name-conflict") && isPrimaryTemp) {
+      if (isPrimaryTemp && has("temp-name-conflict")) {
         conflictPath = path;
         await writeFile(path, "foreign-content", "utf8");
         const error = new Error("injected name conflict") as Error & { code: string };
         error.code = "EEXIST";
         throw error;
       }
-      if (has("create-primary-temp") && isPrimaryTemp) throw ioError();
-      if (has("create-backup-temp") && isBackupTemp) throw ioError();
+      if (isPrimaryTemp && has("create-primary-temp")) throw ioError();
+      if (isBackupTemp && has("create-backup-temp")) throw ioError();
       const handle = await real.open(path, flags, mode);
       return {
         writeFile: async (data) => {
-          if (has("write-primary-temp") && isPrimaryTemp) throw ioError();
-          if (has("write-backup-temp") && isBackupTemp) throw ioError();
+          if (isPrimaryTemp && has("write-primary-temp")) throw ioError();
+          if (isBackupTemp && has("write-backup-temp")) throw ioError();
           await handle.writeFile(data);
         },
         sync: async () => {
-          if (has("sync-primary-temp") && isPrimaryTemp) throw ioError();
-          if (has("sync-backup-temp") && isBackupTemp) throw ioError();
+          if (isPrimaryTemp && has("sync-primary-temp")) throw ioError();
+          if (isBackupTemp && has("sync-backup-temp")) throw ioError();
           await handle.sync();
         },
         close: async () => {
           const shouldFail =
-            (has("close-primary-temp") && isPrimaryTemp) ||
-            (has("close-backup-temp") && isBackupTemp);
+            (isPrimaryTemp && has("close-primary-temp")) ||
+            (isBackupTemp && has("close-backup-temp"));
           await handle.close();
           if (shouldFail) throw ioError();
         },
       };
     },
     readFile: async (path) => {
-      if (has("read-backup") && path.endsWith(BACKUP_FILE_NAME)) throw ioError();
+      if (path.endsWith(BACKUP_FILE_NAME) && has("read-backup")) throw ioError();
       return real.readFile(path);
     },
     rename: async (from, to) => {
-      if (has("publish-backup") && from.includes(".tmp-backup")) throw ioError();
-      if (has("gate-backup-rename") && from.includes(".tmp-backup")) {
+      if (from.includes(".tmp-backup") && has("publish-backup")) throw ioError();
+      if (from.includes(".tmp-backup") && has("gate-backup-rename")) {
         const gate = gates.get("backup-rename");
         gate?.enteredResolve();
         await gate?.promise;
@@ -174,16 +183,16 @@ function faultFileSystem(points: readonly string[]): {
         primaryPublished = true;
         events.push("rename-primary");
       }
-      if (has("rename-primary-after") && to.endsWith(PRIMARY_FILE_NAME)) throw ioError();
+      if (to.endsWith(PRIMARY_FILE_NAME) && has("rename-primary-after")) throw ioError();
     },
     syncDirectory: async (path) => {
       events.push("sync-directory");
-      if (has("sync-dir-after-backup") && backupPublished && !primaryPublished) throw ioError();
-      if (has("sync-dir-after-primary") && primaryPublished) throw ioError();
+      if (backupPublished && !primaryPublished && has("sync-dir-after-backup")) throw ioError();
+      if (primaryPublished && has("sync-dir-after-primary")) throw ioError();
       await real.syncDirectory(path);
     },
     rm: async (path) => {
-      if (has("cleanup") && path.includes(".tmp-")) throw ioError();
+      if (path.includes(".tmp-") && has("cleanup")) throw ioError();
       await real.rm(path);
     },
   };
@@ -497,7 +506,7 @@ describe("replace sequences", () => {
     expect(await readFile(join(dir, BACKUP_FILE_NAME))).toEqual(primaryBefore);
   });
 
-  it("refuses when the backup is a symlink or cannot be verified, target untouched", async () => {
+  it("refuses when the backup is a symlink or cannot be verified, target untouched", async (ctx) => {
     const dir = await makeDir();
     await seedThroughB(dir);
     const target = join(dir, "target.txt");
@@ -505,8 +514,12 @@ describe("replace sequences", () => {
     try {
       await rm(join(dir, BACKUP_FILE_NAME));
       await symlink(target, join(dir, BACKUP_FILE_NAME), "file");
-    } catch {
-      return; // Symlink creation unavailable on this OS/account: covered on Linux CI.
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === "EPERM" || code === "EACCES" || code === "ENOSYS" || code === "EOPNOTSUPP") {
+        ctx.skip(); // Symlinks unavailable for this account/OS (e.g. Windows without privilege).
+      }
+      throw error;
     }
     const primaryBefore = await readFile(join(dir, PRIMARY_FILE_NAME));
     const result = await storageIn(dir).replace(config(3));
@@ -649,14 +662,16 @@ describe("replace failure injection (main=B, backup=A before each attempt)", () 
     await seedThroughB(dir);
     await writeFile(join(dir, "keep.me"), "keep", "utf8");
     const { fileSystem } = faultFileSystem(["sync-primary-temp"]);
-    expect(await storageIn(dir, fileSystem).replace(config(3))).toMatchObject({
+    const storage = storageIn(dir, fileSystem);
+    expect(await storage.replace(config(3))).toMatchObject({
       status: "not-committed",
     });
     const entries = await readdir(dir);
     expect(entries.filter((e) => e.includes(".tmp-"))).toEqual([]);
     expect(await readFile(join(dir, "keep.me"), "utf8")).toBe("keep");
 
-    expect(await storageIn(dir).replace(config(3))).toMatchObject({ status: "saved" });
+    // Same instance: the one-shot fault is consumed, the lock was released.
+    expect(await storage.replace(config(3))).toMatchObject({ status: "saved" });
     await expectPair(dir, 3, 2);
   });
 });
@@ -679,7 +694,132 @@ describe("write lock", () => {
     expect(await first).toMatchObject({ status: "saved" });
     await expectPair(dir, 3, 2);
 
-    expect(await storageIn(dir).replace(config(4))).toMatchObject({ status: "saved" });
+    // Same gated instance: lock released after the successful write.
+    expect(await storage.replace(config(4))).toMatchObject({ status: "saved" });
     await expectPair(dir, 4, 3);
+  });
+});
+
+// MC-002B-R1 regression tests.
+
+function throwingCandidate(): unknown {
+  const candidate: Record<string, unknown> = {
+    ...(config(2) as unknown as Record<string, unknown>),
+  };
+  Object.defineProperty(candidate, "revision", {
+    enumerable: true,
+    get(): unknown {
+      throw new Error("getter-secret-boom");
+    },
+  });
+  return candidate;
+}
+
+describe("MC-002B-R1 F1: write lock released when validation throws", () => {
+  it("createInitial: throwing getter -> not-committed validate, no files, lock released", async () => {
+    const dir = join(await makeDir(), "data");
+    const storage = storageIn(dir);
+    const result: ConfigurationWriteResult = await storage.createInitial(throwingCandidate());
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(JSON.stringify(result)).not.toContain("getter-secret-boom");
+    expect(await pathExists(dir)).toBe(false);
+
+    expect(await storage.createInitial(config(1))).toMatchObject({ status: "saved" });
+    await expectPair(dir, 1, null);
+  });
+
+  it("replace: throwing getter -> not-committed validate, files unchanged, lock released", async () => {
+    const dir = await makeDir();
+    await seedThroughB(dir);
+    const primaryBefore = await readFile(join(dir, PRIMARY_FILE_NAME));
+    const backupBefore = await readFile(join(dir, BACKUP_FILE_NAME));
+    const storage = storageIn(dir);
+
+    const result = await storage.replace(throwingCandidate());
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(JSON.stringify(result)).not.toContain("getter-secret-boom");
+    expect(await readFile(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBefore);
+    expect(await readFile(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
+
+    expect(await storage.replace(config(3))).toMatchObject({ status: "saved" });
+    await expectPair(dir, 3, 2);
+  });
+
+  it("ordinary validation failure also releases the lock on the same instance", async () => {
+    const dir = await makeDir();
+    await seedThroughB(dir);
+    const storage = storageIn(dir);
+    const invalid = config(3) as unknown as Record<string, unknown>;
+    invalid.revision = 0;
+    expect(await storage.replace(invalid)).toMatchObject({
+      status: "not-committed",
+      stage: "validate",
+    });
+    await expectPair(dir, 2, 1);
+    expect(await storage.replace(config(3))).toMatchObject({ status: "saved" });
+    await expectPair(dir, 3, 2);
+  });
+
+  it("commit-uncertain releases the lock after re-reading the actual on-disk state", async () => {
+    const dir = await makeDir();
+    await seedThroughB(dir);
+    const { fileSystem } = faultFileSystem(["sync-dir-after-primary"]);
+    const storage = storageIn(dir, fileSystem);
+
+    expect(await storage.replace(config(3))).toMatchObject({ status: "commit-uncertain" });
+    // Reconciliation before any further write: primary really is C, backup B.
+    await expectPair(dir, 3, 2);
+
+    // Same instance, one-shot fault consumed.
+    expect(await storage.replace(config(4))).toMatchObject({ status: "saved" });
+    await expectPair(dir, 4, 3);
+  });
+});
+
+describe("MC-002B-R1 F2: syncAndClosePreservingError", () => {
+  function codedError(code: string): Error & { code: string } {
+    const error = new Error(code) as Error & { code: string };
+    error.code = code;
+    return error;
+  }
+
+  it("sync EIO + close EBADF keeps the primary EIO and still closes", async () => {
+    let closed = false;
+    await expect(
+      syncAndClosePreservingError({
+        sync: async () => {
+          throw codedError("EIO");
+        },
+        close: async () => {
+          closed = true;
+          throw codedError("EBADF");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EIO" });
+    expect(closed).toBe(true);
+  });
+
+  it("sync ok + close EBADF reports EBADF", async () => {
+    await expect(
+      syncAndClosePreservingError({
+        sync: async () => {},
+        close: async () => {
+          throw codedError("EBADF");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "EBADF" });
+  });
+
+  it("sync ok + close ok resolves and calls both", async () => {
+    const calls: string[] = [];
+    await syncAndClosePreservingError({
+      sync: async () => {
+        calls.push("sync");
+      },
+      close: async () => {
+        calls.push("close");
+      },
+    });
+    expect(calls).toEqual(["sync", "close"]);
   });
 });
