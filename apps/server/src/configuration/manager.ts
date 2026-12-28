@@ -123,13 +123,15 @@ export class ConfigurationManager {
       "allowInitialization" | "createDefaultConfiguration"
     > = {},
   ): Promise<ManagerLoadResult> {
-    const { allowInitialization, createDefaultConfiguration } = options;
-    return this.#enqueue(async (): Promise<ManagerLoadResult> => {
+    // Reserve the position before any option getter can enqueue a save.
+    let captured: typeof options | undefined;
+    const pending = this.#enqueue(async (): Promise<ManagerLoadResult> => {
+      if (!captured) {
+        this.#state = { status: "recovery", code: "load-failed" };
+        return structuredClone(this.#state);
+      }
       try {
-        const result = await loadConfiguration(this.#storage, {
-          allowInitialization,
-          createDefaultConfiguration,
-        });
+        const result = await loadConfiguration(this.#storage, captured);
         if (result.status === "recovery") {
           this.#state = result;
         } else {
@@ -147,6 +149,14 @@ export class ConfigurationManager {
         return structuredClone(this.#state);
       }
     });
+    try {
+      const { allowInitialization, createDefaultConfiguration } = options;
+      captured = { allowInitialization, createDefaultConfiguration };
+    } catch {
+      // The queued operation invalidates the previous generation in order.
+      captured = undefined;
+    }
+    return pending;
   }
 
   subscribe(listener: Listener): () => void {

@@ -121,12 +121,17 @@ function asBoolean(value: unknown, path: string, issues: Issues): boolean | unde
   return value;
 }
 
+// JSON writes -0 as 0. Keep comparisons and recovery diagnostics consistent with disk.
+function normalizeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
 function asFiniteNumber(value: unknown, path: string, issues: Issues): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     issue(issues, "invalid_value", path, "Expected a finite number");
     return undefined;
   }
-  return value;
+  return normalizeZero(value);
 }
 
 function asPositiveSafeInt(value: unknown, path: string, issues: Issues): number | undefined {
@@ -189,7 +194,7 @@ function parseJsonValue(
       issue(issues, "invalid_value", path, "Settings numbers must be finite");
       return undefined;
     }
-    return value;
+    return normalizeZero(value);
   }
   if (Array.isArray(value)) {
     if (ancestors.has(value)) {
@@ -336,7 +341,7 @@ function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout
         "Expected a non-negative safe integer",
       );
     } else {
-      zIndex = raw;
+      zIndex = normalizeZero(raw);
     }
   }
   const locked = hasOwn(obj, "locked")
@@ -589,7 +594,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
         if (typeof raw !== "number" || !ROTATIONS.includes(raw)) {
           issue(issues, "invalid_value", "display.rotation", "Expected one of 0, 90, 180, 270");
         } else {
-          rotation = raw as DisplayRotation;
+          rotation = normalizeZero(raw) as DisplayRotation;
         }
       }
     }
