@@ -4,6 +4,21 @@ export {
   type CreateDefaultConfigurationOptions,
 } from "./createDefault.js";
 export {
+  loadConfiguration,
+  type ConfigurationLoadDiagnostic,
+  type ConfigurationLoadRecovery,
+  type ConfigurationLoadRecoveryCode,
+  type ConfigurationLoadResult,
+  type ConfigurationLoadSource,
+  type ConfigurationLoadReady,
+  type ConfigurationLoadWarningCode,
+  type ConfigurationMigrationFailureReason,
+  type ConfigurationSchemaValidator,
+  type ConfigurationWriteObstacle,
+  type ConfigurationWriteObstacleCode,
+  type LoadConfigurationOptions,
+} from "./loader.js";
+export {
   DEFAULT_WIDGET_STYLE,
   MAX_SETTINGS_DEPTH,
   parseConfiguration,
@@ -18,6 +33,11 @@ export {
   syncAndClosePreservingError,
   type ConfigurationFileRole,
   type ConfigurationFileSystem,
+  type ConfigurationCandidateValidationResult,
+  type ConfigurationCandidateValidator,
+  type ConfigurationDirectoryInspection,
+  type ConfigurationPublishResult,
+  type ConfigurationRawReadResult,
   type ConfigurationReadResult,
   type ConfigurationStorageStage,
   type ConfigurationWriteResult,

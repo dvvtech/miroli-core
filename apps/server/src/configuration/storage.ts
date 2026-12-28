@@ -24,7 +24,11 @@ export type ConfigurationStorageStage =
   | "close-temp"
   | "publish-backup"
   | "publish-primary"
-  | "sync-directory";
+  | "sync-directory"
+  | "create-archive"
+  | "write-archive"
+  | "sync-archive"
+  | "close-archive";
 
 export type ConfigurationReadResult =
   | { status: "ok"; value: MiroliConfiguration }
@@ -65,6 +69,59 @@ export type ConfigurationWriteResult =
       code?: string | undefined;
     };
 
+/**
+ * Raw (unvalidated) classification of one stored file, used by the loader
+ * (MC-002C) to run schema-version migrations before anything is published.
+ * No v1 validation is applied here; `value` is the parsed JSON document.
+ */
+export type ConfigurationRawReadResult =
+  | { status: "ok"; role: ConfigurationFileRole; bytes: Uint8Array; value: unknown }
+  | { status: "missing"; role: ConfigurationFileRole }
+  | { status: "directory-missing"; role: ConfigurationFileRole }
+  | { status: "invalid-utf8"; role: ConfigurationFileRole; bytes: Uint8Array }
+  | { status: "invalid-json"; role: ConfigurationFileRole; bytes: Uint8Array }
+  | {
+      status: "error";
+      role: ConfigurationFileRole;
+      stage: "stat" | "read";
+      reason: "symlink" | "not-regular-file" | "unavailable";
+      code?: string | undefined;
+    };
+
+export type ConfigurationDirectoryInspection =
+  | { status: "missing" }
+  | { status: "ok"; entries: string[] }
+  | { status: "error"; stage: "stat" | "read"; code?: string | undefined };
+
+/** Validates a parsed candidate snapshot; defaults to the v1 validator. */
+export type ConfigurationCandidateValidationResult =
+  | { success: true; value: unknown }
+  | { success: false; issues?: ConfigurationValidationIssue[] | undefined };
+
+export type ConfigurationCandidateValidator = (
+  input: unknown,
+) => ConfigurationCandidateValidationResult;
+
+/** Outcome of the narrow recovery/migration publications (MC-002C). */
+export type ConfigurationPublishResult =
+  | { status: "saved"; value: unknown }
+  | { status: "busy" }
+  | {
+      status: "not-committed";
+      stage: ConfigurationStorageStage;
+      role: ConfigurationFileRole;
+      message: string;
+      code?: string | undefined;
+      issues?: ConfigurationValidationIssue[] | undefined;
+    }
+  | {
+      status: "commit-uncertain";
+      stage: ConfigurationStorageStage;
+      role: ConfigurationFileRole;
+      message: string;
+      code?: string | undefined;
+    };
+
 export interface StorageFileHandle {
   writeFile(data: Uint8Array): Promise<void>;
   sync(): Promise<void>;
@@ -87,6 +144,7 @@ export interface ConfigurationFileSystem {
   stat(path: string): Promise<StorageEntryInfo>;
   lstat(path: string): Promise<StorageEntryInfo>;
   readFile(path: string): Promise<Uint8Array>;
+  readdir(path: string): Promise<string[]>;
   open(path: string, flags: string, mode?: number): Promise<StorageFileHandle>;
   rename(from: string, to: string): Promise<void>;
   rm(path: string): Promise<void>;
@@ -142,6 +200,9 @@ export const defaultConfigurationFileSystem: ConfigurationFileSystem = {
   },
   async readFile(path: string): Promise<Uint8Array> {
     return nodeFs.readFile(path);
+  },
+  async readdir(path: string): Promise<string[]> {
+    return nodeFs.readdir(path);
   },
   async open(path: string, flags: string, mode?: number): Promise<StorageFileHandle> {
     return nodeFs.open(path, flags, mode);
@@ -231,6 +292,18 @@ interface RawRead {
   bytes?: Uint8Array;
 }
 
+type FileBytesOutcome =
+  | { kind: "bytes"; bytes: Uint8Array }
+  | { kind: "missing" }
+  | { kind: "directory-missing" }
+  | {
+      kind: "error";
+      reason: "symlink" | "not-regular-file" | "unavailable";
+      stage: "stat" | "read";
+      code: string | undefined;
+      result: ConfigurationReadResult;
+    };
+
 /**
  * File storage for one configuration document plus its previous validated
  * copy. Single-writer: parallel write calls on one instance are rejected
@@ -280,6 +353,90 @@ export class ConfigurationStorage {
     return this.#runWrite(candidate, (snapshot) => this.#replace(snapshot));
   }
 
+  /** Raw unvalidated read for the loader's migration decisions (MC-002C). */
+  readRawPrimary(): Promise<ConfigurationRawReadResult> {
+    return this.#readRaw("primary");
+  }
+
+  readRawBackup(): Promise<ConfigurationRawReadResult> {
+    return this.#readRaw("backup");
+  }
+
+  /**
+   * Lists the data directory without creating anything. Used by the loader
+   * to confirm the empty-directory precondition for first initialization
+   * and to report remnants of interrupted writes.
+   */
+  async inspectDataDirectory(): Promise<ConfigurationDirectoryInspection> {
+    let info: StorageEntryInfo;
+    try {
+      info = await this.#fs.stat(this.#directory);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return { status: "missing" };
+      const code = errorCode(error);
+      return { status: "error", stage: "stat", ...(code ? { code } : {}) };
+    }
+    if (!info.isDirectory()) {
+      return { status: "error", stage: "stat", code: "ENOTDIR" };
+    }
+    try {
+      return { status: "ok", entries: await this.#fs.readdir(this.#directory) };
+    } catch (error) {
+      const code = errorCode(error);
+      return { status: "error", stage: "read", ...(code ? { code } : {}) };
+    }
+  }
+
+  /**
+   * Restores the primary file from an already-selected backup snapshot
+   * (MC-002C, section 4). Under the shared write lock it re-verifies that
+   * the primary still matches the expected missing/damaged bytes and the
+   * backup is byte-identical to the selection; a damaged primary is first
+   * archived byte-exactly under an exclusive name. The backup file itself
+   * is never touched. `createInitial`/`replace` keep their stricter rules.
+   */
+  restoreFromBackup(input: {
+    candidateBytes: Uint8Array;
+    expectedPrimaryBytes: Uint8Array | null;
+    expectedBackupBytes: Uint8Array;
+    validateCandidate?: ConfigurationCandidateValidator;
+  }): Promise<ConfigurationPublishResult> {
+    const candidateBytes = Uint8Array.from(input.candidateBytes);
+    const expectedPrimaryBytes =
+      input.expectedPrimaryBytes === null ? null : Uint8Array.from(input.expectedPrimaryBytes);
+    const expectedBackupBytes = Uint8Array.from(input.expectedBackupBytes);
+    const validator = input.validateCandidate;
+    return this.#runPublish(() =>
+      this.#restoreFromBackup(candidateBytes, expectedPrimaryBytes, expectedBackupBytes, validator),
+    );
+  }
+
+  /**
+   * Publishes a migrated primary snapshot exactly once (MC-002C, section
+   * 5): the exact previous primary bytes become the backup (per the
+   * MC-002B rules, so a future-schema or otherwise blocked backup refuses
+   * the publication) and the candidate bytes become the primary.
+   */
+  publishMigratedPrimary(input: {
+    candidateBytes: Uint8Array;
+    expectedPrimaryBytes: Uint8Array;
+    targetSchemaVersion: number;
+    validateCandidate?: ConfigurationCandidateValidator;
+  }): Promise<ConfigurationPublishResult> {
+    const candidateBytes = Uint8Array.from(input.candidateBytes);
+    const expectedPrimaryBytes = Uint8Array.from(input.expectedPrimaryBytes);
+    const validator = input.validateCandidate;
+    const targetSchemaVersion = input.targetSchemaVersion;
+    return this.#runPublish(() =>
+      this.#publishMigratedPrimary(
+        candidateBytes,
+        expectedPrimaryBytes,
+        targetSchemaVersion,
+        validator,
+      ),
+    );
+  }
+
   /**
    * Single write gate for both operations: busy check first, then the lock,
    * then synchronous validation snapshot (before the first async pause, so
@@ -322,16 +479,38 @@ export class ConfigurationStorage {
     }
   }
 
-  async #read(role: ConfigurationFileRole): Promise<RawRead> {
+  /**
+   * Reads the exact bytes of one stored file, or classifies why they are
+   * unavailable. Shared by the v1 reads and the raw (unvalidated) reads;
+   * the public error results must stay identical to MC-002B.
+   */
+  /** Shared write gate for the MC-002C narrow publications. */
+  async #runPublish(
+    operation: () => Promise<ConfigurationPublishResult>,
+  ): Promise<ConfigurationPublishResult> {
+    if (this.#writeBusy) return { status: "busy" };
+    this.#writeBusy = true;
+    try {
+      return await operation();
+    } finally {
+      this.#writeBusy = false;
+    }
+  }
+
+  async #readFileBytes(role: ConfigurationFileRole): Promise<FileBytesOutcome> {
     const fs = this.#fs;
     let dirInfo: StorageEntryInfo;
     try {
       dirInfo = await fs.stat(this.#directory);
     } catch (error) {
       if (errorCode(error) === "ENOENT") {
-        return { result: { status: "directory-missing", role } };
+        return { kind: "directory-missing" };
       }
       return {
+        kind: "error",
+        reason: "unavailable",
+        stage: "stat",
+        code: errorCode(error),
         result: {
           status: "error",
           role,
@@ -343,6 +522,10 @@ export class ConfigurationStorage {
     }
     if (!dirInfo.isDirectory()) {
       return {
+        kind: "error",
+        reason: "not-regular-file",
+        stage: "stat",
+        code: "ENOTDIR",
         result: {
           status: "error",
           role,
@@ -359,9 +542,13 @@ export class ConfigurationStorage {
       info = await fs.lstat(path);
     } catch (error) {
       if (errorCode(error) === "ENOENT") {
-        return { result: { status: "missing", role } };
+        return { kind: "missing" };
       }
       return {
+        kind: "error",
+        reason: "unavailable",
+        stage: "stat",
+        code: errorCode(error),
         result: {
           status: "error",
           role,
@@ -373,6 +560,10 @@ export class ConfigurationStorage {
     }
     if (info.isSymbolicLink()) {
       return {
+        kind: "error",
+        reason: "symlink",
+        stage: "stat",
+        code: "ELOOP",
         result: {
           status: "error",
           role,
@@ -384,6 +575,10 @@ export class ConfigurationStorage {
     }
     if (info.isDirectory()) {
       return {
+        kind: "error",
+        reason: "not-regular-file",
+        stage: "stat",
+        code: "EISDIR",
         result: {
           status: "error",
           role,
@@ -395,6 +590,10 @@ export class ConfigurationStorage {
     }
     if (!info.isFile()) {
       return {
+        kind: "error",
+        reason: "not-regular-file",
+        stage: "stat",
+        code: undefined,
         result: {
           status: "error",
           role,
@@ -409,6 +608,10 @@ export class ConfigurationStorage {
       bytes = await fs.readFile(path);
     } catch (error) {
       return {
+        kind: "error",
+        reason: "unavailable",
+        stage: "read",
+        code: errorCode(error),
         result: {
           status: "error",
           role,
@@ -418,6 +621,46 @@ export class ConfigurationStorage {
         },
       };
     }
+    return { kind: "bytes", bytes };
+  }
+
+  async #readRaw(role: ConfigurationFileRole): Promise<ConfigurationRawReadResult> {
+    const outcome = await this.#readFileBytes(role);
+    if (outcome.kind === "missing") return { status: "missing", role };
+    if (outcome.kind === "directory-missing") return { status: "directory-missing", role };
+    if (outcome.kind === "error") {
+      return {
+        status: "error",
+        role,
+        stage: outcome.stage,
+        reason: outcome.reason,
+        ...(outcome.code ? { code: outcome.code } : {}),
+      };
+    }
+    const bytes = outcome.bytes;
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return { status: "invalid-utf8", role, bytes };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      return { status: "invalid-json", role, bytes };
+    }
+    return { status: "ok", role, bytes, value: parsed };
+  }
+
+  async #read(role: ConfigurationFileRole): Promise<RawRead> {
+    const outcome = await this.#readFileBytes(role);
+    if (outcome.kind === "missing") return { result: { status: "missing", role } };
+    if (outcome.kind === "directory-missing") {
+      return { result: { status: "directory-missing", role } };
+    }
+    if (outcome.kind === "error") return { result: outcome.result };
+    const bytes = outcome.bytes;
 
     let text: string;
     try {
@@ -615,6 +858,255 @@ export class ConfigurationStorage {
     };
   }
 
+  #toPublishResult(error: unknown): ConfigurationPublishResult {
+    if (error instanceof WriteFailure) {
+      if (error.outcome === "commit-uncertain") {
+        return {
+          status: "commit-uncertain",
+          stage: error.stage,
+          role: error.role,
+          message: error.message,
+          ...(error.code ? { code: error.code } : {}),
+        };
+      }
+      return {
+        status: "not-committed",
+        stage: error.stage,
+        role: error.role,
+        message: error.message,
+        ...(error.code ? { code: error.code } : {}),
+        ...(error.issues ? { issues: error.issues } : {}),
+      };
+    }
+    return {
+      status: "not-committed",
+      stage: "stat",
+      role: "primary",
+      message: errorMessage(error, "Unexpected storage failure"),
+      ...(errorCode(error) ? { code: errorCode(error) } : {}),
+    };
+  }
+
+  /**
+   * Re-parses and re-validates candidate bytes under the write lock. A
+   * validator that throws becomes a generic `validate` failure; the thrown
+   * text is never propagated.
+   */
+  #validateCandidateBytes(
+    bytes: Uint8Array,
+    validator: ConfigurationCandidateValidator | undefined,
+  ): unknown {
+    let text: string;
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      throw notCommitted("decode", "primary", "Candidate configuration is not valid UTF-8");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      throw notCommitted("parse-json", "primary", "Candidate configuration is not valid JSON");
+    }
+    const validate = validator ?? defaultCandidateValidator;
+    let result: ConfigurationCandidateValidationResult;
+    try {
+      result = validate(parsed);
+    } catch {
+      throw notCommitted("validate", "primary", "Candidate configuration could not be validated");
+    }
+    if (!result.success) {
+      throw notCommitted(
+        "validate",
+        "primary",
+        "Candidate configuration is invalid",
+        undefined,
+        result.issues,
+      );
+    }
+    return result.value;
+  }
+
+  /**
+   * Archives the exact damaged primary bytes under a fresh exclusive name
+   * (`miroli.corrupted.<timestamp>.<uuid>.json`, mode 0600 on POSIX, file
+   * synced and directory synced). A name conflict or any failure aborts
+   * the restore before the primary is touched.
+   */
+  async #archiveCorruptedPrimary(bytes: Uint8Array): Promise<void> {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const archivePath = join(this.#directory, `miroli.corrupted.${stamp}.${randomUUID()}.json`);
+    let handle: StorageFileHandle;
+    try {
+      handle = await this.#fs.open(archivePath, "wx", 0o600);
+    } catch (error) {
+      throw notCommitted(
+        "create-archive",
+        "primary",
+        errorMessage(error, "Failed to create corrupted-configuration archive"),
+        errorCode(error),
+      );
+    }
+    const discardArchive = async (): Promise<void> => {
+      try {
+        await this.#fs.rm(archivePath);
+      } catch {
+        // Best effort: never mask the primary archive failure.
+      }
+    };
+    try {
+      await handle.writeFile(bytes);
+    } catch (error) {
+      await this.#closeQuietly(handle);
+      await discardArchive();
+      throw notCommitted(
+        "write-archive",
+        "primary",
+        errorMessage(error, "Failed to write corrupted-configuration archive"),
+        errorCode(error),
+      );
+    }
+    try {
+      await handle.sync();
+    } catch (error) {
+      await this.#closeQuietly(handle);
+      await discardArchive();
+      throw notCommitted(
+        "sync-archive",
+        "primary",
+        errorMessage(error, "Failed to sync corrupted-configuration archive"),
+        errorCode(error),
+      );
+    }
+    try {
+      await handle.close();
+    } catch (error) {
+      await discardArchive();
+      throw notCommitted(
+        "close-archive",
+        "primary",
+        errorMessage(error, "Failed to close corrupted-configuration archive"),
+        errorCode(error),
+      );
+    }
+    await this.#syncDirectoryOrFail("not-committed", "primary");
+  }
+
+  async #restoreFromBackup(
+    candidateBytes: Uint8Array,
+    expectedPrimaryBytes: Uint8Array | null,
+    expectedBackupBytes: Uint8Array,
+    validator: ConfigurationCandidateValidator | undefined,
+  ): Promise<ConfigurationPublishResult> {
+    try {
+      const primary = await this.#readRaw("primary");
+      if (!matchesExpectedState(primary, expectedPrimaryBytes)) {
+        throw notCommitted(
+          "stat",
+          "primary",
+          "Primary configuration changed since it was selected",
+          "ESTALE",
+        );
+      }
+      const backup = await this.#readRaw("backup");
+      if (
+        !rawBytesOf(backup) ||
+        !bytesEqual(rawBytesOf(backup) as Uint8Array, expectedBackupBytes)
+      ) {
+        throw notCommitted(
+          "stat",
+          "backup",
+          "Backup configuration changed since it was selected",
+          "ESTALE",
+        );
+      }
+      const value = this.#validateCandidateBytes(candidateBytes, validator);
+      if (expectedPrimaryBytes !== null) {
+        await this.#archiveCorruptedPrimary(expectedPrimaryBytes);
+      }
+      const tempPath = await this.#writeTemp("primary", candidateBytes);
+      try {
+        await this.#fs.rename(tempPath, this.#pathFor("primary"));
+      } catch (error) {
+        // As in #replace/#createInitial: a failed rename may still have
+        // published; the caller must re-read instead of assuming.
+        throw new WriteFailure(
+          "commit-uncertain",
+          "publish-primary",
+          "primary",
+          errorMessage(error, "Failed to publish restored configuration"),
+          errorCode(error),
+        );
+      }
+      this.#ownTemps.delete(tempPath);
+      await this.#syncDirectoryOrFail("commit-uncertain", "primary");
+      return { status: "saved", value };
+    } catch (error) {
+      return this.#toPublishResult(error);
+    } finally {
+      await this.#cleanupTemps();
+    }
+  }
+
+  async #publishMigratedPrimary(
+    candidateBytes: Uint8Array,
+    expectedPrimaryBytes: Uint8Array,
+    targetSchemaVersion: number,
+    validator: ConfigurationCandidateValidator | undefined,
+  ): Promise<ConfigurationPublishResult> {
+    try {
+      const value = this.#validateCandidateBytes(candidateBytes, validator);
+      const primary = await this.#readRaw("primary");
+      const primaryBytes = rawBytesOf(primary);
+      if (!primaryBytes || !bytesEqual(primaryBytes, expectedPrimaryBytes)) {
+        throw notCommitted(
+          "stat",
+          "primary",
+          "Primary configuration changed since it was selected",
+          "ESTALE",
+        );
+      }
+      const backup = await this.#readRaw("backup");
+      const blocked = blockedBackupFailure(backup, targetSchemaVersion);
+      if (blocked) throw blocked;
+
+      const newTemp = await this.#writeTemp("primary", candidateBytes);
+      const backupTemp = await this.#writeTemp("backup", expectedPrimaryBytes);
+
+      try {
+        await this.#fs.rename(backupTemp, this.#pathFor("backup"));
+      } catch (error) {
+        throw notCommitted(
+          "publish-backup",
+          "backup",
+          errorMessage(error, "Failed to publish backup configuration"),
+          errorCode(error),
+        );
+      }
+      this.#ownTemps.delete(backupTemp);
+      await this.#syncDirectoryOrFail("not-committed", "backup");
+
+      try {
+        await this.#fs.rename(newTemp, this.#pathFor("primary"));
+      } catch (error) {
+        throw new WriteFailure(
+          "commit-uncertain",
+          "publish-primary",
+          "primary",
+          errorMessage(error, "Failed to publish migrated configuration"),
+          errorCode(error),
+        );
+      }
+      this.#ownTemps.delete(newTemp);
+      await this.#syncDirectoryOrFail("commit-uncertain", "primary");
+      return { status: "saved", value };
+    } catch (error) {
+      return this.#toPublishResult(error);
+    } finally {
+      await this.#cleanupTemps();
+    }
+  }
+
   async #createInitial(snapshot: MiroliConfiguration): Promise<ConfigurationWriteResult> {
     try {
       await this.#ensureDirectory();
@@ -715,6 +1207,76 @@ export class ConfigurationStorage {
       await this.#cleanupTemps();
     }
   }
+}
+
+const defaultCandidateValidator: ConfigurationCandidateValidator = (input) => {
+  const result = parseConfiguration(input);
+  return result.success
+    ? { success: true, value: result.value }
+    : { success: false, issues: result.issues };
+};
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function rawBytesOf(result: ConfigurationRawReadResult): Uint8Array | undefined {
+  return result.status === "ok" ||
+    result.status === "invalid-utf8" ||
+    result.status === "invalid-json"
+    ? result.bytes
+    : undefined;
+}
+
+function matchesExpectedState(
+  result: ConfigurationRawReadResult,
+  expectedPrimaryBytes: Uint8Array | null,
+): boolean {
+  if (expectedPrimaryBytes === null) {
+    return result.status === "missing" || result.status === "directory-missing";
+  }
+  const bytes = rawBytesOf(result);
+  return bytes !== undefined && bytesEqual(bytes, expectedPrimaryBytes);
+}
+
+function schemaVersionOf(value: unknown): number | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const version = (value as { schemaVersion?: unknown }).schemaVersion;
+  return typeof version === "number" && Number.isInteger(version) ? version : undefined;
+}
+
+/**
+ * Mirrors `isReplaceableBackup` for raw reads: missing or damaged backups
+ * (including older schemas) may be replaced; future schemas, symlinks,
+ * non-regular files and unreadable backups block the publication.
+ */
+function blockedBackupFailure(
+  backup: ConfigurationRawReadResult,
+  targetSchemaVersion: number,
+): WriteFailure | undefined {
+  if (backup.status === "error") {
+    return notCommitted(
+      backup.stage,
+      "backup",
+      backup.reason === "symlink"
+        ? "Refusing to follow a symbolic link in place of the backup file"
+        : backup.reason === "not-regular-file"
+          ? "Backup path is not a regular file"
+          : "Backup configuration cannot be verified",
+      backup.code,
+    );
+  }
+  if (backup.status === "ok") {
+    const version = schemaVersionOf(backup.value);
+    if (version !== undefined && version > targetSchemaVersion) {
+      return notCommitted("validate", "backup", "Refusing to overwrite a future-schema backup");
+    }
+  }
+  return undefined;
 }
 
 function isReplaceableBackup(result: ConfigurationReadResult): boolean {
