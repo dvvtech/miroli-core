@@ -1,0 +1,62 @@
+/**
+ * Internal Display Runtime contracts for built-in widgets (MC-003A, D4/D8).
+ *
+ * Types only: no Runtime, registration or lifecycle calls exist yet.
+ * Data access (`context.data`) is intentionally absent until MC-007.
+ */
+
+/** Recursively readonly view of a widget's plain settings object. */
+export type DeepReadonly<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends readonly unknown[]
+    ? { readonly [Index in keyof T]: DeepReadonly<T[Index]> }
+    : T extends object
+      ? { readonly [Key in keyof T]: DeepReadonly<T[Key]> }
+      : T;
+
+export interface WidgetSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface WidgetLogger {
+  debug(message: string): void;
+  info(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+export interface WidgetTimers {
+  setTimeout(handler: () => void, delay?: number): ReturnType<typeof setTimeout>;
+  setInterval(handler: () => void, delay?: number): ReturnType<typeof setInterval>;
+}
+
+export interface WidgetHealth {
+  setOk(): void;
+  setWarning(): void;
+  setError(): void;
+}
+
+export interface WidgetContext<TSettings> {
+  instanceId: string;
+  type: string;
+  container: HTMLElement;
+  settings: DeepReadonly<TSettings>;
+  locale: string;
+  timeZone: string;
+  size: WidgetSize;
+  signal: AbortSignal;
+  logger: WidgetLogger;
+  timers: WidgetTimers;
+  health: WidgetHealth;
+}
+
+export interface WidgetController<TSettings> {
+  update?(context: WidgetContext<TSettings>): void;
+  resize?(size: WidgetSize): void;
+  destroy?(): void;
+}
+
+export interface WidgetDefinition<TSettings = { readonly [key: string]: never }> {
+  mount(context: WidgetContext<TSettings>): WidgetController<TSettings> | void;
+}
