@@ -17,6 +17,7 @@
     "dev": "npm run build --workspace=@miroli/shared && concurrently -k -n server,control-panel,display -c blue,green,magenta \"npm run dev --workspace=@miroli/server\" \"npm run dev --workspace=@miroli/control-panel\" \"npm run dev --workspace=@miroli/display\"",
     "build": "npm run build --workspace=@miroli/shared && npm run build --workspace=@miroli/display && npm run build --workspace=@miroli/control-panel && npm run build --workspace=@miroli/server",
     "start": "node apps/server/dist/index.js",
+    "config:init": "node apps/server/dist/configInit.js",
     "test": "npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server",
     "lint": "eslint .",
     "typecheck": "npm run build --workspace=@miroli/shared && npm run typecheck --workspaces --if-present",

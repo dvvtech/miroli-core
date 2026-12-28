@@ -3,6 +3,62 @@ export interface HealthResponse {
   version: string;
 }
 
+export type ConfigurationLoadSource = "primary" | "initialization" | "recovery";
+
+/** Storage stages a diagnostic code may name; mirrors the server stages. */
+export type ConfigurationStatusStage =
+  | "stat"
+  | "read"
+  | "decode"
+  | "parse-json"
+  | "validate"
+  | "create-directory"
+  | "create-temp"
+  | "write-temp"
+  | "sync-temp"
+  | "close-temp"
+  | "publish-backup"
+  | "publish-primary"
+  | "sync-directory"
+  | "create-archive"
+  | "write-archive"
+  | "sync-archive"
+  | "close-archive";
+
+export interface ConfigurationStatusReady {
+  status: "ready";
+  schemaVersion: number;
+  revision: number;
+  source: ConfigurationLoadSource;
+  migrated: boolean;
+  warnings: string[];
+  writeObstacles: string[];
+  canRetry: boolean;
+}
+
+export interface ConfigurationStatusRecovery {
+  status: "recovery";
+  code: string;
+  canRetry: true;
+  role?: "primary" | "backup" | undefined;
+  stage?: ConfigurationStatusStage | undefined;
+}
+
+/**
+ * Browser-safe configuration status (MC-002E): only diagnostic codes and
+ * revision facts — never the configuration document itself.
+ */
+export type ConfigurationStatusResponse = ConfigurationStatusReady | ConfigurationStatusRecovery;
+
+export interface ConfigurationActionErrorResponse {
+  code:
+    | "forbidden"
+    | "unsupported-media-type"
+    | "invalid-body"
+    | "retry-not-allowed"
+    | "retry-in-progress";
+}
+
 export type ClientKind = "display" | "control-panel";
 
 export function isClientKind(value: unknown): value is ClientKind {

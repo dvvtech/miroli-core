@@ -3,6 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildApp } from "./app.js";
 import { parseServerConfig } from "./config.js";
+import {
+  ConfigurationManager,
+  ConfigurationStorage,
+  resolveDataDir,
+} from "./configuration/index.js";
 
 const serverDir = dirname(fileURLToPath(import.meta.url)); // apps/server/dist
 const workspaceRoot = join(serverDir, "..", "..", ".."); // repository root
@@ -12,6 +17,7 @@ const displayDir = join(workspaceRoot, "apps", "display", "dist");
 async function main(): Promise<void> {
   const config = parseServerConfig();
   const built = await buildApp({
+    configurationManager: new ConfigurationManager(new ConfigurationStorage(resolveDataDir())),
     logger: true,
     staticDirs: {
       ...(existsSync(controlPanelDir) ? { controlPanelDir } : {}),

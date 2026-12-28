@@ -2,10 +2,12 @@
 import {
   SOCKET_EVENTS,
   type ClientToServerEvents,
+  type ConfigurationActionErrorResponse,
+  type ConfigurationStatusResponse,
   type HealthResponse,
   type ServerToClientEvents,
 } from "@miroli/shared";
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { io, type Socket } from "socket.io-client";
 
 type ConnectionState = "connected" | "connecting" | "disconnected";
@@ -14,6 +16,14 @@ const connectionState = ref<ConnectionState>("connecting");
 const health = ref<HealthResponse | null>(null);
 const healthError = ref<string | null>(null);
 const lastSentAt = ref<number | null>(null);
+
+const configStatus = ref<ConfigurationStatusResponse | null>(null);
+const configError = ref<string | null>(null);
+const retryNotice = ref<string | null>(null);
+const retrying = ref(false);
+// Sequence guard: only the newest status/retry request may update the block,
+// so a slow earlier GET cannot overwrite a fresher POST result.
+let configSeq = 0;
 
 let socket: Socket<ServerToClientEvents, ClientToServerEvents> | undefined;
 
@@ -31,12 +41,79 @@ async function loadHealth(): Promise<void> {
   }
 }
 
+async function loadConfigStatus(): Promise<void> {
+  const token = ++configSeq;
+  try {
+    const response = await fetch("/api/v1/configuration/status", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const data = (await response.json()) as ConfigurationStatusResponse;
+    if (token !== configSeq) return;
+    configStatus.value = data;
+    configError.value = null;
+    retryNotice.value = null;
+  } catch {
+    if (token !== configSeq) return;
+    configError.value = "Не удалось получить состояние конфигурации.";
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  await Promise.all([loadHealth(), loadConfigStatus()]);
+}
+
+async function retryConfig(): Promise<void> {
+  if (retrying.value) return;
+  const token = ++configSeq;
+  retrying.value = true;
+  retryNotice.value = null;
+  configError.value = null;
+  try {
+    const response = await fetch("/api/v1/configuration/retry", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Miroli-Action": "retry" },
+      body: "{}",
+      cache: "no-store",
+    });
+    if (response.status === 409) {
+      const body = (await response
+        .json()
+        .catch(() => null)) as ConfigurationActionErrorResponse | null;
+      const inProgress = body?.code === "retry-in-progress";
+      // Re-read the status; the other attempt (if any) owns the outcome.
+      await loadConfigStatus();
+      retryNotice.value = inProgress
+        ? "Загрузка уже выполняется. Обновите состояние после её завершения."
+        : "Повторная загрузка сейчас недоступна.";
+      return;
+    }
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const data = (await response.json()) as ConfigurationStatusResponse;
+    if (token !== configSeq) return;
+    configStatus.value = data;
+    configError.value = null;
+  } catch {
+    if (token !== configSeq) return;
+    retryNotice.value =
+      "Не удалось выполнить повторную загрузку. Обновите состояние, чтобы проверить результат.";
+  } finally {
+    retrying.value = false;
+  }
+}
+
 function sendTest(): void {
   lastSentAt.value = Date.now();
   socket?.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: lastSentAt.value });
 }
 
 onMounted(() => {
+  void loadConfigStatus();
   socket = io({
     query: { kind: "control-panel" },
     reconnection: true,
@@ -46,7 +123,7 @@ onMounted(() => {
   });
   socket.on("connect", () => {
     connectionState.value = "connected";
-    void loadHealth();
+    void refreshAll();
   });
   socket.on("disconnect", () => {
     connectionState.value = "disconnected";
@@ -55,7 +132,7 @@ onMounted(() => {
     connectionState.value = "connecting";
   });
   // No "reconnect" handler: socket.io-client emits "connect" again after a
-  // successful reconnection, which already refreshes health above.
+  // successful reconnection, which already refreshes the state above.
 });
 
 onBeforeUnmount(() => {
@@ -73,6 +150,72 @@ function statusText(): string {
       return "Подключение…";
   }
 }
+
+function recoveryMessage(code: string): string {
+  if (code === "initialization-not-allowed") {
+    return "Конфигурация не найдена. Проверьте наличие данных на устройстве.";
+  }
+  if (code.includes("unsupported-version")) {
+    return "Конфигурация сохранена в более новой версии. Проверьте версию Miroli.";
+  }
+  if (code === "write-commit-uncertain" || code === "commit-uncertain") {
+    return "Результат записи неопределён. Проверьте состояние данных и повторите загрузку.";
+  }
+  if (code.includes("damaged") || code.includes("damaged-no-usable-backup")) {
+    return "Настройки повреждены, восстановить из резервной копии не удалось. Проверьте файлы конфигурации и копии.";
+  }
+  if (
+    code.includes("unavailable") ||
+    code.includes("symlink") ||
+    code.includes("not-regular-file") ||
+    code.includes("validation-unverifiable")
+  ) {
+    return "Не удалось прочитать конфигурацию. Проверьте доступ к данным и наличие файлов, затем повторите загрузку.";
+  }
+  if (code.startsWith("initialization-")) {
+    return "Не удалось подтвердить первоначальную настройку. Проверьте каталог данных и повторите загрузку.";
+  }
+  if (code === "load-failed") {
+    return "Не удалось загрузить конфигурацию. Повторите загрузку после проверки данных.";
+  }
+  if (
+    code === "write-busy" ||
+    code === "write-not-committed" ||
+    code === "configuration-changed-during-load" ||
+    code === "migration-failed"
+  ) {
+    return "Загрузка не завершена. Устраните причину и повторите загрузку.";
+  }
+  return "Конфигурация недоступна. Проверьте данные и повторите загрузку.";
+}
+
+function warningMessage(code: string): string {
+  switch (code) {
+    case "backup-damaged":
+      return "Резервная копия повреждена; основные настройки доступны.";
+    case "backup-unverifiable":
+      return "Резервную копию не удалось проверить; основные настройки доступны.";
+    case "backup-unsupported-version":
+      return "Резервная копия сохранена в более новой версии; основные настройки доступны.";
+    case "backup-symlink":
+      return "Резервная копия недоступна по ссылке; основные настройки доступны.";
+    case "backup-not-regular-file":
+      return "Резервная копия не является обычным файлом; основные настройки доступны.";
+    case "backup-unavailable":
+      return "Резервная копия недоступна; основные настройки доступны.";
+    case "interrupted-write-remnants":
+      return "Обнаружены остатки прерванной записи; основные настройки доступны.";
+    default:
+      return "Есть предупреждение о конфигурации; основные настройки доступны.";
+  }
+}
+
+const readyStatus = computed(() =>
+  configStatus.value?.status === "ready" ? configStatus.value : null,
+);
+const recoveryStatus = computed(() =>
+  configStatus.value?.status === "recovery" ? configStatus.value : null,
+);
 </script>
 
 <template>
@@ -90,7 +233,47 @@ function statusText(): string {
         <span v-else-if="healthError" class="error">недоступен ({{ healthError }})</span>
         <span v-else>…</span>
       </p>
-      <button type="button" class="secondary" @click="loadHealth">Обновить состояние</button>
+      <button type="button" class="secondary" :disabled="retrying" @click="refreshAll">
+        Обновить состояние
+      </button>
+    </section>
+
+    <section class="card">
+      <h2>Конфигурация зеркала</h2>
+      <template v-if="readyStatus">
+        <p v-if="readyStatus.source === 'recovery'" class="message">
+          Настройки восстановлены из резервной копии.
+        </p>
+        <p v-else class="message">Настройки загружены.</p>
+        <p class="row">
+          <span>Ревизия:</span>
+          <span>{{ readyStatus.revision }}</span>
+        </p>
+        <p v-for="code in readyStatus.warnings" :key="`w-${code}`" class="hint">
+          {{ warningMessage(code) }}
+        </p>
+        <p v-if="readyStatus.writeObstacles.length > 0" class="error">
+          Настройки загружены, сохранение заблокировано.
+        </p>
+        <p v-for="code in readyStatus.writeObstacles" :key="`o-${code}`" class="hint">
+          {{ warningMessage(code) }}
+        </p>
+      </template>
+      <p v-else-if="recoveryStatus" class="error">
+        {{ recoveryMessage(recoveryStatus.code) }}
+      </p>
+      <p v-else-if="!configError" class="hint">Получаем состояние конфигурации…</p>
+      <p v-if="configError" class="error">{{ configError }}</p>
+      <p v-if="retryNotice" class="hint">{{ retryNotice }}</p>
+      <button
+        v-if="configStatus?.canRetry"
+        type="button"
+        class="primary"
+        :disabled="retrying"
+        @click="retryConfig"
+      >
+        {{ retrying ? "Загружаем настройки…" : "Повторить загрузку" }}
+      </button>
     </section>
 
     <section class="card">

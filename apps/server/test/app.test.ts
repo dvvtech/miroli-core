@@ -20,6 +20,12 @@ afterEach(async () => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+async function testApp(extra: Parameters<typeof buildApp>[0] = {}): Promise<BuiltApp> {
+  const dir = mkdtempSync(join(tmpdir(), "miroli-app-data-"));
+  tempDirs.push(dir);
+  return buildApp({ logger: false, dataDir: dir, ...extra });
+}
+
 async function listen(builtApp: BuiltApp): Promise<string> {
   const address = await builtApp.app.listen({ host: "127.0.0.1", port: 0 });
   return address;
@@ -83,7 +89,7 @@ function waitForNextConnect(socket: Socket): Promise<void> {
 
 describe("health endpoint", () => {
   it("returns status and version from package metadata", async () => {
-    built = await buildApp({ logger: false });
+    built = await testApp();
     const response = await built.app.inject({ method: "GET", url: "/api/v1/health" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: "ok", version: packageJson.version });
@@ -92,7 +98,7 @@ describe("health endpoint", () => {
 
 describe("backend lifecycle", () => {
   it("starts on a dynamic port, serves health, and stops cleanly", async () => {
-    built = await buildApp({ logger: false });
+    built = await testApp();
     const address = await listen(built);
     const response = await fetch(`${address}/api/v1/health`);
     expect(response.status).toBe(200);
@@ -105,7 +111,7 @@ describe("backend lifecycle", () => {
 
 describe("socket.io screen test relay", () => {
   it("forwards control-panel requests only to display clients", async () => {
-    built = await buildApp({ logger: false });
+    built = await testApp();
     const address = await listen(built);
 
     const display = await connectClient(address, "display");
@@ -132,7 +138,7 @@ describe("socket.io screen test relay", () => {
   });
 
   it("ignores screen test requests not sent by a control-panel client", async () => {
-    built = await buildApp({ logger: false });
+    built = await testApp();
     const address = await listen(built);
 
     const display = await connectClient(address, "display");
@@ -148,7 +154,7 @@ describe("socket.io screen test relay", () => {
 
 describe("reconnection after backend shutdown", () => {
   it("clients automatically reconnect to a new backend on the same port (regression: no io server disconnect)", async () => {
-    built = await buildApp({ logger: false });
+    built = await testApp();
     const address = await listen(built);
     const port = Number(new URL(address).port);
 
@@ -169,7 +175,7 @@ describe("reconnection after backend shutdown", () => {
     await withTimeout(built.close(), 5_000, "repeated backend close (idempotent)");
     built = undefined;
 
-    const restart = await buildApp({ logger: false });
+    const restart = await testApp();
     built = restart;
     const restartedAddress = await restart.app.listen({ host: "127.0.0.1", port });
     expect(restartedAddress).toBe(`http://127.0.0.1:${port}`);
@@ -198,8 +204,7 @@ describe("static files", () => {
     writeFileSync(join(displayDir, "index.html"), "display-index", "utf8");
     writeFileSync(join(displayDir, "assets", "app.js"), "display-js", "utf8");
 
-    built = await buildApp({
-      logger: false,
+    built = await testApp({
       staticDirs: { controlPanelDir: controlDir, displayDir },
     });
 
@@ -217,8 +222,7 @@ describe("static files", () => {
   it.skipIf(!existsSync(displayDist) || !existsSync(controlDist))(
     "serves the real built frontends",
     async () => {
-      built = await buildApp({
-        logger: false,
+      built = await testApp({
         staticDirs: {
           controlPanelDir: join(process.cwd(), "..", "control-panel", "dist"),
           displayDir: join(process.cwd(), "..", "display", "dist"),
