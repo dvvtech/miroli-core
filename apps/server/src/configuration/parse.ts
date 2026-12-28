@@ -162,13 +162,13 @@ function isValidLanguageTag(value: string): boolean {
 
 function isValidTimeZone(value: string): boolean {
   if (value.trim() !== value || value === "") return false;
-  // Intl.DateTimeFormat also accepts numeric UTC offsets ("+03:00", "+03",
-  // "-0500"); v1 requires named IANA identifiers ("Europe/Moscow", "UTC",
-  // "Etc/GMT+3", ...), so reject a leading sign/digit offset outright.
-  if (/^[+-]\d/.test(value)) return false;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value });
-    return true;
+    // Intl accepts numeric UTC offsets in several spellings, including the
+    // Unicode minus U+2212 which a prefix check on the raw string misses.
+    // Checking the normalized zone rejects every offset form while keeping
+    // named IANA identifiers ("Europe/Moscow", "UTC", "Etc/GMT+3", ...).
+    const zone = new Intl.DateTimeFormat("en-US", { timeZone: value }).resolvedOptions().timeZone;
+    return !/^[+-]/.test(zone);
   } catch {
     return false;
   }

@@ -651,7 +651,7 @@ describe("MC-002A-R1 F2: settings nesting depth limit", () => {
 });
 
 describe("MC-002A-R1 F3: named IANA time zones only", () => {
-  it.each(["+03:00", "+03", "-0500", "+0300", "-05:00"])(
+  it.each(["+03:00", "+03", "-0500", "+0300", "-05:00", "\u221205:00", "\u221205", "\u22120500"])(
     "rejects numeric UTC offset %s",
     (timeZone) => {
       expectIssueAt(
