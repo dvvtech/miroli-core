@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as nodeFs from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { MiroliConfiguration } from "@miroli/shared";
+import { CONFIGURATION_SCHEMA_VERSION, type MiroliConfiguration } from "@miroli/shared";
 import type { ConfigurationValidationIssue } from "./errors.js";
 import { parseConfiguration } from "./parse.js";
 
@@ -388,51 +388,72 @@ export class ConfigurationStorage {
   }
 
   /**
-   * Restores the primary file from an already-selected backup snapshot
-   * (MC-002C, section 4). Under the shared write lock it re-verifies that
-   * the primary still matches the expected missing/damaged bytes and the
-   * backup is byte-identical to the selection; a damaged primary is first
-   * archived byte-exactly under an exclusive name. The backup file itself
-   * is never touched. `createInitial`/`replace` keep their stricter rules.
+   * Restores the primary file from the backup (MC-002C section 4), bounded
+   * so it cannot be used to bypass the loader's selection (MC-002C-R1 F5):
+   * under the shared write lock it re-reads both files, requires them to
+   * be byte-identical to the caller's selection, AND re-derives that the
+   * on-disk states are eligible — the primary missing or confirmed
+   * damaged (never a valid current, migratable, future, blocked or
+   * unverifiable document) and the backup a verified document. Without
+   * `migratedCandidateBytes` the published bytes are exactly the backup
+   * bytes; with them, the backup must be a verified older schema and the
+   * candidate a verified target-schema result at backup revision + 1.
+   * A damaged primary is archived byte-exactly first; the backup file
+   * itself is never touched. `createInitial`/`replace` keep their rules.
    */
   restoreFromBackup(input: {
-    candidateBytes: Uint8Array;
     expectedPrimaryBytes: Uint8Array | null;
     expectedBackupBytes: Uint8Array;
-    validateCandidate?: ConfigurationCandidateValidator;
+    targetSchemaVersion: number;
+    validators?: Readonly<Record<number, ConfigurationCandidateValidator>> | undefined;
+    migratedCandidateBytes?: Uint8Array | undefined;
   }): Promise<ConfigurationPublishResult> {
-    const candidateBytes = Uint8Array.from(input.candidateBytes);
     const expectedPrimaryBytes =
       input.expectedPrimaryBytes === null ? null : Uint8Array.from(input.expectedPrimaryBytes);
     const expectedBackupBytes = Uint8Array.from(input.expectedBackupBytes);
-    const validator = input.validateCandidate;
+    const migratedCandidateBytes =
+      input.migratedCandidateBytes === undefined
+        ? undefined
+        : Uint8Array.from(input.migratedCandidateBytes);
+    const validators = input.validators ?? defaultValidatorSet;
+    const targetSchemaVersion = input.targetSchemaVersion;
     return this.#runPublish(() =>
-      this.#restoreFromBackup(candidateBytes, expectedPrimaryBytes, expectedBackupBytes, validator),
+      this.#restoreFromBackup(
+        expectedPrimaryBytes,
+        expectedBackupBytes,
+        targetSchemaVersion,
+        validators,
+        migratedCandidateBytes,
+      ),
     );
   }
 
   /**
-   * Publishes a migrated primary snapshot exactly once (MC-002C, section
-   * 5): the exact previous primary bytes become the backup (per the
-   * MC-002B rules, so a future-schema or otherwise blocked backup refuses
-   * the publication) and the candidate bytes become the primary.
+   * Publishes a migrated primary snapshot exactly once (MC-002C section
+   * 5), likewise bounded (MC-002C-R1 F5): under the write lock the
+   * primary must still be byte-identical to the selection and must be a
+   * verified positive older schema (never current, future, damaged or
+   * unverifiable), and the candidate must validate at the target schema
+   * with revision = source revision + 1. The exact previous primary
+   * bytes then become the backup, per the MC-002B rules (a future-schema
+   * or otherwise blocked backup refuses the publication).
    */
   publishMigratedPrimary(input: {
     candidateBytes: Uint8Array;
     expectedPrimaryBytes: Uint8Array;
     targetSchemaVersion: number;
-    validateCandidate?: ConfigurationCandidateValidator;
+    validators?: Readonly<Record<number, ConfigurationCandidateValidator>> | undefined;
   }): Promise<ConfigurationPublishResult> {
     const candidateBytes = Uint8Array.from(input.candidateBytes);
     const expectedPrimaryBytes = Uint8Array.from(input.expectedPrimaryBytes);
-    const validator = input.validateCandidate;
+    const validators = input.validators ?? defaultValidatorSet;
     const targetSchemaVersion = input.targetSchemaVersion;
     return this.#runPublish(() =>
       this.#publishMigratedPrimary(
         candidateBytes,
         expectedPrimaryBytes,
         targetSchemaVersion,
-        validator,
+        validators,
       ),
     );
   }
@@ -993,10 +1014,11 @@ export class ConfigurationStorage {
   }
 
   async #restoreFromBackup(
-    candidateBytes: Uint8Array,
     expectedPrimaryBytes: Uint8Array | null,
     expectedBackupBytes: Uint8Array,
-    validator: ConfigurationCandidateValidator | undefined,
+    targetSchemaVersion: number,
+    validators: Readonly<Record<number, ConfigurationCandidateValidator>>,
+    migratedCandidateBytes: Uint8Array | undefined,
   ): Promise<ConfigurationPublishResult> {
     try {
       const primary = await this.#readRaw("primary");
@@ -1009,10 +1031,8 @@ export class ConfigurationStorage {
         );
       }
       const backup = await this.#readRaw("backup");
-      if (
-        !rawBytesOf(backup) ||
-        !bytesEqual(rawBytesOf(backup) as Uint8Array, expectedBackupBytes)
-      ) {
+      const backupBytes = rawBytesOf(backup);
+      if (!backupBytes || !bytesEqual(backupBytes, expectedBackupBytes)) {
         throw notCommitted(
           "stat",
           "backup",
@@ -1020,7 +1040,34 @@ export class ConfigurationStorage {
           "ESTALE",
         );
       }
-      const value = this.#validateCandidateBytes(candidateBytes, validator);
+      // Eligibility is re-derived from the on-disk states under the lock
+      // (MC-002C-R1 F5): byte equality alone proves nothing about whether
+      // overwriting the primary is legitimate.
+      const primaryState = classifyForPublish(primary, targetSchemaVersion, validators);
+      if (primaryState.kind !== "missing" && primaryState.kind !== "damaged") {
+        throw ineligible("primary", "Primary state does not allow restoration");
+      }
+      const backupState = classifyForPublish(backup, targetSchemaVersion, validators);
+      let candidateBytes: Uint8Array;
+      let value: unknown;
+      if (migratedCandidateBytes === undefined) {
+        if (backupState.kind !== "current") {
+          throw ineligible("backup", "Backup is not a verified current-schema configuration");
+        }
+        candidateBytes = backupBytes;
+        value = backupState.value;
+      } else {
+        if (backupState.kind !== "older") {
+          throw ineligible("backup", "Backup is not a verified older-schema configuration");
+        }
+        candidateBytes = migratedCandidateBytes;
+        value = this.#validateMigratedCandidate(
+          candidateBytes,
+          backupState,
+          targetSchemaVersion,
+          validators,
+        );
+      }
       if (expectedPrimaryBytes !== null) {
         await this.#archiveCorruptedPrimary(expectedPrimaryBytes);
       }
@@ -1048,14 +1095,39 @@ export class ConfigurationStorage {
     }
   }
 
+  /** Validates a migrated candidate against its verified older source. */
+  #validateMigratedCandidate(
+    candidateBytes: Uint8Array,
+    sourceState: Extract<PublishFileState, { kind: "older" }>,
+    targetSchemaVersion: number,
+    validators: Readonly<Record<number, ConfigurationCandidateValidator>>,
+  ): unknown {
+    const targetValidator = validators[targetSchemaVersion];
+    if (!targetValidator) {
+      throw ineligible("primary", "No validator for the target schema version");
+    }
+    const value = this.#validateCandidateBytes(candidateBytes, targetValidator);
+    if (schemaVersionOf(value) !== targetSchemaVersion) {
+      throw ineligible("primary", "Migrated candidate is not at the target schema version");
+    }
+    const sourceRevision = revisionOf(sourceState.value);
+    if (
+      sourceRevision === undefined ||
+      sourceRevision >= Number.MAX_SAFE_INTEGER ||
+      revisionOf(value) !== sourceRevision + 1
+    ) {
+      throw ineligible("primary", "Migrated candidate revision is not source revision + 1");
+    }
+    return value;
+  }
+
   async #publishMigratedPrimary(
     candidateBytes: Uint8Array,
     expectedPrimaryBytes: Uint8Array,
     targetSchemaVersion: number,
-    validator: ConfigurationCandidateValidator | undefined,
+    validators: Readonly<Record<number, ConfigurationCandidateValidator>>,
   ): Promise<ConfigurationPublishResult> {
     try {
-      const value = this.#validateCandidateBytes(candidateBytes, validator);
       const primary = await this.#readRaw("primary");
       const primaryBytes = rawBytesOf(primary);
       if (!primaryBytes || !bytesEqual(primaryBytes, expectedPrimaryBytes)) {
@@ -1066,6 +1138,19 @@ export class ConfigurationStorage {
           "ESTALE",
         );
       }
+      // MC-002C-R1 F5: only a verified positive older schema may be
+      // migrated-published; current/damaged/future/blocked/unverifiable
+      // primaries are refused before anything is written.
+      const primaryState = classifyForPublish(primary, targetSchemaVersion, validators);
+      if (primaryState.kind !== "older") {
+        throw ineligible("primary", "Primary is not a verified older-schema configuration");
+      }
+      const value = this.#validateMigratedCandidate(
+        candidateBytes,
+        primaryState,
+        targetSchemaVersion,
+        validators,
+      );
       const backup = await this.#readRaw("backup");
       const blocked = blockedBackupFailure(backup, targetSchemaVersion);
       if (blocked) throw blocked;
@@ -1215,6 +1300,67 @@ const defaultCandidateValidator: ConfigurationCandidateValidator = (input) => {
     ? { success: true, value: result.value }
     : { success: false, issues: result.issues };
 };
+
+const defaultValidatorSet: Readonly<Record<number, ConfigurationCandidateValidator>> = {
+  [CONFIGURATION_SCHEMA_VERSION]: defaultCandidateValidator,
+};
+
+function ineligible(role: ConfigurationFileRole, message: string): WriteFailure {
+  return notCommitted("validate", role, message, "EINVAL");
+}
+
+function revisionOf(value: unknown): number | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const revision = (value as { revision?: unknown }).revision;
+  return typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0
+    ? revision
+    : undefined;
+}
+
+/**
+ * On-disk state classification for the bounded MC-002C publications,
+ * mirroring the loader's selection rules (MC-002A: non-positive schema
+ * versions are damage; only positive older versions migrate; a throwing
+ * validator is unverifiable, never damage). Used under the write lock so
+ * the narrow operations cannot be driven into states the loader would
+ * never select.
+ */
+type PublishFileState =
+  | { kind: "missing" }
+  | { kind: "damaged" }
+  | { kind: "current"; value: unknown }
+  | { kind: "older"; value: unknown; version: number }
+  | { kind: "older-invalid" }
+  | { kind: "future" }
+  | { kind: "blocked" }
+  | { kind: "unverifiable" };
+
+function classifyForPublish(
+  raw: ConfigurationRawReadResult,
+  targetSchemaVersion: number,
+  validators: Readonly<Record<number, ConfigurationCandidateValidator>>,
+): PublishFileState {
+  if (raw.status === "missing" || raw.status === "directory-missing") return { kind: "missing" };
+  if (raw.status === "invalid-utf8" || raw.status === "invalid-json") return { kind: "damaged" };
+  if (raw.status === "error") return { kind: "blocked" };
+  const version = schemaVersionOf(raw.value);
+  if (version === undefined || version <= 0) return { kind: "damaged" };
+  if (version > targetSchemaVersion) return { kind: "future" };
+  const validator = validators[version];
+  if (!validator) return { kind: "unverifiable" };
+  let validated: ConfigurationCandidateValidationResult;
+  try {
+    validated = validator(raw.value);
+  } catch {
+    return { kind: "unverifiable" };
+  }
+  if (version === targetSchemaVersion) {
+    return validated.success ? { kind: "current", value: validated.value } : { kind: "damaged" };
+  }
+  return validated.success
+    ? { kind: "older", value: validated.value, version }
+    : { kind: "older-invalid" };
+}
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;

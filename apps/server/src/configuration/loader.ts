@@ -3,7 +3,6 @@ import { createDefaultConfiguration as createDefaultConfigurationImpl } from "./
 import type { ConfigurationValidationIssue } from "./errors.js";
 import { parseConfiguration } from "./parse.js";
 import type {
-  ConfigurationCandidateValidator,
   ConfigurationFileRole,
   ConfigurationPublishResult,
   ConfigurationRawReadResult,
@@ -32,6 +31,7 @@ export type ConfigurationLoadSource = "primary" | "initialization" | "recovery";
 
 export type ConfigurationLoadWarningCode =
   | "backup-damaged"
+  | "backup-unverifiable"
   | "backup-unsupported-version"
   | "backup-symlink"
   | "backup-not-regular-file"
@@ -45,6 +45,7 @@ export interface ConfigurationLoadDiagnostic {
 }
 
 export type ConfigurationWriteObstacleCode =
+  | "backup-unverifiable"
   | "backup-unsupported-version"
   | "backup-symlink"
   | "backup-not-regular-file"
@@ -63,14 +64,17 @@ export type ConfigurationMigrationFailureReason =
   | "wrong-version"
   | "validation-failed"
   | "invalid-revision"
-  | "revision-overflow";
+  | "revision-overflow"
+  | "clone-failed";
 
 export type ConfigurationLoadRecoveryCode =
   | "primary-unsupported-version"
+  | "primary-validation-unverifiable"
   | "primary-symlink"
   | "primary-not-regular-file"
   | "primary-unavailable"
   | "primary-damaged-no-usable-backup"
+  | "backup-validation-unverifiable"
   | "backup-unsupported-version"
   | "backup-symlink"
   | "backup-not-regular-file"
@@ -149,6 +153,7 @@ type ClassifiedFile =
   | { kind: "future"; version: number; bytes: Uint8Array }
   | { kind: "current"; value: unknown; bytes: Uint8Array }
   | { kind: "needs-migration"; version: number; rawValue: unknown; bytes: Uint8Array }
+  | { kind: "unverifiable"; bytes: Uint8Array }
   | {
       kind: "blocked";
       reason: "symlink" | "not-regular-file" | "unavailable";
@@ -188,10 +193,83 @@ function revisionOf(value: unknown): number | undefined {
     : undefined;
 }
 
-function deepCloneJson(value: unknown): unknown {
-  const text = JSON.stringify(value) as string | undefined;
-  if (text === undefined) throw new MigrationFailure("step-threw");
-  return JSON.parse(text) as unknown;
+class CloneFailure extends Error {}
+
+/**
+ * Lossless structural clone for validator/step isolation. Unlike a JSON
+ * round-trip it preserves values exactly as parsed — in particular
+ * non-finite numbers such as the `Infinity` produced by a `1e400`
+ * literal stay non-finite, so validators still see (and reject) the
+ * invalid value instead of a sanitized `null`. Plain objects and arrays
+ * are cloned recursively (cycles are a CloneFailure); other objects are
+ * passed by reference for the validator to judge (the v1 validator
+ * rejects them without mutating).
+ */
+function deepCloneValue(value: unknown, ancestors: Set<object> = new Set()): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) throw new CloneFailure("cyclic value");
+  if (Array.isArray(value)) {
+    ancestors.add(value);
+    const out: unknown[] = new Array(value.length) as unknown[];
+    for (let index = 0; index < value.length; index++) {
+      if (Object.hasOwn(value, String(index))) {
+        out[index] = deepCloneValue(value[index], ancestors);
+      }
+    }
+    ancestors.delete(value);
+    return out;
+  }
+  if (isPlainObject(value)) {
+    ancestors.add(value);
+    const out: { [key: string]: unknown } =
+      Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+    for (const [key, entry] of Object.entries(value)) {
+      Object.defineProperty(out, key, {
+        value: deepCloneValue(entry, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    ancestors.delete(value);
+    return out;
+  }
+  return value;
+}
+
+/** Rejects values JSON serialization would silently alter (Infinity, undefined, …). */
+function assertJsonSerializable(value: unknown, ancestors: Set<object> = new Set()): void {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new CloneFailure("non-finite number");
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (ancestors.has(value)) throw new CloneFailure("cyclic value");
+    ancestors.add(value);
+    for (let index = 0; index < value.length; index++) {
+      if (!Object.hasOwn(value, String(index))) throw new CloneFailure("sparse array");
+      assertJsonSerializable(value[index], ancestors);
+    }
+    ancestors.delete(value);
+    return;
+  }
+  if (isPlainObject(value)) {
+    if (ancestors.has(value)) throw new CloneFailure("cyclic value");
+    ancestors.add(value);
+    for (const entry of Object.values(value)) assertJsonSerializable(entry, ancestors);
+    ancestors.delete(value);
+    return;
+  }
+  throw new CloneFailure("not a JSON value");
+}
+
+function cloneForValidation(value: unknown): unknown {
+  try {
+    return deepCloneValue(value);
+  } catch {
+    throw new MigrationFailure("clone-failed");
+  }
 }
 
 function serialize(value: unknown): Uint8Array {
@@ -232,7 +310,10 @@ function classify(
     return { kind: "blocked", reason: raw.reason, stage: raw.stage };
   }
   const version = schemaVersionOf(raw.value);
-  if (version === undefined) {
+  // MC-002A: a non-positive or non-integer schemaVersion is a format
+  // violation (damaged), never a migration candidate. Only positive
+  // integers below the target enter the migration chain.
+  if (version === undefined || version <= 0) {
     return { kind: "damaged", reason: "invalid", bytes: raw.bytes };
   }
   if (version > targetSchemaVersion) {
@@ -243,27 +324,24 @@ function classify(
   }
   const validator = validators?.[version];
   if (!validator) {
-    // No validator for the current version: cannot trust the document.
-    return { kind: "needs-migration", version, rawValue: raw.value, bytes: raw.bytes };
+    // No validator for the current version: cannot trust the document,
+    // and cannot prove it damaged either.
+    return { kind: "unverifiable", bytes: raw.bytes };
   }
   let validated: ReturnType<ConfigurationSchemaValidator>;
   try {
-    validated = validator(deepCloneUnchecked(raw.value));
+    // MC-002C-R1 F1/F2: an explicit success=false is damage; an exception
+    // (from the validator or the lossless clone) means the check could
+    // not be completed — that is NEVER treated as damage, so a healthy
+    // file is not archived and replaced because a validator failed.
+    validated = validator(deepCloneValue(raw.value));
   } catch {
-    return { kind: "damaged", reason: "invalid", bytes: raw.bytes };
+    return { kind: "unverifiable", bytes: raw.bytes };
   }
   if (!validated.success) {
     return { kind: "damaged", reason: "invalid", bytes: raw.bytes };
   }
   return { kind: "current", value: validated.value, bytes: raw.bytes };
-}
-
-function deepCloneUnchecked(value: unknown): unknown {
-  try {
-    return deepCloneJson(value);
-  } catch {
-    return value;
-  }
 }
 
 /**
@@ -285,7 +363,7 @@ function runMigrationChain(
   if (!sourceValidator) throw new MigrationFailure("missing-validator");
   let validatedSource: ReturnType<ConfigurationSchemaValidator>;
   try {
-    validatedSource = sourceValidator(deepCloneJson(source.rawValue));
+    validatedSource = sourceValidator(cloneForValidation(source.rawValue));
   } catch (error) {
     if (error instanceof MigrationFailure) throw error;
     throw new MigrationFailure("validation-failed");
@@ -298,36 +376,33 @@ function runMigrationChain(
     throw new MigrationFailure("revision-overflow");
   }
 
-  let current: unknown = deepCloneJson(validatedSource.value);
+  let current: unknown = cloneForValidation(validatedSource.value);
   let version = sourceVersion;
   while (version < targetSchemaVersion) {
     const step = steps?.[version];
     if (!step) throw new MigrationFailure("missing-step");
     const nextValidator = validators?.[version + 1];
     if (!nextValidator) throw new MigrationFailure("missing-validator");
+    const stepInput = cloneForValidation(current);
     let produced: unknown;
     try {
-      produced = step(deepCloneJson(current));
+      produced = step(stepInput);
     } catch {
       throw new MigrationFailure("step-threw");
     }
-    let producedClone: unknown;
-    try {
-      producedClone = deepCloneJson(produced);
-    } catch {
-      throw new MigrationFailure("step-threw");
-    }
+    const producedClone = cloneForValidation(produced);
     if (schemaVersionOf(producedClone) !== version + 1) {
       throw new MigrationFailure("wrong-version");
     }
     let validated: ReturnType<ConfigurationSchemaValidator>;
     try {
-      validated = nextValidator(deepCloneJson(producedClone));
-    } catch {
+      validated = nextValidator(cloneForValidation(producedClone));
+    } catch (error) {
+      if (error instanceof MigrationFailure) throw error;
       throw new MigrationFailure("validation-failed");
     }
     if (!validated.success) throw new MigrationFailure("validation-failed");
-    current = deepCloneJson(validated.value);
+    current = cloneForValidation(validated.value);
     version += 1;
   }
 
@@ -340,12 +415,20 @@ function runMigrationChain(
   if (!finalValidator) throw new MigrationFailure("missing-validator");
   let finalValidated: ReturnType<ConfigurationSchemaValidator>;
   try {
-    finalValidated = finalValidator(deepCloneJson(finalDocument));
-  } catch {
+    finalValidated = finalValidator(cloneForValidation(finalDocument));
+  } catch (error) {
+    if (error instanceof MigrationFailure) throw error;
     throw new MigrationFailure("validation-failed");
   }
   if (!finalValidated.success) throw new MigrationFailure("validation-failed");
   if (revisionOf(finalValidated.value) !== sourceRevision + 1) {
+    throw new MigrationFailure("validation-failed");
+  }
+  try {
+    // Serialization must not silently alter the validated value
+    // (e.g. Infinity -> null); a non-JSON final document is a failure.
+    assertJsonSerializable(finalValidated.value);
+  } catch {
     throw new MigrationFailure("validation-failed");
   }
   return { value: finalValidated.value, bytes: serialize(finalValidated.value) };
@@ -401,19 +484,6 @@ export async function loadConfiguration<T = MiroliConfiguration>(
     return recovery("write-not-committed", { role: result.role, stage: result.stage });
   };
 
-  const candidateValidator: ConfigurationCandidateValidator | undefined =
-    targetSchemaVersion === CONFIGURATION_SCHEMA_VERSION && options.validators === undefined
-      ? undefined
-      : (input) => {
-          const validator = validators[targetSchemaVersion];
-          if (!validator) return { success: false };
-          try {
-            return validator(input);
-          } catch {
-            return { success: false };
-          }
-        };
-
   const rawPrimary = await storage.readRawPrimary();
   const primary = classify(rawPrimary, targetSchemaVersion, validators);
 
@@ -429,6 +499,11 @@ export async function loadConfiguration<T = MiroliConfiguration>(
   }
   if (primary.kind === "future") {
     return recovery("primary-unsupported-version", { role: "primary", stage: "validate" });
+  }
+  // MC-002C-R1 F1: a validator that cannot complete its check must never
+  // be mistaken for damage — no archive, no replacement, no writes.
+  if (primary.kind === "unverifiable") {
+    return recovery("primary-validation-unverifiable", { role: "primary", stage: "validate" });
   }
 
   // Primary needs migration: never fall back to the backup around a
@@ -451,7 +526,7 @@ export async function loadConfiguration<T = MiroliConfiguration>(
       candidateBytes: outcome.bytes,
       expectedPrimaryBytes: primary.bytes,
       targetSchemaVersion,
-      ...(candidateValidator ? { validateCandidate: candidateValidator } : {}),
+      validators,
     });
     const failure = mapPublishFailure(published);
     if (failure) return failure;
@@ -473,6 +548,11 @@ export async function loadConfiguration<T = MiroliConfiguration>(
     const writeObstacles: ConfigurationWriteObstacle[] = [];
     if (backup.kind === "damaged") {
       warnings.push({ code: "backup-damaged", role: "backup", stage: damageStage(backup.reason) });
+    } else if (backup.kind === "unverifiable") {
+      // Primary is verified and stays usable; the copy simply could not
+      // be checked, which also blocks a normal replacement.
+      warnings.push({ code: "backup-unverifiable", role: "backup", stage: "validate" });
+      writeObstacles.push({ code: "backup-unverifiable", role: "backup", stage: "validate" });
     } else if (backup.kind === "future") {
       warnings.push({ code: "backup-unsupported-version", role: "backup", stage: "validate" });
       writeObstacles.push({
@@ -517,11 +597,16 @@ export async function loadConfiguration<T = MiroliConfiguration>(
           : "backup-unavailable";
     return recovery(code, { role: "backup", stage: backup.stage });
   }
+  // MC-002C-R1 F1: the only possible copy could not be verified — never
+  // restore from it and never archive/replace anything based on it.
+  if (backup.kind === "unverifiable") {
+    return recovery("backup-validation-unverifiable", { role: "backup", stage: "validate" });
+  }
 
   const primaryBytes: Uint8Array | null = primary.kind === "damaged" ? primary.bytes : null;
 
   const restore = async (
-    candidateBytes: Uint8Array,
+    migratedCandidateBytes: Uint8Array | undefined,
     configuration: unknown,
     migrated: boolean,
   ): Promise<ConfigurationLoadResult<T>> => {
@@ -530,10 +615,11 @@ export async function loadConfiguration<T = MiroliConfiguration>(
       return recovery("backup-damaged-no-usable-backup", { role: "backup" });
     }
     const published = await storage.restoreFromBackup({
-      candidateBytes,
       expectedPrimaryBytes: primaryBytes,
       expectedBackupBytes: rawBackup.bytes,
-      ...(candidateValidator ? { validateCandidate: candidateValidator } : {}),
+      targetSchemaVersion,
+      validators,
+      ...(migratedCandidateBytes ? { migratedCandidateBytes } : {}),
     });
     const failure = mapPublishFailure(published);
     if (failure) return failure;
@@ -549,7 +635,7 @@ export async function loadConfiguration<T = MiroliConfiguration>(
   };
 
   if (backup.kind === "current") {
-    return restore(backup.bytes, backup.value, false);
+    return restore(undefined, backup.value, false);
   }
   if (backup.kind === "needs-migration") {
     let outcome: MigrationOutcome;
@@ -591,18 +677,46 @@ export async function loadConfiguration<T = MiroliConfiguration>(
   if (!options.allowInitialization) {
     return recovery("initialization-not-allowed", { role: "primary", stage: "stat" });
   }
-  // Re-inspect at the decision point: initialization requires a confirmed
-  // missing or empty directory — any other entry is a trace of past
-  // writes or foreign data and refuses initialization without a write.
+  // MC-002C-R1 F4 (auxiliary): the production factory creates schema v1;
+  // initialization against any other target is unsupported and refused
+  // before the factory is called or anything is written.
+  if (targetSchemaVersion !== CONFIGURATION_SCHEMA_VERSION) {
+    return recovery("initialization-failed", { role: "primary", stage: "validate" });
+  }
+  // Re-inspect at the decision point and reconcile BOTH inspections plus
+  // the file reads of this attempt: initialization requires a confirmed
+  // missing or empty directory. Any inspection error, any observed entry
+  // (a trace of past writes or foreign data), or contradictory
+  // observations refuse initialization without a write or factory call.
+  // (A directory-listing error alone never blocks loading an already
+  // verified primary — this strictness applies only to initialization.)
   const freshInspection = await storage.inspectDataDirectory();
-  if (freshInspection.status === "error") {
+  const inspectionError =
+    inspection.status === "error"
+      ? inspection
+      : freshInspection.status === "error"
+        ? freshInspection
+        : undefined;
+  if (inspectionError) {
     return recovery("initialization-unconfirmed", {
       role: "primary",
-      stage: freshInspection.stage,
+      stage: inspectionError.stage,
     });
   }
-  if (freshInspection.status === "ok" && freshInspection.entries.length > 0) {
+  const sawEntries =
+    (inspection.status === "ok" && inspection.entries.length > 0) ||
+    (freshInspection.status === "ok" && freshInspection.entries.length > 0);
+  if (sawEntries) {
     return recovery("initialization-directory-not-empty", { role: "primary", stage: "stat" });
+  }
+  const inspectionsAgree =
+    (inspection.status === "missing" && freshInspection.status === "missing") ||
+    (inspection.status === "ok" && freshInspection.status === "ok");
+  const readsAgree =
+    (primary.kind === "missing" && backup.kind === "missing") ||
+    (primary.kind === "directory-missing" && backup.kind === "directory-missing");
+  if (!inspectionsAgree || !readsAgree) {
+    return recovery("initialization-unconfirmed", { role: "primary", stage: "stat" });
   }
 
   const factory = options.createDefaultConfiguration ?? createDefaultConfigurationImpl;

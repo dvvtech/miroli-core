@@ -9,6 +9,7 @@ import {
   createDefaultConfiguration,
   defaultConfigurationFileSystem,
   loadConfiguration,
+  parseConfiguration,
   PRIMARY_FILE_NAME,
   type ConfigurationFileSystem,
   type ConfigurationSchemaValidator,
@@ -103,6 +104,10 @@ interface FaultFlags {
   failSyncDirectoryAfterPrimary?: boolean;
   failReadPrimary?: boolean;
   gatePrimaryRename?: boolean;
+  failReaddirOnce?: boolean;
+  readdirEntriesOnce?: string[] | undefined;
+  changePrimaryAfterReadOnce?: Uint8Array | undefined;
+  changeBackupAfterReadOnce?: Uint8Array | undefined;
 }
 
 function secretError(): Error & { code: string } {
@@ -158,7 +163,27 @@ function faultFileSystem(flags: FaultFlags): {
     },
     readFile: async (path) => {
       if (path.endsWith(PRIMARY_FILE_NAME) && oneShot("failReadPrimary")) throw secretError();
-      return real.readFile(path);
+      const data = await real.readFile(path);
+      if (path.endsWith(PRIMARY_FILE_NAME) && flags.changePrimaryAfterReadOnce !== undefined) {
+        const replacement = flags.changePrimaryAfterReadOnce;
+        flags.changePrimaryAfterReadOnce = undefined;
+        await writeFile(path, replacement);
+      }
+      if (path.endsWith(BACKUP_FILE_NAME) && flags.changeBackupAfterReadOnce !== undefined) {
+        const replacement = flags.changeBackupAfterReadOnce;
+        flags.changeBackupAfterReadOnce = undefined;
+        await writeFile(path, replacement);
+      }
+      return data;
+    },
+    readdir: async (path) => {
+      if (oneShot("failReaddirOnce")) throw secretError();
+      if (flags.readdirEntriesOnce !== undefined) {
+        const fake = flags.readdirEntriesOnce;
+        flags.readdirEntriesOnce = undefined;
+        return fake;
+      }
+      return real.readdir(path);
     },
     rename: async (from, to) => {
       if (to.endsWith(BACKUP_FILE_NAME)) {
@@ -1362,5 +1387,501 @@ describe("sequential migrations (test schemas A=10 -> B=11 -> C=12)", () => {
       role: "primary",
     });
     expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBytes);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MC-002C-R1 regressions.
+
+function v1ValidatorThrowingForRevision(
+  badRevision: number,
+): Record<number, ConfigurationSchemaValidator> {
+  return {
+    1: (input: unknown) => {
+      const revision = (input as { revision?: unknown }).revision;
+      if (revision === badRevision) throw new Error("validator-secret-boom");
+      const parsed = parseConfiguration(input);
+      return parsed.success
+        ? { success: true, value: parsed.value }
+        : { success: false, issues: parsed.issues };
+    },
+  };
+}
+
+describe("MC-002C-R1 F1: validator exceptions are not damage", () => {
+  it("throwing validator for the primary: recovery, no archive, no writes; retry loads revision 2", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
+    const backupBefore = await bytes(join(dir, BACKUP_FILE_NAME));
+    const listingBefore = await entries(dir);
+    const storage = loaderStorage(dir);
+
+    const result = await loadConfiguration(storage, {
+      validators: v1ValidatorThrowingForRevision(2),
+    });
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "primary-validation-unverifiable",
+      role: "primary",
+      stage: "validate",
+    });
+    expect(JSON.stringify(result)).not.toContain("validator-secret-boom");
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBefore);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
+    expect(await entries(dir)).toEqual(listingBefore);
+    expect(await archives(dir)).toEqual([]);
+
+    const retry = await loadConfiguration(storage);
+    expect(retry).toMatchObject({ status: "ready", source: "primary" });
+    if (retry.status === "ready") expect(retry.configuration.revision).toBe(2);
+  });
+
+  it("throwing validator only for the backup: primary stays ready with backup-unverifiable obstacle", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
+    const backupBefore = await bytes(join(dir, BACKUP_FILE_NAME));
+
+    const result = await loadConfiguration(loaderStorage(dir), {
+      validators: v1ValidatorThrowingForRevision(1),
+    });
+    expect(result.status).toBe("ready");
+    if (result.status === "ready") {
+      expect(result.configuration.revision).toBe(2);
+      expect(result.warnings).toContainEqual({
+        code: "backup-unverifiable",
+        role: "backup",
+        stage: "validate",
+      });
+      expect(result.writeObstacles).toContainEqual({
+        code: "backup-unverifiable",
+        role: "backup",
+        stage: "validate",
+      });
+    }
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBefore);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
+  });
+
+  it("throwing validator for the only usable copy: recovery, nothing archived or replaced", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const damaged = Buffer.from('{"damaged":true', "utf8");
+    await writeFile(join(dir, PRIMARY_FILE_NAME), damaged);
+    const backupBefore = await bytes(join(dir, BACKUP_FILE_NAME));
+    const listingBefore = await entries(dir);
+
+    const result = await loadConfiguration(loaderStorage(dir), {
+      validators: v1ValidatorThrowingForRevision(1),
+    });
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "backup-validation-unverifiable",
+      role: "backup",
+      stage: "validate",
+    });
+    expect(JSON.stringify(result)).not.toContain("validator-secret-boom");
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(damaged);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
+    expect(await entries(dir)).toEqual(listingBefore);
+  });
+
+  it("explicit success=false for the current schema is still damage: restore proceeds", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
+    const backupBefore = await bytes(join(dir, BACKUP_FILE_NAME));
+    const validators: Record<number, ConfigurationSchemaValidator> = {
+      1: (input: unknown) => {
+        if ((input as { revision?: unknown }).revision === 2) return { success: false };
+        const parsed = parseConfiguration(input);
+        return parsed.success
+          ? { success: true, value: parsed.value }
+          : { success: false, issues: parsed.issues };
+      },
+    };
+
+    const result = await loadConfiguration(loaderStorage(dir), { validators });
+    expect(result).toMatchObject({ status: "ready", source: "recovery", migrated: false });
+    if (result.status === "ready") expect(result.configuration.revision).toBe(1);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
+    const found = await archives(dir);
+    expect(found).toHaveLength(1);
+    expect(await bytes(join(dir, found[0] as string))).toEqual(primaryBefore);
+  });
+});
+
+function docWithOverflowScore(revision: number): Uint8Array {
+  const doc = config(revision);
+  const widget: WidgetInstance = {
+    id: "550e8400-e29b-41d4-a716-446655440000",
+    type: "clock",
+    settingsVersion: 1,
+    name: "Часы",
+    visible: true,
+    layouts: { portrait: { x: 0, y: 0, width: 100, height: 50, zIndex: 0, locked: false } },
+    style: {
+      opacity: 1,
+      backgroundColor: "transparent",
+      borderRadius: 0,
+      borderWidth: 0,
+      borderColor: "#FFFFFF",
+      padding: 0,
+      rotation: 0,
+    },
+    settings: { score: 0 },
+  };
+  doc.pages[0]?.widgets.push(widget);
+  const text = `${JSON.stringify(doc, null, 2)}\n`.replace('"score": 0', '"score": 1e400');
+  expect(text).toContain("1e400");
+  return Buffer.from(text, "utf8");
+}
+
+describe("MC-002C-R1 F2: validation sees the original values (1e400)", () => {
+  it("primary with 1e400 + valid backup: restore from backup, archive keeps original bytes", async () => {
+    const dir = await makeDir();
+    const overflow = docWithOverflowScore(2);
+    const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
+    await writeFile(join(dir, PRIMARY_FILE_NAME), overflow);
+    await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
+    // Sanity: the storage layer itself judges this file invalid.
+    expect((await new ConfigurationStorage(dir).readPrimary()).status).toBe("invalid");
+
+    const result = await loadConfiguration(loaderStorage(dir));
+    expect(result).toMatchObject({ status: "ready", source: "recovery", migrated: false });
+    if (result.status === "ready") expect(result.configuration.revision).toBe(1);
+    const found = await archives(dir);
+    expect(found).toHaveLength(1);
+    expect(await bytes(join(dir, found[0] as string))).toEqual(overflow);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(backupBytes);
+  });
+
+  it("primary with 1e400 and no backup: recovery without writes", async () => {
+    const dir = await makeDir();
+    const overflow = docWithOverflowScore(2);
+    await writeFile(join(dir, PRIMARY_FILE_NAME), overflow);
+    const listingBefore = await entries(dir);
+
+    const result = await loadConfiguration(loaderStorage(dir));
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "primary-damaged-no-usable-backup",
+      role: "primary",
+      stage: "validate",
+    });
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(overflow);
+    expect(await entries(dir)).toEqual(listingBefore);
+  });
+
+  it("backup with 1e400 + valid primary: ready primary with backup-damaged warning, files unchanged", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const overflowBackup = docWithOverflowScore(1);
+    await writeFile(join(dir, BACKUP_FILE_NAME), overflowBackup);
+    const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
+
+    const result = await loadConfiguration(loaderStorage(dir));
+    expect(result.status).toBe("ready");
+    if (result.status === "ready") {
+      expect(result.configuration.revision).toBe(2);
+      expect(result.warnings).toContainEqual({
+        code: "backup-damaged",
+        role: "backup",
+        stage: "validate",
+      });
+      expect(result.writeObstacles).toEqual([]);
+    }
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBefore);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(overflowBackup);
+  });
+
+  it("intermediate migration validator sees Infinity (not null) and rejects before publication", async () => {
+    const dir = await makeDir();
+    const primaryBytes = await writeDoc(join(dir, PRIMARY_FILE_NAME), {
+      schemaVersion: 10,
+      revision: 7,
+      label: "A",
+    });
+    let seenScore: unknown;
+    const validators: Record<number, ConfigurationSchemaValidator> = {
+      ...testValidators,
+      11: (input: unknown) => {
+        seenScore = (input as { score?: unknown }).score;
+        if (typeof seenScore !== "number" || !Number.isFinite(seenScore)) {
+          return {
+            success: false,
+            issues: [{ code: "invalid_value", path: "score", message: "score must be finite" }],
+          };
+        }
+        return testValidator(11)(input);
+      },
+    };
+
+    const result = await loadConfiguration(
+      loaderStorage(dir),
+      migrationOptions({
+        validators,
+        migrations: {
+          10: (doc) => ({ ...(doc as TestDocument), schemaVersion: 11, b: true, score: Infinity }),
+          11: step11,
+        },
+      }),
+    );
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "migration-failed",
+      reason: "validation-failed",
+      role: "primary",
+    });
+    expect(seenScore).toBe(Infinity);
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBytes);
+    expect(await entries(dir)).toEqual([PRIMARY_FILE_NAME]);
+  });
+});
+
+describe("MC-002C-R1 F3: non-positive schema versions are damage, not migrations", () => {
+  it.each([0, -1])(
+    "primary schemaVersion %i + valid backup: archived and restored",
+    async (version) => {
+      const dir = await makeDir();
+      const badPrimary = Buffer.from(
+        JSON.stringify({ schemaVersion: version, revision: 3, label: "bad" }),
+        "utf8",
+      );
+      const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
+      await writeFile(join(dir, PRIMARY_FILE_NAME), badPrimary);
+      await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
+      expect((await new ConfigurationStorage(dir).readPrimary()).status).toBe("invalid");
+
+      const result = await loadConfiguration(loaderStorage(dir));
+      expect(result).toMatchObject({ status: "ready", source: "recovery", migrated: false });
+      if (result.status === "ready") expect(result.configuration.revision).toBe(1);
+      const found = await archives(dir);
+      expect(found).toHaveLength(1);
+      expect(await bytes(join(dir, found[0] as string))).toEqual(badPrimary);
+      expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+    },
+  );
+
+  it.each([0, -1])(
+    "valid primary + backup schemaVersion %i: ready with backup-damaged, no writes",
+    async (version) => {
+      const dir = await makeDir();
+      await seedTo(dir, 2);
+      const badBackup = Buffer.from(
+        JSON.stringify({ schemaVersion: version, revision: 1, label: "bad" }),
+        "utf8",
+      );
+      await writeFile(join(dir, BACKUP_FILE_NAME), badBackup);
+      const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
+
+      const result = await loadConfiguration(loaderStorage(dir));
+      expect(result.status).toBe("ready");
+      if (result.status === "ready") {
+        expect(result.configuration.revision).toBe(2);
+        expect(result.warnings).toContainEqual({
+          code: "backup-damaged",
+          role: "backup",
+          stage: "validate",
+        });
+        expect(result.writeObstacles).toEqual([]);
+      }
+      expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBefore);
+      expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(badBackup);
+    },
+  );
+});
+
+describe("MC-002C-R1 F4: first launch reconciles both inspections", () => {
+  it("one-shot readdir EIO on an empty directory: unconfirmed, factory not called; retry initializes", async () => {
+    const dir = await makeDir();
+    const flags: FaultFlags = { failReaddirOnce: true };
+    const { fileSystem } = faultFileSystem(flags);
+    const storage = loaderStorage(dir, fileSystem);
+    let calls = 0;
+    const factory = (): MiroliConfiguration => {
+      calls += 1;
+      return createDefaultConfiguration({
+        timeZone: "Europe/Moscow",
+        uuid: () => "11111111-1111-4111-8111-000000000001",
+      });
+    };
+
+    const first = await loadConfiguration(storage, {
+      allowInitialization: true,
+      createDefaultConfiguration: factory,
+    });
+    expect(first).toMatchObject({
+      status: "recovery",
+      code: "initialization-unconfirmed",
+      role: "primary",
+    });
+    expect(JSON.stringify(first)).not.toContain("injected-secret-boom");
+    expect(calls).toBe(0);
+    expect(await entries(dir)).toEqual([]);
+
+    const retry = await loadConfiguration(storage, {
+      allowInitialization: true,
+      createDefaultConfiguration: factory,
+    });
+    expect(retry).toMatchObject({ status: "ready", source: "initialization" });
+    expect(calls).toBe(1);
+    expect(await entries(dir)).toEqual([PRIMARY_FILE_NAME]);
+  });
+
+  it("first listing non-empty, second empty: contradictory observations refuse initialization", async () => {
+    const dir = await makeDir();
+    const flags: FaultFlags = { readdirEntriesOnce: ["stale.txt"] };
+    const { fileSystem } = faultFileSystem(flags);
+    let calls = 0;
+
+    const result = await loadConfiguration(loaderStorage(dir, fileSystem), {
+      allowInitialization: true,
+      createDefaultConfiguration: () => {
+        calls += 1;
+        return config(1);
+      },
+    });
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "initialization-directory-not-empty",
+      role: "primary",
+    });
+    expect(calls).toBe(0);
+    expect(await entries(dir)).toEqual([]);
+  });
+
+  it("allowInitialization with a non-v1 target and the standard factory: refused before any write", async () => {
+    const dir = join(await makeDir(), "data");
+    const result = await loadConfiguration(
+      loaderStorage(dir),
+      migrationOptions({ allowInitialization: true }),
+    );
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "initialization-failed",
+      role: "primary",
+    });
+    expect(await pathExists(dir)).toBe(false);
+  });
+});
+
+describe("MC-002C-R1 F5: bounded storage publications", () => {
+  it("direct restoreFromBackup refuses a future-schema primary even with exact expected bytes", async () => {
+    const dir = await makeDir();
+    const future = Buffer.from(JSON.stringify({ schemaVersion: 2 }), "utf8");
+    const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
+    await writeFile(join(dir, PRIMARY_FILE_NAME), future);
+    await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
+    const listingBefore = await entries(dir);
+
+    const result = await loaderStorage(dir).restoreFromBackup({
+      expectedPrimaryBytes: future,
+      expectedBackupBytes: backupBytes,
+      targetSchemaVersion: 1,
+    });
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(future);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+    expect(await entries(dir)).toEqual(listingBefore);
+  });
+
+  it("direct restoreFromBackup refuses a valid primary with a damaged backup", async () => {
+    const dir = await makeDir();
+    await seedTo(dir, 2);
+    const primaryBytes = await bytes(join(dir, PRIMARY_FILE_NAME));
+    const damagedBackup = Buffer.from("{", "utf8");
+    await writeFile(join(dir, BACKUP_FILE_NAME), damagedBackup);
+
+    const result = await loaderStorage(dir).restoreFromBackup({
+      expectedPrimaryBytes: primaryBytes,
+      expectedBackupBytes: damagedBackup,
+      targetSchemaVersion: 1,
+    });
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(primaryBytes);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(damagedBackup);
+    expect(await archives(dir)).toEqual([]);
+  });
+
+  it("direct publishMigratedPrimary refuses a future-schema primary", async () => {
+    const dir = await makeDir();
+    const future = Buffer.from(JSON.stringify({ schemaVersion: 2 }), "utf8");
+    const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
+    await writeFile(join(dir, PRIMARY_FILE_NAME), future);
+    await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
+    const candidate = Buffer.from(`${JSON.stringify(config(3), null, 2)}\n`, "utf8");
+
+    const result = await loaderStorage(dir).publishMigratedPrimary({
+      candidateBytes: candidate,
+      expectedPrimaryBytes: future,
+      targetSchemaVersion: 1,
+    });
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(future);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+  });
+
+  it("direct migrated restore refuses a candidate whose revision is not backup revision + 1", async () => {
+    const dir = await makeDir();
+    const backupBytes = await writeDoc(join(dir, BACKUP_FILE_NAME), {
+      schemaVersion: 10,
+      revision: 3,
+      label: "A",
+    });
+    const candidate = Buffer.from(
+      `${JSON.stringify({ schemaVersion: 12, revision: 99, label: "A", b: true, c: true }, null, 2)}\n`,
+      "utf8",
+    );
+
+    const result = await loaderStorage(dir).restoreFromBackup({
+      expectedPrimaryBytes: null,
+      expectedBackupBytes: backupBytes,
+      targetSchemaVersion: 12,
+      validators: testValidators,
+      migratedCandidateBytes: candidate,
+    });
+    expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });
+    expect(await pathExists(join(dir, PRIMARY_FILE_NAME))).toBe(false);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+  });
+
+  it("primary changed between loader selection and publication: configuration-changed-during-load, no archive", async () => {
+    const dir = await makeDir();
+    const { backupBytes } = await seedDamagedPrimary(dir);
+    const replacement = Buffer.from(`${JSON.stringify(config(9), null, 2)}\n`, "utf8");
+    const flags: FaultFlags = { changePrimaryAfterReadOnce: replacement };
+    const { fileSystem } = faultFileSystem(flags);
+
+    const result = await loadConfiguration(loaderStorage(dir, fileSystem));
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "configuration-changed-during-load",
+      role: "primary",
+    });
+    expect(await bytes(join(dir, PRIMARY_FILE_NAME))).toEqual(replacement);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(backupBytes);
+    expect(await archives(dir)).toEqual([]);
+  });
+
+  it("backup changed between loader selection and publication: configuration-changed-during-load, primary untouched", async () => {
+    const dir = await makeDir();
+    const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
+    await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
+    const replacement = Buffer.from(`${JSON.stringify(config(9), null, 2)}\n`, "utf8");
+    const flags: FaultFlags = { changeBackupAfterReadOnce: replacement };
+    const { fileSystem } = faultFileSystem(flags);
+
+    const result = await loadConfiguration(loaderStorage(dir, fileSystem));
+    expect(result).toMatchObject({
+      status: "recovery",
+      code: "configuration-changed-during-load",
+      role: "backup",
+    });
+    expect(await pathExists(join(dir, PRIMARY_FILE_NAME))).toBe(false);
+    expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(replacement);
+    expect(await archives(dir)).toEqual([]);
   });
 });
