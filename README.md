@@ -383,17 +383,53 @@ const retry = await loadConfiguration(storage, { allowInitialization: false });
 Ограничения Windows: синхронизация каталога недоступна (файл
 синхронизируется, публикация — rename); символические ссылки могут быть
 недоступны учётной записи, платформенные тесты тогда явно пропускаются;
-режим `0600` применяется только на POSIX. Подключение загрузчика к
-реальному запуску backend и диагностике в панели — впереди (MC-002E);
-очередь правок и защита от устаревших клиентов — MC-002D.
+режим `0600` применяется только на POSIX.
+
+## Менеджер конфигурации (MC-002D)
+
+Один экземпляр управляет одним хранилищем. Загрузки и сохранения идут
+в общей очереди. После загрузки все изменения проходят через менеджер.
+
+```ts
+import {
+  ConfigurationManager,
+  ConfigurationStorage,
+  resolveDataDir,
+} from "./configuration/index.js";
+
+const manager = new ConfigurationManager(new ConfigurationStorage(resolveDataDir()));
+await manager.load(); // allowInitialization: true только для подтверждённого первого запуска
+const snapshot = manager.getSnapshot();
+if (snapshot.status === "ready" && !snapshot.lastLoad.writeObstacles.length) {
+  snapshot.configuration.device.name = "Прихожая";
+  const result = await manager.save({
+    expected: snapshot.version,
+    candidate: snapshot.configuration,
+  });
+  if (result.status === "conflict") console.log(result.current);
+}
+```
+
+Две вкладки получили G1/7. Первая правка создаёт G1/8, вторая получает
+`conflict`. Нужно заново прочитать снимок и согласовать правки. Подставлять
+текущую версию в старый запрос нельзя. Идентификатор загрузки `generationId`
+живёт только в памяти и меняется при каждой успешной загрузке, даже когда
+ревизия совпала. При `unchanged` файлы и версия сохраняются без изменений.
+`subscribe` сообщает версию только после подтверждённой записи и возвращает
+функцию отписки.
+
+При `commit-uncertain` менеджер переходит в `recovery` и сверяет оба файла.
+Даже видимый в основном файле кандидат не гарантирует сохранность после
+сбоя питания. Автоматического повтора и отката нет. После устранения причины
+вызовите `await manager.load()` и получите свежий снимок. В состоянии
+`ready` предупреждения сами по себе допускают запись, а препятствия
+`lastLoad.writeObstacles` требуют устранения причины и повторной загрузки.
 
 ## Текущие ограничения (MC-001)
 
 - Нет widget runtime/SDK, layout engine, каталога виджетов, авторизации,
-  базы данных, systemd и интеграции с Raspberry Pi. Загрузчик конфигурации
-  (MC-002C) реализован, но к запуску сервера ещё не подключён: подключение
-  к старту backend и диагностике в панели — MC-002E, Configuration
-  Manager — MC-002D.
+  базы данных, systemd и интеграции с Raspberry Pi. Подключение менеджера
+  к запуску backend и диагностике в панели запланировано на MC-002E.
 - Socket.IO идентификация клиента — только handshake query `kind`
   (bootstrap-этап, не механизм безопасности).
 - Общие контракты лежат в `packages/shared` и собираются в `dist`;
