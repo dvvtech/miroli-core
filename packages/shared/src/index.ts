@@ -93,3 +93,4 @@ export interface SocketData {
 
 export * from "./configuration.js";
 export * from "./widgets/manifest.js";
+export * from "./widgets/settings.js";
