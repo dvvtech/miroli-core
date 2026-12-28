@@ -9,3 +9,17 @@ export {
   parseConfiguration,
   type ParseConfigurationResult,
 } from "./parse.js";
+export {
+  BACKUP_FILE_NAME,
+  ConfigurationStorage,
+  defaultConfigurationFileSystem,
+  PRIMARY_FILE_NAME,
+  resolveDataDir,
+  type ConfigurationFileRole,
+  type ConfigurationFileSystem,
+  type ConfigurationReadResult,
+  type ConfigurationStorageStage,
+  type ConfigurationWriteResult,
+  type StorageEntryInfo,
+  type StorageFileHandle,
+} from "./storage.js";
