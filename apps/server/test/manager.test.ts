@@ -372,3 +372,61 @@ it("notifies in order and lets observers enqueue another save", async () => {
   await pending;
   expect(seen).toEqual([2, 3]);
 });
+
+it("reserves the reload before reading options and rejects stale reentrant saves on failure", async () => {
+  const initial = await start();
+  const before = await readFile(primary);
+  let pending: ReturnType<ConfigurationManager["save"]> | undefined;
+  const reload = manager.load({
+    get allowInitialization(): boolean {
+      pending = manager.save(edit(initial));
+      throw new Error("SECRET");
+    },
+  });
+  expect(await reload).toEqual({ status: "recovery", code: "load-failed" });
+  expect(await pending).toEqual({ status: "not-ready" });
+  expect(await readFile(primary)).toEqual(before);
+  const fresh = ready(await manager.load());
+  expect((await manager.save(edit(initial))).status).toBe("conflict");
+  expect((await manager.save(edit(fresh))).status).toBe("saved");
+});
+
+it("does not commit a change from zero to negative zero", async () => {
+  const initial = await start();
+  const replace = vi.spyOn(storage, "replace");
+  initial.configuration.display.rotation = -0;
+  const result = await manager.save({
+    expected: initial.version,
+    candidate: initial.configuration,
+  });
+  expect(result.status).toBe("unchanged");
+  expect(replace).not.toHaveBeenCalled();
+  expect(Object.is(initial.configuration.display.rotation, -0)).toBe(true);
+});
+
+it("matches the published candidate when JSON writes a negative zero as zero", async () => {
+  const initial = await start();
+  const request = edit(initial);
+  request.candidate.pages[0]!.widgets.push({
+    id: randomUUID(),
+    type: "unknown",
+    settingsVersion: 1,
+    name: "W",
+    visible: true,
+    style: { ...DEFAULT_WIDGET_STYLE, rotation: -0 },
+    layouts: { portrait: { x: -0, y: 1, width: 100, height: 100, zIndex: -0, locked: false } },
+    settings: { samples: [-0] },
+  });
+  const replace = storage.replace.bind(storage);
+  vi.spyOn(storage, "replace").mockImplementationOnce(async (candidate) => {
+    const result = await replace(candidate);
+    if (result.status !== "saved") return result;
+    throw new Error("Lost confirmation");
+  });
+  expect(await manager.save(request)).toMatchObject({
+    status: "commit-uncertain",
+    diagnostic: { match: "candidate" },
+  });
+  expect(manager.getSnapshot().status).toBe("recovery");
+  expect(ready(await manager.load()).version.revision).toBe(2);
+});
