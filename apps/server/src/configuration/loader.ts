@@ -334,7 +334,9 @@ function classify(
     // (from the validator or the lossless clone) means the check could
     // not be completed — that is NEVER treated as damage, so a healthy
     // file is not archived and replaced because a validator failed.
-    validated = validator(deepCloneValue(raw.value));
+    // parseConfiguration is non-mutating and bounds settings depth itself.
+    // Recursing over the entire input first could exhaust the call stack.
+    validated = validator(validator === parseConfiguration ? raw.value : deepCloneValue(raw.value));
   } catch {
     return { kind: "unverifiable", bytes: raw.bytes };
   }
@@ -440,12 +442,7 @@ export async function loadConfiguration<T = MiroliConfiguration>(
 ): Promise<ConfigurationLoadResult<T>> {
   const targetSchemaVersion = options.targetSchemaVersion ?? CONFIGURATION_SCHEMA_VERSION;
   const validators: Readonly<Record<number, ConfigurationSchemaValidator>> = options.validators ?? {
-    [CONFIGURATION_SCHEMA_VERSION]: (input: unknown) => {
-      const result = parseConfiguration(input);
-      return result.success
-        ? { success: true, value: result.value }
-        : { success: false, issues: result.issues };
-    },
+    [CONFIGURATION_SCHEMA_VERSION]: parseConfiguration,
   };
   const steps = options.migrations;
 
@@ -709,13 +706,17 @@ export async function loadConfiguration<T = MiroliConfiguration>(
   if (sawEntries) {
     return recovery("initialization-directory-not-empty", { role: "primary", stage: "stat" });
   }
-  const inspectionsAgree =
-    (inspection.status === "missing" && freshInspection.status === "missing") ||
-    (inspection.status === "ok" && freshInspection.status === "ok");
-  const readsAgree =
-    (primary.kind === "missing" && backup.kind === "missing") ||
-    (primary.kind === "directory-missing" && backup.kind === "directory-missing");
-  if (!inspectionsAgree || !readsAgree) {
+  const confirmedMissing =
+    inspection.status === "missing" &&
+    freshInspection.status === "missing" &&
+    primary.kind === "directory-missing" &&
+    backup.kind === "directory-missing";
+  const confirmedEmpty =
+    inspection.status === "ok" &&
+    freshInspection.status === "ok" &&
+    primary.kind === "missing" &&
+    backup.kind === "missing";
+  if (!confirmedMissing && !confirmedEmpty) {
     return recovery("initialization-unconfirmed", { role: "primary", stage: "stat" });
   }
 

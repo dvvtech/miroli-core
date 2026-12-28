@@ -96,7 +96,7 @@ function specialConfig(): { value: MiroliConfiguration; bytes: Uint8Array } {
   return { value, bytes: Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8") };
 }
 
-interface FaultFlags {
+interface BooleanFaultFlags {
   failArchiveCreate?: boolean;
   archiveNameConflict?: boolean;
   failPrimaryRenameBefore?: boolean;
@@ -105,6 +105,9 @@ interface FaultFlags {
   failReadPrimary?: boolean;
   gatePrimaryRename?: boolean;
   failReaddirOnce?: boolean;
+}
+
+interface FaultFlags extends BooleanFaultFlags {
   readdirEntriesOnce?: string[] | undefined;
   changePrimaryAfterReadOnce?: Uint8Array | undefined;
   changeBackupAfterReadOnce?: Uint8Array | undefined;
@@ -140,7 +143,7 @@ function faultFileSystem(flags: FaultFlags): {
   let releaseResolve!: () => void;
   const entered = new Promise<void>((resolve) => (enteredResolve = resolve));
   const gate = new Promise<void>((resolve) => (releaseResolve = resolve));
-  const oneShot = (key: keyof FaultFlags): boolean => {
+  const oneShot = (key: keyof BooleanFaultFlags): boolean => {
     if (!flags[key]) return false;
     flags[key] = false;
     return true;
@@ -1883,5 +1886,53 @@ describe("MC-002C-R1 F5: bounded storage publications", () => {
     expect(await pathExists(join(dir, PRIMARY_FILE_NAME))).toBe(false);
     expect(await bytes(join(dir, BACKUP_FILE_NAME))).toEqual(replacement);
     expect(await archives(dir)).toEqual([]);
+  });
+});
+
+describe("MC-002C-R2", () => {
+  it.each(["missing", "empty"])(
+    "refuses conflicting %s directory inspections and file reads",
+    async (observed) => {
+      const dir = await makeDir();
+      const storage = loaderStorage(dir);
+      if (observed === "missing") {
+        storage.inspectDataDirectory = async () => ({ status: "missing" });
+      } else {
+        storage.readRawPrimary = async () => ({ status: "directory-missing", role: "primary" });
+        storage.readRawBackup = async () => ({ status: "directory-missing", role: "backup" });
+      }
+      let factoryCalls = 0;
+      const result = await loadConfiguration(storage, {
+        allowInitialization: true,
+        createDefaultConfiguration: () => {
+          factoryCalls++;
+          return config(1);
+        },
+      });
+      expect(result).toMatchObject({ status: "recovery", code: "initialization-unconfirmed" });
+      expect(factoryCalls).toBe(0);
+      expect(await entries(dir)).toEqual([]);
+    },
+  );
+
+  it("uses the v1 validator's depth bound before cloning deeply nested settings", async () => {
+    const dir = await makeDir();
+    const primary = join(dir, PRIMARY_FILE_NAME);
+    const backup = join(dir, BACKUP_FILE_NAME);
+    const corrupted = JSON.stringify(specialConfig().value).replace(
+      '"SECRET-SETTING"',
+      "[".repeat(5000) + "0" + "]".repeat(5000),
+    );
+    const valid = JSON.stringify(config(1));
+    await writeFile(primary, corrupted);
+    await writeFile(backup, valid);
+    const storage = loaderStorage(dir);
+    expect((await storage.readPrimary()).status).toBe("invalid");
+    expect(await loadConfiguration(storage)).toMatchObject({ status: "ready", source: "recovery" });
+    const found = await archives(dir);
+    expect(found).toHaveLength(1);
+    expect(await readFile(join(dir, found[0]!), "utf8")).toBe(corrupted);
+    expect(await readFile(primary, "utf8")).toBe(valid);
+    expect(await readFile(backup, "utf8")).toBe(valid);
   });
 });
