@@ -122,6 +122,96 @@ Backend завершается по `SIGINT`/`SIGTERM` с закрытием HTT
 GitHub Actions (`.github/workflows/ci.yml`): Node 22 на Ubuntu и Windows —
 `npm ci`, `format:check`, `lint`, `typecheck`, `build`, `test`.
 
+## Конфигурация: модель v1 (MC-002A)
+
+Общие типы документа лежат в `@miroli/shared`, фабрика и валидатор — в
+`apps/server/src/configuration/` (`createDefaultConfiguration()`,
+`parseConfiguration(input: unknown)`). Это только in-memory модель:
+файловое хранение появится на следующих этапах. `apps/server/src/config.ts`
+по-прежнему отвечает только за HOST/PORT запуска backend.
+
+Правила формата:
+
+- Поддерживается только `schemaVersion: 1`. Будущее целое значение > 1 даёт
+  отдельную ошибку `unsupported_schema_version` до проверки структуры v1;
+  отсутствие версии, строка, `0` или дробное значение — ошибка формата.
+- Объекты Core строго типизированы: неизвестные поля отклоняются, строки
+  в числа не конвертируются. Единственное место со значениями по умолчанию —
+  поля `style` виджета (и сам `style`): применяются значения из канонического
+  примера. Повреждённые обязательные поля молча не исправляются.
+- `pages` — минимум одна страница, ID страниц — уникальные UUID,
+  `activePageId` ссылается на существующую страницу; UUID экземпляров
+  уникальны среди всех страниц, повторение типа виджета допустимо.
+- `layouts` содержит хотя бы одну раскладку (`portrait`/`landscape`); вторая
+  автоматически не создаётся. Координаты могут быть дробными, пересечения
+  разрешены; размер холста на этом этапе не проверяется.
+- `settings` виджета — произвольный JSON-объект: неизвестные ключи и данные
+  недоступных виджетов (включая будущие `settingsVersion`) сохраняются
+  как есть (глубокая копия), бизнес-правила виджета не проверяются.
+- Цвета фона и оформления — только подмножество `#RRGGBB`, `#RRGGBBAA`
+  и `transparent`. Произвольные CSS-выражения не поддерживаются.
+- Ошибки валидации: `{ code, path, message }` (пути вида
+  `pages[0].widgets[0].style.opacity`). Вход не изменяется, исходный
+  документ и значения настроек в ошибки не попадают. Проверка не
+  увеличивает `revision`.
+
+`createDefaultConfiguration({ timeZone?, uuid? })` создаёт независимую
+начальную конфигурацию: имя `Miroli`, язык `ru`, часовой пояс — системный
+(при недоступности — `UTC`), одна пустая страница «Главная» с чёрным фоном.
+`timeZone` и генератор UUID можно подставить в тестах; фабрика вызывается
+только явно и никогда — автоматически при ошибке валидации.
+
+Проверяемый пример: канонический документ с виджетом часов зафиксирован
+типом `MiroliConfiguration` и прогоняется в
+`apps/server/test/configuration.test.ts` (включая JSON round-trip):
+
+```json
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "device": { "name": "Miroli", "language": "ru", "timeZone": "Europe/Moscow" },
+  "display": { "rotation": 90 },
+  "editor": { "showGrid": true, "snapToGrid": true, "gridSize": 30 },
+  "activePageId": "b294288c-e4fc-4473-96aa-38086abd2244",
+  "pages": [
+    {
+      "id": "b294288c-e4fc-4473-96aa-38086abd2244",
+      "name": "Главная",
+      "background": { "color": "#000000" },
+      "widgets": [
+        {
+          "id": "550e8400-e29b-41d4-a716-446655440000",
+          "type": "clock",
+          "settingsVersion": 1,
+          "name": "Московское время",
+          "visible": true,
+          "layouts": {
+            "portrait": {
+              "x": 60,
+              "y": 90,
+              "width": 480,
+              "height": 180,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": { "showSeconds": true, "timeFormat": 24, "color": "#FFFFFF" }
+        }
+      ]
+    }
+  ]
+}
+```
+
 ## Текущие ограничения (MC-001)
 
 - Нет widget runtime/SDK, layout engine, хранения конфигурации, каталога

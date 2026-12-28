@@ -33,3 +33,5 @@ export interface ServerToClientEvents {
 export interface SocketData {
   clientKind?: ClientKind | undefined;
 }
+
+export * from "./configuration.js";
