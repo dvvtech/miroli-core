@@ -31,11 +31,28 @@ const COLOR_PATTERN = /^#(?:[0-9a-f]{6}|[0-9a-f]{8})$/i;
 const ROTATIONS: readonly number[] = [0, 90, 180, 270];
 const ORIENTATIONS: readonly LayoutOrientation[] = ["portrait", "landscape"];
 
+/** Maximum container (object/array) nesting depth inside widget settings. */
+export const MAX_SETTINGS_DEPTH = 128;
+
 type RecordValue = { [key: string]: unknown };
 type Issues = ConfigurationValidationIssue[];
 
-function isRecord(value: unknown): value is RecordValue {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+/**
+ * Accepts only plain JSON objects (Object.prototype or null prototype).
+ * Dates, Maps, Sets and arbitrary class instances are not JSON data.
+ */
+function isPlainObject(value: unknown): value is RecordValue {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.hasOwn(obj, key);
+}
+
+function normalizeUuid(value: string | undefined): string | undefined {
+  return value !== undefined && UUID_PATTERN.test(value) ? value.toLowerCase() : value;
 }
 
 function issue(
@@ -64,14 +81,14 @@ function checkKeys(
     }
   }
   for (const key of required) {
-    if (!(key in obj)) {
+    if (!hasOwn(obj, key)) {
       issue(issues, "missing_field", childPath(path, key), `Missing required field "${key}"`);
     }
   }
 }
 
 function asRecord(value: unknown, path: string, issues: Issues): RecordValue | undefined {
-  if (!isRecord(value)) {
+  if (!isPlainObject(value)) {
     issue(issues, "invalid_type", path, "Expected an object");
     return undefined;
   }
@@ -145,6 +162,10 @@ function isValidLanguageTag(value: string): boolean {
 
 function isValidTimeZone(value: string): boolean {
   if (value.trim() !== value || value === "") return false;
+  // Intl.DateTimeFormat also accepts numeric UTC offsets ("+03:00", "+03",
+  // "-0500"); v1 requires named IANA identifiers ("Europe/Moscow", "UTC",
+  // "Etc/GMT+3", ...), so reject a leading sign/digit offset outright.
+  if (/^[+-]\d/.test(value)) return false;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: value });
     return true;
@@ -158,6 +179,7 @@ function parseJsonValue(
   path: string,
   issues: Issues,
   ancestors: Set<object>,
+  depth: number,
 ): JsonValue | undefined {
   if (value === null || typeof value === "string" || typeof value === "boolean") {
     return value;
@@ -174,32 +196,57 @@ function parseJsonValue(
       issue(issues, "invalid_value", path, "Settings must not contain cycles");
       return undefined;
     }
+    if (depth > MAX_SETTINGS_DEPTH) {
+      issue(
+        issues,
+        "invalid_value",
+        path,
+        `Settings exceed maximum nesting depth of ${MAX_SETTINGS_DEPTH}`,
+      );
+      return undefined;
+    }
     ancestors.add(value);
     const out: JsonValue[] = [];
     let ok = true;
     for (let i = 0; i < value.length; i++) {
-      const item = parseJsonValue(value[i], `${path}[${i}]`, issues, ancestors);
+      if (!hasOwn(value, String(i))) {
+        issue(issues, "invalid_value", `${path}[${i}]`, "Settings arrays must not contain holes");
+        ok = false;
+        continue;
+      }
+      const item = parseJsonValue(value[i], `${path}[${i}]`, issues, ancestors, depth + 1);
       if (item === undefined) ok = false;
       else out.push(item);
     }
     ancestors.delete(value);
     return ok ? out : undefined;
   }
-  if (isRecord(value)) {
+  if (isPlainObject(value)) {
     if (ancestors.has(value)) {
       issue(issues, "invalid_value", path, "Settings must not contain cycles");
       return undefined;
     }
+    if (depth > MAX_SETTINGS_DEPTH) {
+      issue(
+        issues,
+        "invalid_value",
+        path,
+        `Settings exceed maximum nesting depth of ${MAX_SETTINGS_DEPTH}`,
+      );
+      return undefined;
+    }
     ancestors.add(value);
-    const out: { [key: string]: JsonValue } = {};
+    // Object.fromEntries defines own properties, so keys like "__proto__"
+    // are preserved as data instead of mutating the prototype.
+    const entries: [string, JsonValue][] = [];
     let ok = true;
     for (const [key, entry] of Object.entries(value)) {
-      const parsed = parseJsonValue(entry, childPath(path, key), issues, ancestors);
+      const parsed = parseJsonValue(entry, childPath(path, key), issues, ancestors, depth + 1);
       if (parsed === undefined) ok = false;
-      else out[key] = parsed;
+      else entries.push([key, parsed]);
     }
     ancestors.delete(value);
-    return ok ? out : undefined;
+    return ok ? Object.fromEntries(entries) : undefined;
   }
   issue(issues, "invalid_type", path, "Settings values must be JSON-compatible");
   return undefined;
@@ -213,7 +260,7 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
   checkKeys(obj, allowed, [], path, issues);
 
   const style: WidgetStyle = { ...DEFAULT_WIDGET_STYLE };
-  if ("opacity" in obj) {
+  if (hasOwn(obj, "opacity")) {
     const opacity = asFiniteNumber(obj.opacity, childPath(path, "opacity"), issues);
     if (opacity !== undefined) {
       if (opacity < 0 || opacity > 1) {
@@ -228,16 +275,16 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
       }
     }
   }
-  if ("backgroundColor" in obj) {
+  if (hasOwn(obj, "backgroundColor")) {
     const color = asColor(obj.backgroundColor, childPath(path, "backgroundColor"), issues);
     if (color !== undefined) style.backgroundColor = color;
   }
-  if ("borderColor" in obj) {
+  if (hasOwn(obj, "borderColor")) {
     const color = asColor(obj.borderColor, childPath(path, "borderColor"), issues);
     if (color !== undefined) style.borderColor = color;
   }
   for (const key of ["borderRadius", "borderWidth", "padding"] as const) {
-    if (key in obj) {
+    if (hasOwn(obj, key)) {
       const num = asFiniteNumber(obj[key], childPath(path, key), issues);
       if (num !== undefined) {
         if (num < 0) {
@@ -248,7 +295,7 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
       }
     }
   }
-  if ("rotation" in obj) {
+  if (hasOwn(obj, "rotation")) {
     const num = asFiniteNumber(obj.rotation, childPath(path, "rotation"), issues);
     if (num !== undefined) style.rotation = num;
   }
@@ -261,12 +308,14 @@ function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout
   const fields = ["x", "y", "width", "height", "zIndex", "locked"];
   checkKeys(obj, fields, fields, path, issues);
 
-  const x = "x" in obj ? asFiniteNumber(obj.x, childPath(path, "x"), issues) : undefined;
-  const y = "y" in obj ? asFiniteNumber(obj.y, childPath(path, "y"), issues) : undefined;
-  const width =
-    "width" in obj ? asFiniteNumber(obj.width, childPath(path, "width"), issues) : undefined;
-  const height =
-    "height" in obj ? asFiniteNumber(obj.height, childPath(path, "height"), issues) : undefined;
+  const x = hasOwn(obj, "x") ? asFiniteNumber(obj.x, childPath(path, "x"), issues) : undefined;
+  const y = hasOwn(obj, "y") ? asFiniteNumber(obj.y, childPath(path, "y"), issues) : undefined;
+  const width = hasOwn(obj, "width")
+    ? asFiniteNumber(obj.width, childPath(path, "width"), issues)
+    : undefined;
+  const height = hasOwn(obj, "height")
+    ? asFiniteNumber(obj.height, childPath(path, "height"), issues)
+    : undefined;
   if (x !== undefined && x < 0)
     issue(issues, "invalid_value", childPath(path, "x"), "Must be non-negative");
   if (y !== undefined && y < 0)
@@ -277,7 +326,7 @@ function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout
     issue(issues, "invalid_value", childPath(path, "height"), "Must be positive");
 
   let zIndex: number | undefined;
-  if ("zIndex" in obj) {
+  if (hasOwn(obj, "zIndex")) {
     const raw = obj.zIndex;
     if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
       issue(
@@ -290,8 +339,9 @@ function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout
       zIndex = raw;
     }
   }
-  const locked =
-    "locked" in obj ? asBoolean(obj.locked, childPath(path, "locked"), issues) : undefined;
+  const locked = hasOwn(obj, "locked")
+    ? asBoolean(obj.locked, childPath(path, "locked"), issues)
+    : undefined;
 
   if (
     x === undefined ||
@@ -314,7 +364,7 @@ function parseLayouts(
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
   checkKeys(obj, ORIENTATIONS, [], path, issues);
-  const present = ORIENTATIONS.filter((orientation) => orientation in obj);
+  const present = ORIENTATIONS.filter((orientation) => hasOwn(obj, orientation));
   if (present.length === 0) {
     issue(issues, "invalid_value", path, "Layouts must contain portrait, landscape, or both");
     return undefined;
@@ -360,7 +410,7 @@ function parseWidget(
   );
 
   let id: string | undefined;
-  if ("id" in obj) {
+  if (hasOwn(obj, "id")) {
     const rawId = asNonBlankString(obj.id, childPath(path, "id"), issues);
     if (rawId !== undefined) {
       if (!UUID_PATTERN.test(rawId)) {
@@ -369,30 +419,35 @@ function parseWidget(
         issue(issues, "duplicate_id", childPath(path, "id"), "Widget id is already used");
       } else {
         ctx.seenWidgetIds.add(rawId.toLowerCase());
-        id = rawId;
+        id = normalizeUuid(rawId);
       }
     }
   }
-  const type =
-    "type" in obj ? asNonBlankString(obj.type, childPath(path, "type"), issues) : undefined;
-  const name =
-    "name" in obj ? asNonBlankString(obj.name, childPath(path, "name"), issues) : undefined;
-  const settingsVersion =
-    "settingsVersion" in obj
-      ? asPositiveSafeInt(obj.settingsVersion, childPath(path, "settingsVersion"), issues)
-      : undefined;
-  const visible =
-    "visible" in obj ? asBoolean(obj.visible, childPath(path, "visible"), issues) : undefined;
-  const layouts =
-    "layouts" in obj ? parseLayouts(obj.layouts, childPath(path, "layouts"), issues) : undefined;
-  const style = parseStyle(obj.style, childPath(path, "style"), issues);
+  const type = hasOwn(obj, "type")
+    ? asNonBlankString(obj.type, childPath(path, "type"), issues)
+    : undefined;
+  const name = hasOwn(obj, "name")
+    ? asNonBlankString(obj.name, childPath(path, "name"), issues)
+    : undefined;
+  const settingsVersion = hasOwn(obj, "settingsVersion")
+    ? asPositiveSafeInt(obj.settingsVersion, childPath(path, "settingsVersion"), issues)
+    : undefined;
+  const visible = hasOwn(obj, "visible")
+    ? asBoolean(obj.visible, childPath(path, "visible"), issues)
+    : undefined;
+  const layouts = hasOwn(obj, "layouts")
+    ? parseLayouts(obj.layouts, childPath(path, "layouts"), issues)
+    : undefined;
+  const style = hasOwn(obj, "style")
+    ? parseStyle(obj.style, childPath(path, "style"), issues)
+    : parseStyle(undefined, childPath(path, "style"), issues);
 
   let settings: WidgetInstance["settings"] | undefined;
-  if ("settings" in obj) {
+  if (hasOwn(obj, "settings")) {
     const settingsObj = asRecord(obj.settings, childPath(path, "settings"), issues);
     if (settingsObj) {
-      const parsed = parseJsonValue(settingsObj, childPath(path, "settings"), issues, new Set());
-      if (isRecord(parsed)) settings = parsed;
+      const parsed = parseJsonValue(settingsObj, childPath(path, "settings"), issues, new Set(), 1);
+      if (isPlainObject(parsed)) settings = parsed;
     }
   }
 
@@ -420,7 +475,7 @@ function parseWidget(
  */
 export function parseConfiguration(input: unknown): ParseConfigurationResult {
   const issues: Issues = [];
-  if (!isRecord(input)) {
+  if (!isPlainObject(input)) {
     return {
       success: false,
       issues: [{ code: "invalid_type", path: "$", message: "Expected a configuration object" }],
@@ -429,7 +484,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
 
   // Schema version gate: unsupported future versions are reported distinctly,
   // before any v1 structural validation is attempted.
-  if (!("schemaVersion" in input)) {
+  if (!hasOwn(input, "schemaVersion")) {
     return {
       success: false,
       issues: [
@@ -478,11 +533,12 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
   ];
   checkKeys(input, topFields, topFields, "$", issues);
 
-  const revision =
-    "revision" in input ? asPositiveSafeInt(input.revision, "revision", issues) : undefined;
+  const revision = hasOwn(input, "revision")
+    ? asPositiveSafeInt(input.revision, "revision", issues)
+    : undefined;
 
   let device: MiroliConfiguration["device"] | undefined;
-  if ("device" in input) {
+  if (hasOwn(input, "device")) {
     const obj = asRecord(input.device, "device", issues);
     if (obj) {
       checkKeys(
@@ -492,9 +548,11 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
         "device",
         issues,
       );
-      const name = "name" in obj ? asNonBlankString(obj.name, "device.name", issues) : undefined;
+      const name = hasOwn(obj, "name")
+        ? asNonBlankString(obj.name, "device.name", issues)
+        : undefined;
       let language: string | undefined;
-      if ("language" in obj) {
+      if (hasOwn(obj, "language")) {
         const raw = asString(obj.language, "device.language", issues);
         if (raw !== undefined) {
           if (isValidLanguageTag(raw)) language = raw;
@@ -502,7 +560,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
         }
       }
       let timeZone: string | undefined;
-      if ("timeZone" in obj) {
+      if (hasOwn(obj, "timeZone")) {
         const raw = asString(obj.timeZone, "device.timeZone", issues);
         if (raw !== undefined) {
           if (isValidTimeZone(raw)) timeZone = raw;
@@ -522,11 +580,11 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
   }
 
   let rotation: DisplayRotation | undefined;
-  if ("display" in input) {
+  if (hasOwn(input, "display")) {
     const obj = asRecord(input.display, "display", issues);
     if (obj) {
       checkKeys(obj, ["rotation"], ["rotation"], "display", issues);
-      if ("rotation" in obj) {
+      if (hasOwn(obj, "rotation")) {
         const raw = obj.rotation;
         if (typeof raw !== "number" || !ROTATIONS.includes(raw)) {
           issue(issues, "invalid_value", "display.rotation", "Expected one of 0, 90, 180, 270");
@@ -538,7 +596,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
   }
 
   let editor: MiroliConfiguration["editor"] | undefined;
-  if ("editor" in input) {
+  if (hasOwn(input, "editor")) {
     const obj = asRecord(input.editor, "editor", issues);
     if (obj) {
       checkKeys(
@@ -548,12 +606,14 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
         "editor",
         issues,
       );
-      const showGrid =
-        "showGrid" in obj ? asBoolean(obj.showGrid, "editor.showGrid", issues) : undefined;
-      const snapToGrid =
-        "snapToGrid" in obj ? asBoolean(obj.snapToGrid, "editor.snapToGrid", issues) : undefined;
+      const showGrid = hasOwn(obj, "showGrid")
+        ? asBoolean(obj.showGrid, "editor.showGrid", issues)
+        : undefined;
+      const snapToGrid = hasOwn(obj, "snapToGrid")
+        ? asBoolean(obj.snapToGrid, "editor.snapToGrid", issues)
+        : undefined;
       let gridSize: number | undefined;
-      if ("gridSize" in obj) {
+      if (hasOwn(obj, "gridSize")) {
         const raw = asFiniteNumber(obj.gridSize, "editor.gridSize", issues);
         if (raw !== undefined) {
           if (raw <= 0) issue(issues, "invalid_value", "editor.gridSize", "Must be positive");
@@ -566,13 +626,13 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
     }
   }
 
-  const activePageIdRaw = "activePageId" in input ? input.activePageId : undefined;
-  const activePageId =
-    activePageIdRaw === undefined ? undefined : asString(activePageIdRaw, "activePageId", issues);
+  const activePageId = hasOwn(input, "activePageId")
+    ? normalizeUuid(asString(input.activePageId, "activePageId", issues))
+    : undefined;
 
   let pages: PageConfiguration[] | undefined;
   const pageIds = new Set<string>();
-  if ("pages" in input) {
+  if (hasOwn(input, "pages")) {
     if (!Array.isArray(input.pages)) {
       issue(issues, "invalid_type", "pages", "Expected an array");
     } else if (input.pages.length === 0) {
@@ -582,18 +642,24 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
       const widgetCtx: WidgetParseContext = { seenWidgetIds: new Set() };
       const parsedPages: PageConfiguration[] = [];
       let ok = true;
-      input.pages.forEach((rawPage, pageIndex) => {
+      for (let pageIndex = 0; pageIndex < input.pages.length; pageIndex++) {
         const pagePath = `pages[${pageIndex}]`;
+        if (!hasOwn(input.pages, String(pageIndex))) {
+          issue(issues, "invalid_value", pagePath, "pages must not contain holes (sparse array)");
+          ok = false;
+          continue;
+        }
+        const rawPage: unknown = input.pages[pageIndex];
         const obj = asRecord(rawPage, pagePath, issues);
         if (!obj) {
           ok = false;
-          return;
+          continue;
         }
         const fields = ["id", "name", "background", "widgets"];
         checkKeys(obj, fields, fields, pagePath, issues);
 
         let id: string | undefined;
-        if ("id" in obj) {
+        if (hasOwn(obj, "id")) {
           const rawId = asNonBlankString(obj.id, `${pagePath}.id`, issues);
           if (rawId !== undefined) {
             if (!UUID_PATTERN.test(rawId)) {
@@ -602,51 +668,57 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
               issue(issues, "duplicate_id", `${pagePath}.id`, "Page id is already used");
             } else {
               pageIds.add(rawId.toLowerCase());
-              id = rawId;
+              id = normalizeUuid(rawId);
             }
           }
         }
-        const name =
-          "name" in obj ? asNonBlankString(obj.name, `${pagePath}.name`, issues) : undefined;
+        const name = hasOwn(obj, "name")
+          ? asNonBlankString(obj.name, `${pagePath}.name`, issues)
+          : undefined;
 
         let background: PageConfiguration["background"] | undefined;
-        if ("background" in obj) {
+        if (hasOwn(obj, "background")) {
           const bgObj = asRecord(obj.background, `${pagePath}.background`, issues);
           if (bgObj) {
             checkKeys(bgObj, ["color"], ["color"], `${pagePath}.background`, issues);
-            const color =
-              "color" in bgObj
-                ? asColor(bgObj.color, `${pagePath}.background.color`, issues)
-                : undefined;
+            const color = hasOwn(bgObj, "color")
+              ? asColor(bgObj.color, `${pagePath}.background.color`, issues)
+              : undefined;
             if (color !== undefined) background = { color };
           }
         }
 
         let widgets: WidgetInstance[] | undefined;
-        if ("widgets" in obj) {
+        if (hasOwn(obj, "widgets")) {
           if (!Array.isArray(obj.widgets)) {
             issue(issues, "invalid_type", `${pagePath}.widgets`, "Expected an array");
           } else {
             widgets = [];
-            obj.widgets.forEach((rawWidget, widgetIndex) => {
-              const widget = parseWidget(
-                rawWidget,
-                `${pagePath}.widgets[${widgetIndex}]`,
-                issues,
-                widgetCtx,
-              );
+            for (let widgetIndex = 0; widgetIndex < obj.widgets.length; widgetIndex++) {
+              const widgetPath = `${pagePath}.widgets[${widgetIndex}]`;
+              if (!hasOwn(obj.widgets, String(widgetIndex))) {
+                issue(
+                  issues,
+                  "invalid_value",
+                  widgetPath,
+                  "widgets must not contain holes (sparse array)",
+                );
+                ok = false;
+                continue;
+              }
+              const widget = parseWidget(obj.widgets[widgetIndex], widgetPath, issues, widgetCtx);
               if (widget === undefined) ok = false;
-              else widgets?.push(widget);
-            });
+              else widgets.push(widget);
+            }
           }
         }
 
         if (id === undefined || name === undefined || !background || !widgets) {
           ok = false;
-          return;
+          continue;
         }
         parsedPages.push({ id, name, background, widgets });
-      });
+      }
       pages = parsedPages;
       if (!ok) pages = undefined;
     }
@@ -674,6 +746,9 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
     activePageId === undefined ||
     !pages
   ) {
+    if (issues.length === 0) {
+      issue(issues, "invalid_value", "$", "Configuration is invalid");
+    }
     return { success: false, issues };
   }
 

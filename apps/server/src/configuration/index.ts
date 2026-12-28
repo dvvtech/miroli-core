@@ -5,6 +5,7 @@ export {
 } from "./createDefault.js";
 export {
   DEFAULT_WIDGET_STYLE,
+  MAX_SETTINGS_DEPTH,
   parseConfiguration,
   type ParseConfigurationResult,
 } from "./parse.js";

@@ -2,6 +2,7 @@ import type { MiroliConfiguration, WidgetInstance } from "@miroli/shared";
 import { describe, expect, it } from "vitest";
 import {
   createDefaultConfiguration,
+  MAX_SETTINGS_DEPTH,
   parseConfiguration,
   type ConfigurationValidationIssue,
 } from "../src/configuration/index.js";
@@ -572,5 +573,301 @@ describe("opaque widget settings", () => {
     );
     expect(JSON.stringify(issues)).not.toContain("SECRET-VALUE-123");
     expectIssueAt(issues, "pages[0].widgets[0].style.opacity");
+  });
+});
+
+// MC-002A-R1 regression tests.
+
+function nestedSettings(containers: number): WidgetInstance["settings"] {
+  let current: unknown = "leaf";
+  for (let i = 0; i < containers; i++) current = { v: current };
+  return current as WidgetInstance["settings"];
+}
+
+describe("MC-002A-R1 F1: arbitrary JSON keys including __proto__", () => {
+  it("preserves __proto__/constructor keys at any depth through parse and JSON round-trip", () => {
+    const settings: WidgetInstance["settings"] = JSON.parse(
+      '{"__proto__":{"polluted":true},"constructor":"x","toString":42,"nested":{"__proto__":[1,2]}}',
+    );
+    const value = valueOf(
+      mutated((doc) => {
+        firstWidget(doc).settings = settings;
+      }),
+    );
+    const parsed = firstWidget(value).settings;
+    expect(Object.hasOwn(parsed, "__proto__")).toBe(true);
+    expect(parsed["__proto__"]).toEqual({ polluted: true });
+    expect(parsed["constructor"]).toBe("x");
+    expect(parsed["toString"]).toBe(42);
+    expect(parsed["nested"]).toEqual({ ["__proto__"]: [1, 2] });
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+
+    const roundTripped: unknown = JSON.parse(JSON.stringify(firstWidget(value).settings));
+    expect(Object.hasOwn(roundTripped as object, "__proto__")).toBe(true);
+    expect(roundTripped).toEqual(parsed);
+    expect(JSON.stringify(parsed)).toContain('"__proto__"');
+  });
+});
+
+describe("MC-002A-R1 F2: settings nesting depth limit", () => {
+  it("accepts nesting up to MAX_SETTINGS_DEPTH containers", () => {
+    const value = valueOf(
+      mutated((doc) => {
+        firstWidget(doc).settings = nestedSettings(MAX_SETTINGS_DEPTH);
+      }),
+    );
+    expect(firstWidget(value).settings).toEqual(nestedSettings(MAX_SETTINGS_DEPTH));
+  });
+
+  it("rejects depth MAX+1 with a typed invalid_value issue, without throwing", () => {
+    const issues = issuesOf(
+      mutated((doc) => {
+        firstWidget(doc).settings = nestedSettings(MAX_SETTINGS_DEPTH + 1);
+      }),
+    );
+    expect(
+      issues.some((i) => i.code === "invalid_value" && /maximum nesting depth/.test(i.message)),
+    ).toBe(true);
+  });
+
+  it("very deep nesting (objects and arrays) fails validation instead of RangeError", () => {
+    expect(() =>
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = nestedSettings(5000);
+        }),
+      ),
+    ).not.toThrow();
+
+    let deepArray: unknown = 1;
+    for (let i = 0; i < 500; i++) deepArray = [deepArray];
+    const issues = issuesOf(
+      mutated((doc) => {
+        firstWidget(doc).settings = { v: deepArray } as WidgetInstance["settings"];
+      }),
+    );
+    expect(issues.some((i) => i.code === "invalid_value")).toBe(true);
+  });
+});
+
+describe("MC-002A-R1 F3: named IANA time zones only", () => {
+  it.each(["+03:00", "+03", "-0500", "+0300", "-05:00"])(
+    "rejects numeric UTC offset %s",
+    (timeZone) => {
+      expectIssueAt(
+        issuesOf(
+          mutated((doc) => {
+            doc.device.timeZone = timeZone;
+          }),
+        ),
+        "device.timeZone",
+      );
+    },
+  );
+
+  it.each(["Europe/Moscow", "Europe/Berlin", "America/New_York", "UTC", "Etc/GMT+3", "Asia/Tokyo"])(
+    "accepts named zone %s",
+    (timeZone) => {
+      const value = valueOf(
+        mutated((doc) => {
+          doc.device.timeZone = timeZone;
+        }),
+      );
+      expect(value.device.timeZone).toBe(timeZone);
+    },
+  );
+});
+
+describe("MC-002A-R1 F4: strict plain-object validation", () => {
+  it("rejects Date/Map/Set/class instances inside settings and as Core objects", () => {
+    class Foo {
+      x = 1;
+    }
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = { f: new Foo() } as unknown as WidgetInstance["settings"];
+        }),
+      ),
+      "pages[0].widgets[0].settings.f",
+    );
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = {
+            when: new Date(0),
+          } as unknown as WidgetInstance["settings"];
+        }),
+      ),
+      "pages[0].widgets[0].settings.when",
+    );
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = { m: new Map() } as unknown as WidgetInstance["settings"];
+        }),
+      ),
+      "pages[0].widgets[0].settings.m",
+    );
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = { s: new Set([1]) } as unknown as WidgetInstance["settings"];
+        }),
+      ),
+      "pages[0].widgets[0].settings.s",
+    );
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          doc.pages[0]!.background = new Date(0) as unknown as (typeof doc.pages)[0]["background"];
+        }),
+      ),
+      "pages[0].background",
+    );
+  });
+
+  it("accepts null-prototype objects as JSON data", () => {
+    const nested: Record<string, unknown> = Object.assign(Object.create(null), { b: 2 });
+    const settings: Record<string, unknown> = Object.assign(Object.create(null), { a: 1, nested });
+    const value = valueOf(
+      mutated((doc) => {
+        firstWidget(doc).settings = settings as WidgetInstance["settings"];
+        doc.device = Object.assign(Object.create(null), canonical.device) as typeof doc.device;
+      }),
+    );
+    expect(firstWidget(value).settings["a"]).toBe(1);
+    expect(value.device).toEqual(canonical.device);
+  });
+
+  it("does not accept required fields inherited through the prototype", () => {
+    // Objects with a custom prototype are not plain JSON objects at all.
+    const inheritedDevice: unknown = Object.create({
+      name: "Miroli",
+      language: "ru",
+      timeZone: "UTC",
+    });
+    const deviceIssues = issuesOf(
+      mutated((doc) => {
+        doc.device = inheritedDevice as typeof doc.device;
+      }),
+    );
+    expect(deviceIssues).toContainEqual(
+      expect.objectContaining({ code: "invalid_type", path: "device" }),
+    );
+
+    const docWithProto: unknown = Object.create(structuredClone(canonical));
+    expect(issuesOf(docWithProto)[0]).toMatchObject({ code: "invalid_type", path: "$" });
+  });
+
+  it("required-field checks use own properties only (Object.prototype is not a source)", () => {
+    const doc: Record<string, unknown> = {
+      ...(structuredClone(canonical) as unknown as Record<string, unknown>),
+    };
+    delete doc.revision;
+    Object.defineProperty(Object.prototype, "revision", {
+      value: 999,
+      configurable: true,
+      enumerable: false,
+    });
+    try {
+      const issues = issuesOf(doc);
+      expect(issues).toContainEqual(
+        expect.objectContaining({ code: "missing_field", path: "revision" }),
+      );
+    } finally {
+      delete (Object.prototype as { revision?: unknown }).revision;
+    }
+  });
+
+  it("rejects a widget object carrying fields through a custom prototype", () => {
+    const issues = issuesOf(
+      mutated((doc) => {
+        const widget = firstWidget(doc);
+        const rest: Partial<WidgetInstance> = { ...widget };
+        delete rest.style;
+        const proto = { ...widget, style: { ...widget.style, opacity: 0 } };
+        doc.pages[0]!.widgets[0] = Object.assign(Object.create(proto), rest) as WidgetInstance;
+      }),
+    );
+    expect(issues).toContainEqual(
+      expect.objectContaining({ code: "invalid_type", path: "pages[0].widgets[0]" }),
+    );
+  });
+
+  it("rejects sparse pages, widgets and settings arrays", () => {
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          const pages = [structuredClone(doc.pages[0]!)];
+          pages.length = 2;
+          doc.pages = pages as typeof doc.pages;
+        }),
+      ),
+      "pages[1]",
+    );
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          const widgets = [firstWidget(doc)];
+          widgets.length = 2;
+          doc.pages[0]!.widgets = widgets;
+        }),
+      ),
+      "pages[0].widgets[1]",
+    );
+    const sparse: number[] = [1, 2];
+    sparse.length = 4;
+    expectIssueAt(
+      issuesOf(
+        mutated((doc) => {
+          firstWidget(doc).settings = { arr: sparse } as WidgetInstance["settings"];
+        }),
+      ),
+      "pages[0].widgets[0].settings.arr[2]",
+    );
+  });
+
+  it("activePageId: undefined yields a non-empty, meaningful issues list", () => {
+    const issues = issuesOf(mutated((doc) => Object.assign(doc, { activePageId: undefined })));
+    expect(issues.length).toBeGreaterThan(0);
+    expectIssueAt(issues, "activePageId");
+    for (const issue of issues) {
+      expect(issue.code.length).toBeGreaterThan(0);
+      expect(issue.message.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("MC-002A-R1 F5: UUID normalization", () => {
+  it("normalizes page/widget/active ids to lowercase without mutating the input", () => {
+    const doc = structuredClone(canonical);
+    doc.pages[0]!.id = PAGE_ID.toUpperCase();
+    doc.activePageId = PAGE_ID.split("")
+      .map((c, i) => (i % 2 ? c.toUpperCase() : c))
+      .join("");
+    firstWidget(doc).id = WIDGET_ID.toUpperCase();
+
+    const value = valueOf(doc);
+    expect(value.pages[0]?.id).toBe(PAGE_ID);
+    expect(value.activePageId).toBe(PAGE_ID);
+    expect(firstWidget(value).id).toBe(WIDGET_ID);
+    expect(doc.pages[0]?.id).toBe(PAGE_ID.toUpperCase());
+    expect(doc.activePageId).not.toBe(PAGE_ID);
+  });
+
+  it("duplicate detection stays case-insensitive after normalization", () => {
+    const issues = issuesOf(
+      mutated((doc) => {
+        doc.pages.push({
+          ...structuredClone(doc.pages[0]!),
+          id: PAGE_ID.toUpperCase(),
+          widgets: [],
+        });
+      }),
+    );
+    expect(issues).toContainEqual(
+      expect.objectContaining({ code: "duplicate_id", path: "pages[1].id" }),
+    );
   });
 });
