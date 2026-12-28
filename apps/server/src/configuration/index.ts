@@ -44,3 +44,12 @@ export {
   type StorageEntryInfo,
   type StorageFileHandle,
 } from "./storage.js";
+export {
+  ConfigurationManager,
+  type ConfigurationVersion,
+  type SaveRequest,
+  type ReadySnapshot,
+  type ManagerLoadResult,
+  type ConfigurationSnapshot,
+  type SaveResult,
+} from "./manager.js";
