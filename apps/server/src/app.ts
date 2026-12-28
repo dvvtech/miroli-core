@@ -66,7 +66,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     ServerToClientEvents,
     Record<string, never>,
     SocketData
-  >(app.server, { cors: { origin: "*" } });
+  >(app.server);
 
   io.on("connection", (socket) => {
     const kind = socket.handshake.query.kind;
@@ -100,13 +100,17 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     });
   });
 
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    io.disconnectSockets(true);
-    await new Promise<void>((resolve) => io.close(() => resolve()));
-    await app.close();
+  // Idempotent: concurrent/repeated close() calls share one shutdown.
+  // io.disconnectSockets(true) is intentionally NOT used: it delivers
+  // "io server disconnect" to clients, after which socket.io-client
+  // disables automatic reconnection (socket.active === false).
+  let closing: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    closing ??= (async (): Promise<void> => {
+      await new Promise<void>((resolve) => io.close(() => resolve()));
+      await app.close();
+    })();
+    return closing;
   };
 
   return { app, io, version, close };

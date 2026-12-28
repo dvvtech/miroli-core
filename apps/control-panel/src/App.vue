@@ -37,7 +37,6 @@ function sendTest(): void {
 }
 
 onMounted(() => {
-  void loadHealth();
   socket = io({
     query: { kind: "control-panel" },
     reconnection: true,
@@ -55,10 +54,8 @@ onMounted(() => {
   socket.io.on("reconnect_attempt", () => {
     connectionState.value = "connecting";
   });
-  socket.io.on("reconnect", () => {
-    connectionState.value = "connected";
-    void loadHealth();
-  });
+  // No "reconnect" handler: socket.io-client emits "connect" again after a
+  // successful reconnection, which already refreshes health above.
 });
 
 onBeforeUnmount(() => {

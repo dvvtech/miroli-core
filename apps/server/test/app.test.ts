@@ -44,6 +44,43 @@ function waitForEvent<T>(socket: Socket, event: string): Promise<T> {
   });
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_resolve, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms),
+    ),
+  ]);
+}
+
+function connectReconnectingClient(origin: string, kind: string): Promise<Socket> {
+  const socket = clientIo(origin, {
+    query: { kind },
+    transports: ["websocket"],
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 100,
+    reconnectionDelayMax: 500,
+  });
+  clients.push(socket);
+  return withTimeout(
+    new Promise<Socket>((resolve, reject) => {
+      socket.on("connect", () => resolve(socket));
+      socket.on("connect_error", reject);
+    }),
+    10_000,
+    `${kind} initial connect`,
+  );
+}
+
+function waitForNextConnect(socket: Socket): Promise<void> {
+  return withTimeout(
+    new Promise<void>((resolve) => socket.once("connect", () => resolve())),
+    10_000,
+    "automatic reconnect",
+  );
+}
+
 describe("health endpoint", () => {
   it("returns status and version from package metadata", async () => {
     built = await buildApp({ logger: false });
@@ -106,6 +143,46 @@ describe("socket.io screen test relay", () => {
     display.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: 1 });
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect(received).toBe(false);
+  });
+});
+
+describe("reconnection after backend shutdown", () => {
+  it("clients automatically reconnect to a new backend on the same port (regression: no io server disconnect)", async () => {
+    built = await buildApp({ logger: false });
+    const address = await listen(built);
+    const port = Number(new URL(address).port);
+
+    const display = await connectReconnectingClient(address, "display");
+    const control = await connectReconnectingClient(address, "control-panel");
+
+    const firstExpected = waitForEvent<{ requestedAt: number }>(display, SOCKET_EVENTS.screenTest);
+    control.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: 111 });
+    await expect(withTimeout(firstExpected, 10_000, "first screen:test delivery")).resolves.toEqual(
+      { requestedAt: 111 },
+    );
+
+    // Register reconnect listeners before shutdown; no manual connect().
+    const displayReconnect = waitForNextConnect(display);
+    const controlReconnect = waitForNextConnect(control);
+
+    await withTimeout(built.close(), 5_000, "first backend close");
+    await withTimeout(built.close(), 5_000, "repeated backend close (idempotent)");
+    built = undefined;
+
+    const restart = await buildApp({ logger: false });
+    built = restart;
+    const restartedAddress = await restart.app.listen({ host: "127.0.0.1", port });
+    expect(restartedAddress).toBe(`http://127.0.0.1:${port}`);
+
+    await Promise.all([displayReconnect, controlReconnect]);
+    expect(display.active).toBe(true);
+    expect(control.active).toBe(true);
+
+    const secondExpected = waitForEvent<{ requestedAt: number }>(display, SOCKET_EVENTS.screenTest);
+    control.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: 222 });
+    await expect(
+      withTimeout(secondExpected, 10_000, "screen:test delivery after reconnect"),
+    ).resolves.toEqual({ requestedAt: 222 });
   });
 });
 
