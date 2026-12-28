@@ -124,8 +124,10 @@ function checkKeys(
   path: string,
   issues: Issues,
 ): void {
-  for (const key of Object.keys(obj)) {
-    if (!allowed.includes(key)) {
+  for (const key of Reflect.ownKeys(obj)) {
+    if (typeof key === "symbol") {
+      issue(issues, "unknown_field", path, "Unexpected symbol key");
+    } else if (!allowed.includes(key)) {
       issue(issues, "unknown_field", childPath(path, key), "Unknown field");
     }
   }
@@ -172,8 +174,7 @@ function parseKeywords(value: unknown, path: string, issues: Issues): string[] |
     const itemPath = `${path}[${i}]`;
     if (!hasOwn(value, String(i))) {
       issue(issues, "invalid_value", itemPath, "Array must not contain holes");
-      ok = false;
-      continue;
+      return undefined;
     }
     const item = asNonBlankString(value[i], itemPath, issues);
     if (item === undefined) ok = false;
@@ -296,6 +297,18 @@ function parseLayout(
  * the result shares no mutable arrays or objects with it.
  */
 export function parseWidgetManifest(input: unknown): ParseWidgetManifestResult {
+  try {
+    return parseManifest(input);
+  } catch {
+    // Accessors and proxies can throw even during inspection of an unknown value.
+    return {
+      success: false,
+      issues: [{ code: "invalid_value", path: "$", message: "Cannot read manifest" }],
+    };
+  }
+}
+
+function parseManifest(input: unknown): ParseWidgetManifestResult {
   const issues: Issues = [];
   if (!isPlainObject(input)) {
     return {

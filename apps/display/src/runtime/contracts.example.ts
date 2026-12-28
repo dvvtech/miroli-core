@@ -19,7 +19,14 @@ export const clockWidgetExample: WidgetDefinition<ClockSettings> = {
     context.container.textContent = context.settings.nested.label;
     context.logger.info("mounted");
     context.timers.setTimeout(() => undefined, 1000);
+    context.health.setWarning("data-stale");
+    context.health.setError("service-unavailable");
     context.health.setOk();
+
+    // @ts-expect-error only the Runtime supplies a new settings snapshot
+    context.settings = { showSeconds: true, nested: { label: "changed" } };
+    // @ts-expect-error the instance identity is stable
+    context.instanceId = "another";
 
     // @ts-expect-error settings are deeply readonly
     context.settings.showSeconds = true;

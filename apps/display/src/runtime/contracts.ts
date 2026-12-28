@@ -33,22 +33,22 @@ export interface WidgetTimers {
 
 export interface WidgetHealth {
   setOk(): void;
-  setWarning(): void;
-  setError(): void;
+  setWarning(code: string): void;
+  setError(code: string): void;
 }
 
 export interface WidgetContext<TSettings> {
-  instanceId: string;
-  type: string;
-  container: HTMLElement;
-  settings: DeepReadonly<TSettings>;
-  locale: string;
-  timeZone: string;
-  size: WidgetSize;
-  signal: AbortSignal;
-  logger: WidgetLogger;
-  timers: WidgetTimers;
-  health: WidgetHealth;
+  readonly instanceId: string;
+  readonly type: string;
+  readonly container: HTMLElement;
+  readonly settings: DeepReadonly<TSettings>;
+  readonly locale: string;
+  readonly timeZone: string;
+  readonly size: WidgetSize;
+  readonly signal: AbortSignal;
+  readonly logger: WidgetLogger;
+  readonly timers: WidgetTimers;
+  readonly health: WidgetHealth;
 }
 
 export interface WidgetController<TSettings> {

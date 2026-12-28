@@ -472,3 +472,45 @@ describe("parseWidgetManifest: layout and settingsVersion", () => {
     ).toBe(true);
   });
 });
+
+describe("parseWidgetManifest: unknown input boundaries", () => {
+  const valid = { id: "miroli.clock", name: "Clock" };
+  const failRead = () => {
+    throw new Error("private diagnostic");
+  };
+
+  it("returns a safe failure when reading fields, entries or object metadata throws", () => {
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    for (const input of [
+      Object.defineProperty({ ...valid }, "name", { get: failRead }),
+      { ...valid, layout: Object.defineProperty({}, "maxHeight", { get: failRead }) },
+      { ...valid, keywords: Object.defineProperty(["clock"], "0", { get: failRead }) },
+      revoked.proxy,
+    ]) {
+      const issues = issuesOf(parseWidgetManifest(input));
+      expect(hasIssue(issues, "invalid_value", "$")).toBe(true);
+      expect(JSON.stringify(issues)).not.toContain("private diagnostic");
+    }
+    expect(parseWidgetManifest(valid).success).toBe(true);
+  });
+
+  it("checks all own keys on root and layout without exposing symbol descriptions", () => {
+    const input = Object.defineProperty({ ...valid, layout: {} }, "sdkVersion", { value: 1 });
+    Object.defineProperty(input.layout, "unknown", { value: true });
+    const issues = issuesOf(parseWidgetManifest(input));
+    expect(hasIssue(issues, "unknown_field", "sdkVersion")).toBe(true);
+    expect(hasIssue(issues, "unknown_field", "layout.unknown")).toBe(true);
+    const symbolIssues = issuesOf(parseWidgetManifest({ ...valid, [Symbol("private")]: true }));
+    expect(hasIssue(symbolIssues, "unknown_field", "$")).toBe(true);
+    expect(JSON.stringify(symbolIssues)).not.toContain("private");
+  });
+
+  it("stops at the first missing keyword without accumulating errors for every hole", () => {
+    const keywords = ["clock"];
+    keywords.length = 10000;
+    const issues = issuesOf(parseWidgetManifest({ ...valid, keywords }));
+    expect(issues).toHaveLength(1);
+    expect(hasIssue(issues, "invalid_value", "keywords[1]")).toBe(true);
+  });
+});
