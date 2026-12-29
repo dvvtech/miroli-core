@@ -96,10 +96,12 @@ async function observe(read: () => Promise<ConfigurationReadResult>) {
 }
 
 type Listener = (version: ConfigurationVersion) => void;
+type StateChangeListener = () => void;
 export class ConfigurationManager {
   #state: ConfigurationSnapshot = { status: "uninitialized" };
   #tail = Promise.resolve();
   readonly #listeners = new Set<Listener>();
+  readonly #stateChangeListeners = new Set<StateChangeListener>();
   readonly #storage: ConfigurationStorage;
   constructor(storage: ConfigurationStorage) {
     this.#storage = storage;
@@ -117,6 +119,33 @@ export class ConfigurationManager {
     return structuredClone(this.#state);
   }
 
+  /**
+   * Internal notification (MC-003G2): fired synchronously inside the
+   * sequential operation right after `#state` has been replaced, so an
+   * observer can read the new state via `getSnapshot()`. The listener
+   * receives no references to internal objects. Unlike `subscribe()`,
+   * which keeps its saved-only semantics, this channel also covers
+   * completed loads and the first transition into `commit-uncertain`
+   * recovery (before diagnostic reads). Observer failures — including
+   * rejected promises — are isolated.
+   */
+  subscribeStateChange(listener: StateChangeListener): () => void {
+    this.#stateChangeListeners.add(listener);
+    return () => {
+      this.#stateChangeListeners.delete(listener);
+    };
+  }
+
+  #notifyStateChange(): void {
+    for (const listener of [...this.#stateChangeListeners]) {
+      try {
+        void Promise.resolve(listener()).catch(() => undefined);
+      } catch {
+        /* An observer cannot undo a state transition. */
+      }
+    }
+  }
+
   load(
     options: Pick<
       LoadConfigurationOptions,
@@ -128,6 +157,7 @@ export class ConfigurationManager {
     const pending = this.#enqueue(async (): Promise<ManagerLoadResult> => {
       if (!captured) {
         this.#state = { status: "recovery", code: "load-failed" };
+        this.#notifyStateChange();
         return structuredClone(this.#state);
       }
       try {
@@ -143,9 +173,11 @@ export class ConfigurationManager {
             version: { generationId: randomUUID(), revision: configuration.revision },
           };
         }
+        this.#notifyStateChange();
         return structuredClone(this.#state);
       } catch {
         this.#state = { status: "recovery", code: "load-failed" };
+        this.#notifyStateChange();
         return structuredClone(this.#state);
       }
     });
@@ -209,6 +241,7 @@ export class ConfigurationManager {
             /* An observer cannot undo a confirmed publication. */
           }
         }
+        this.#notifyStateChange();
         return { status: "saved", snapshot: structuredClone(this.#state) };
       }
     }
@@ -221,6 +254,9 @@ export class ConfigurationManager {
   ): Promise<SaveResult> {
     // Visibility after rename does not establish durability. Only load may unblock writes.
     this.#state = { status: "recovery", code: "commit-uncertain" };
+    // Notify at this first transition, before diagnostic reads; enriching
+    // the diagnostic below intentionally does not notify again.
+    this.#notifyStateChange();
     const primary = await observe(() => this.#storage.readPrimary());
     const backup = await observe(() => this.#storage.readBackup());
     const diagnostic: Uncertainty = {
