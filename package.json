@@ -19,7 +19,7 @@
     "build": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run build --workspace=@miroli/display && npm run build --workspace=@miroli/control-panel && npm run build --workspace=@miroli/server",
     "start": "node apps/server/dist/index.js",
     "config:init": "node apps/server/dist/configInit.js",
-    "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server",
+    "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server && npm run test --workspace=@miroli/display",
     "lint": "eslint .",
     "typecheck": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run typecheck --workspaces --if-present",
     "format": "prettier --write .",

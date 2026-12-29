@@ -32,6 +32,7 @@ export default tseslint.config(
   {
     files: [
       "apps/display/src/**/*.{ts,vue}",
+      "apps/display/test/**/*.ts",
       "apps/control-panel/src/**/*.{ts,vue}",
       "widgets/**/*.{ts,vue}",
     ],
@@ -45,6 +46,8 @@ export default tseslint.config(
         clearTimeout: "readonly",
         HTMLElement: "readonly",
         HTMLParagraphElement: "readonly",
+        requestAnimationFrame: "readonly",
+        cancelAnimationFrame: "readonly",
       },
     },
   },
