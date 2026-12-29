@@ -652,3 +652,140 @@ describe("ResizeObserver and destroy", () => {
     s.layer.destroy();
   });
 });
+
+describe("placement isolation (MC-003E-R1)", () => {
+  it("applies the newest deferred page when the observer reports the same size again", async () => {
+    let report!: (width: number) => void;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          report = (width) =>
+            cb([{ contentRect: { width, height: 1080 } } as ResizeObserverEntry], this);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+    const container = document.createElement("div");
+    const layer = createWidgetPlacementLayer(container);
+    const a = widget();
+    const b = widget();
+    applyPage(layer, [a]);
+    report(0);
+    applyPage(layer, [b], { size: { width: 0, height: 0 } });
+    expect(container.querySelector("[data-instance-id]")?.getAttribute("data-instance-id")).toBe(
+      a.id,
+    );
+    report(1920);
+    await flush();
+    expect(container.querySelector("[data-instance-id]")?.getAttribute("data-instance-id")).toBe(
+      b.id,
+    );
+    layer.destroy();
+  });
+
+  it("sizes the container before mount and preserves widget-owned display across updates", async () => {
+    const initial: string[] = [];
+    let grid!: HTMLElement;
+    const def: WidgetDefinition<Settings> = {
+      mount(ctx) {
+        grid = ctx.container;
+        const wrapper = (grid.getRootNode() as ShadowRoot).host as HTMLElement;
+        initial.push(
+          wrapper.style.width,
+          wrapper.style.height,
+          grid.style.width,
+          grid.style.height,
+        );
+        grid.style.display = "grid";
+      },
+    };
+    const s = setup({ loaderFor: () => async () => ({ definition: def }) });
+    const w = widget();
+    applyPage(s.layer, [w]);
+    await flush();
+    applyPage(s.layer, [w]);
+    expect(initial).toEqual(["100%", "100%", "100%", "100%"]);
+    expect(grid.style.display).toBe("grid");
+    s.layer.destroy();
+  });
+
+  it("keeps live DOM connected for identical pages, moves and style changes", async () => {
+    const s = setup();
+    const a = widget(),
+      b = widget();
+    applyPage(s.layer, [a, b]);
+    await flush();
+    const observer = new MutationObserver(() => {});
+    observer.observe(s.canvas(), { childList: true });
+    applyPage(s.layer, [a, b]);
+    applyPage(s.layer, [
+      { ...a, layouts: { landscape: layout({ x: 89 }) } },
+      { ...b, style: { ...BASE_STYLE, opacity: 0.6 } },
+    ]);
+    expect(observer.takeRecords()).toHaveLength(0);
+    observer.disconnect();
+    s.layer.destroy();
+  });
+
+  it("bounds decorations when padding or borders would expand the box", async () => {
+    const s = setup();
+    const w = widget();
+    applyPage(s.layer, [w]);
+    await flush();
+    for (const borderWidth of [5, 500]) {
+      applyPage(s.layer, [{ ...w, style: { ...BASE_STYLE, borderWidth, padding: 300 } }]);
+      const el = s.outer(w.id)!;
+      expect(parseFloat(el.style.borderWidth) + parseFloat(el.style.padding)).toBeLessThanOrEqual(
+        120,
+      );
+      expect(el.style.width).toBe("440px");
+      expect(el.style.height).toBe("240px");
+      expect(s.rec.destroys).toBe(1);
+    }
+    applyPage(s.layer, [w]);
+    await flush();
+    expect(s.rec.contexts).toHaveLength(2);
+    s.layer.destroy();
+  });
+
+  it("does not override a stylesheet-positioned parent and restores inline static", () => {
+    const css = document.createElement("style");
+    css.textContent = ".placement-host { position: absolute; }";
+    document.body.append(css);
+    const host = document.createElement("div");
+    host.className = "placement-host";
+    document.body.append(host);
+    const layer = createWidgetPlacementLayer(host);
+    expect(getComputedStyle(host).position).toBe("absolute");
+    layer.destroy();
+    host.style.position = "static";
+    const next = createWidgetPlacementLayer(host);
+    expect(host.style.position).toBe("relative");
+    next.destroy();
+    expect(host.style.position).toBe("static");
+  });
+
+  it("keeps the most recent page applied synchronously during teardown", async () => {
+    const a = widget(),
+      b = widget(),
+      c = widget();
+    const def: WidgetDefinition<Settings> = {
+      mount(ctx) {
+        if (ctx.instanceId === a.id)
+          ctx.signal.addEventListener("abort", () => applyPage(s.layer, [c]));
+      },
+    };
+    const s = setup({ loaderFor: () => async () => ({ definition: def }) });
+    applyPage(s.layer, [a]);
+    await flush();
+    applyPage(s.layer, [b]);
+    await flush();
+    expect([...s.canvas().children].map((el) => el.getAttribute("data-instance-id"))).toEqual([
+      c.id,
+    ]);
+    s.layer.destroy();
+  });
+});

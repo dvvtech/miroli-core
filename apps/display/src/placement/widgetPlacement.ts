@@ -115,21 +115,6 @@ interface PlacementEntry {
   readonly runtimeHost: HTMLElement;
   /** True while this entry has a live Runtime record (upserted). */
   runtimeActive: boolean;
-  /** Watches for the Runtime wrapper/container so their sizes stay 100%. */
-  observer: MutationObserver | undefined;
-  readonly observedShadows: Set<ShadowRoot>;
-}
-
-function isUsableSize(size: AvailableSize | undefined): size is AvailableSize {
-  return (
-    size !== undefined &&
-    typeof size.width === "number" &&
-    typeof size.height === "number" &&
-    Number.isFinite(size.width) &&
-    Number.isFinite(size.height) &&
-    size.width > 0 &&
-    size.height > 0
-  );
 }
 
 function px(value: number): string {
@@ -164,10 +149,15 @@ export function createWidgetPlacementLayer(
   let lastInput: WidgetPlacementInput | undefined;
   let lastValidSize: AvailableSize | undefined;
   let applying = false;
+  type RenderRequest = { input: WidgetPlacementInput; geometry: CanvasGeometry };
+  let pending: RenderRequest | undefined;
 
   // --- Owned DOM: stage > canvas > per-widget outer rectangles. ---------
-  const hadPosition = container.style.position !== "";
-  if (!hadPosition) container.style.position = "relative";
+  const originalPosition = container.style.getPropertyValue("position");
+  const priority = container.style.getPropertyPriority("position");
+  const position = doc.defaultView?.getComputedStyle(container).position || originalPosition;
+  const needsPosition = !position || position === "static";
+  if (needsPosition) container.style.setProperty("position", "relative", priority);
 
   const stage = doc.createElement("div");
   stage.style.position = "absolute";
@@ -178,7 +168,9 @@ export function createWidgetPlacementLayer(
   stage.style.overflow = "hidden";
   container.append(stage);
 
-  const canvas = doc.createElement("div");
+  // moveBefore is optional on older Chromium and absent in the current DOM typings.
+  const canvas: HTMLDivElement & { moveBefore?(node: Node, before: Node | null): void } =
+    doc.createElement("div");
   canvas.style.position = "absolute";
   canvas.style.left = "0";
   canvas.style.top = "0";
@@ -188,9 +180,8 @@ export function createWidgetPlacementLayer(
 
   const entries = new Map<string, PlacementEntry>();
 
-  function measure(): AvailableSize | undefined {
-    const size = { width: container.clientWidth, height: container.clientHeight };
-    return isUsableSize(size) ? size : undefined;
+  function measure(): AvailableSize {
+    return { width: container.clientWidth, height: container.clientHeight };
   }
 
   function lookupManifest(type: string): WidgetManifest | undefined {
@@ -200,33 +191,6 @@ export function createWidgetPlacementLayer(
       return registry.get(type)?.manifest;
     } catch {
       return undefined;
-    }
-  }
-
-  /** Keep Runtime wrapper and Shadow-DOM container at 100% of the host. */
-  function syncRuntimeNodes(entry: PlacementEntry): void {
-    for (const child of [...entry.runtimeHost.children]) {
-      const wrapper = child as HTMLElement;
-      wrapper.style.width = "100%";
-      wrapper.style.height = "100%";
-      wrapper.style.display = "block";
-      const shadow = wrapper.shadowRoot;
-      if (shadow === null) continue;
-      if (!entry.observedShadows.has(shadow) && entry.observer !== undefined) {
-        entry.observedShadows.add(shadow);
-        try {
-          entry.observer.observe(shadow, { childList: true });
-        } catch {
-          // Observing a shadow root is best-effort; sizes are re-synced on apply.
-        }
-      }
-      for (const node of [...shadow.children]) {
-        if (node.tagName !== "DIV") continue; // skip the Runtime <style> node
-        const el = node as HTMLElement;
-        el.style.width = "100%";
-        el.style.height = "100%";
-        el.style.display = "block";
-      }
     }
   }
 
@@ -246,24 +210,7 @@ export function createWidgetPlacementLayer(
     runtimeHost.style.boxSizing = "border-box";
     outer.append(runtimeHost);
 
-    const entry: PlacementEntry = {
-      id,
-      outer,
-      runtimeHost,
-      runtimeActive: false,
-      observer: undefined,
-      observedShadows: new Set(),
-    };
-    if (typeof MutationObserver === "function") {
-      const observer = new MutationObserver(() => syncRuntimeNodes(entry));
-      entry.observer = observer;
-      try {
-        observer.observe(runtimeHost, { childList: true });
-      } catch {
-        // Best-effort: apply() also syncs sizes synchronously.
-      }
-    }
-    return entry;
+    return { id, outer, runtimeHost, runtimeActive: false };
   }
 
   function releaseEntry(entry: PlacementEntry): void {
@@ -271,12 +218,6 @@ export function createWidgetPlacementLayer(
       runtime.remove(entry.id);
       entry.runtimeActive = false;
     }
-    try {
-      entry.observer?.disconnect();
-    } catch {
-      // Disconnect is best-effort; the entry is dropped regardless.
-    }
-    entry.observedShadows.clear();
     entry.outer.remove();
   }
 
@@ -291,10 +232,15 @@ export function createWidgetPlacementLayer(
     outer.style.opacity = String(style.opacity);
     outer.style.backgroundColor = style.backgroundColor;
     outer.style.borderRadius = px(style.borderRadius);
-    outer.style.borderWidth = px(style.borderWidth);
+    // Border-box cannot shrink below its border + padding. Limit painted
+    // decoration when it would grow the rectangle beyond the saved layout.
+    // Content eligibility still uses the original (unclamped) values.
+    const limit = Math.min(place.width, place.height) / 2;
+    const border = Math.min(style.borderWidth, Math.floor(limit));
+    outer.style.borderWidth = px(border);
     outer.style.borderStyle = "solid";
     outer.style.borderColor = style.borderColor;
-    outer.style.padding = px(style.padding);
+    outer.style.padding = px(Math.min(style.padding, limit - Math.ceil(border)));
     // Widget rotation is around its own centre, independent of the screen.
     outer.style.transform = `rotate(${style.rotation}deg)`;
     outer.style.transformOrigin = "center center";
@@ -324,19 +270,29 @@ export function createWidgetPlacementLayer(
       if (!desiredIds.has(entry.id)) {
         entries.delete(entry.id);
         releaseEntry(entry);
+        if (destroyed || pending) return;
       }
     }
 
+    let cursor = canvas.firstElementChild;
     for (const item of desired) {
+      if (destroyed || pending) return;
       const instance = item.instance;
       let entry = entries.get(instance.id);
       if (entry === undefined) {
         entry = createEntry(instance.id);
         entries.set(instance.id, entry);
       }
-      // Appending in sorted order both inserts new nodes and re-orders
-      // existing ones in place, without recreating Runtime instances.
-      canvas.append(entry.outer);
+      // Re-appending an unchanged element disconnects its entire subtree.
+      // Move only out-of-order nodes and preserve browser state where possible.
+      if (entry.outer !== cursor) {
+        if (entry.outer.parentNode === canvas && typeof canvas.moveBefore === "function") {
+          canvas.moveBefore(entry.outer, cursor);
+        } else {
+          canvas.insertBefore(entry.outer, cursor);
+        }
+      }
+      cursor = entry.outer.nextElementSibling;
       applyOuterStyle(entry, item);
 
       const style: WidgetStyle = instance.style;
@@ -388,22 +344,33 @@ export function createWidgetPlacementLayer(
         host,
       });
       entry.runtimeActive = true;
-      syncRuntimeNodes(entry);
     }
   }
 
-  function applyResolved(input: WidgetPlacementInput, size: AvailableSize | undefined): void {
-    const geometry = computeCanvasGeometry(size ?? { width: 0, height: 0 }, input.rotation);
-    if (geometry === undefined) {
-      // Zero/invalid area: defer. Keep the last applied state untouched
-      // and do not pass invalid sizes to the Runtime.
+  function applyResolved(input: WidgetPlacementInput, size: AvailableSize): void {
+    const geometry = computeCanvasGeometry(size, input.rotation);
+    if (!geometry) {
+      // The next non-zero observation must apply the latest page even if
+      // the container returns to exactly its old dimensions.
+      lastValidSize = undefined;
+      pending = undefined;
       return;
     }
-    lastValidSize = { width: size?.width as number, height: size?.height as number };
+    // A widget's abort/destroy/update can synchronously request another page.
+    // Drain only the latest request once the running operation yields.
+    pending = { input, geometry };
     if (applying) return;
     applying = true;
     try {
-      render(input, geometry);
+      while (pending && !destroyed) {
+        const job: RenderRequest = pending;
+        pending = undefined;
+        lastValidSize = {
+          width: job.geometry.availableWidth,
+          height: job.geometry.availableHeight,
+        };
+        render(job.input, job.geometry);
+      }
     } finally {
       applying = false;
     }
@@ -421,7 +388,7 @@ export function createWidgetPlacementLayer(
         const size: AvailableSize =
           rect !== undefined && Number.isFinite(rect.width) && Number.isFinite(rect.height)
             ? { width: rect.width, height: rect.height }
-            : (measure() ?? { width: 0, height: 0 });
+            : measure();
         if (
           lastValidSize !== undefined &&
           size.width === lastValidSize.width &&
@@ -441,9 +408,6 @@ export function createWidgetPlacementLayer(
     if (destroyed) return;
     lastInput = input;
     const size = input.size ?? measure();
-    if (input.size !== undefined && isUsableSize(input.size)) {
-      lastValidSize = { width: input.size.width, height: input.size.height };
-    }
     applyResolved(input, size);
   }
 
@@ -461,14 +425,8 @@ export function createWidgetPlacementLayer(
       // Best-effort disconnect during shutdown.
     }
     resizeObserver = undefined;
-    for (const entry of [...entries.values()]) {
-      try {
-        entry.observer?.disconnect();
-      } catch {
-        // Best-effort per-entry cleanup.
-      }
-      entry.observedShadows.clear();
-    }
+    lastInput = undefined;
+    pending = undefined;
     entries.clear();
     try {
       runtime.destroy();
@@ -476,7 +434,9 @@ export function createWidgetPlacementLayer(
       // The Runtime contains per-instance failures; never block cleanup.
     }
     stage.remove();
-    if (!hadPosition) container.style.position = "";
+    if (needsPosition && container.style.position === "relative") {
+      container.style.setProperty("position", originalPosition, priority);
+    }
   }
 
   return { apply, resize, destroy };

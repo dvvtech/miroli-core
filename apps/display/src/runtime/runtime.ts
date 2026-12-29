@@ -488,6 +488,10 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       shadow.append(style);
     }
     const container = doc.createElement("div");
+    // Establish the size before mount and initial resize. No external
+    // observer needs to retain old shadow roots or rewrite widget styles.
+    wrapper.style.width = wrapper.style.height = "100%";
+    container.style.width = container.style.height = "100%";
     shadow.append(container);
     effective.host.append(wrapper);
 
