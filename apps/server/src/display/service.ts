@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { parseDisplayState, type DisplayState } from "@miroli/shared";
-import type { ConfigurationManager } from "../configuration/index.js";
+import type { ConfigurationManager, ConfigurationSnapshot } from "../configuration/index.js";
 import { projectDisplayState, type DisplayStatePayload } from "./projection.js";
 
 export type SelectPageResult = "changed" | "unchanged" | "not-found" | "not-ready";
@@ -31,7 +31,7 @@ class DisplayStateServiceImpl implements DisplayStateService {
   #cached: DisplayState;
   #cachedPayload: DisplayStatePayload;
   #currentPageId: string | undefined;
-  readonly #listeners = new Set<Listener>();
+  readonly #listeners = new Map<Listener, { afterSequence: number }>();
   readonly #pending: DisplayState[] = [];
   #notifying = false;
   #destroyed = false;
@@ -63,12 +63,12 @@ class DisplayStateServiceImpl implements DisplayStateService {
 
   subscribe(listener: Listener): () => void {
     if (this.#destroyed) return () => undefined;
-    this.#listeners.add(listener);
-    let active = true;
+    // A reentrant change can already be cached but still waiting in #pending.
+    // The subscriber gets that state via getSnapshot(), never as an update.
+    const registration = this.#listeners.get(listener) ?? { afterSequence: this.#cached.sequence };
+    this.#listeners.set(listener, registration);
     return () => {
-      if (!active) return;
-      active = false;
-      this.#listeners.delete(listener);
+      if (this.#listeners.get(listener) === registration) this.#listeners.delete(listener);
     };
   }
 
@@ -80,8 +80,7 @@ class DisplayStateServiceImpl implements DisplayStateService {
     const page = snapshot.configuration.pages.find((candidate) => candidate.id === pageId);
     if (page === undefined) return "not-found";
     if (page.id === this.#currentPageId) return "unchanged";
-    this.#currentPageId = page.id;
-    this.#reconcile(page.id);
+    this.#reconcile(snapshot, page.id);
     return "changed";
   }
 
@@ -95,18 +94,18 @@ class DisplayStateServiceImpl implements DisplayStateService {
 
   #onManagerChange(): void {
     if (this.#destroyed) return;
-    this.#reconcile(this.#currentPageId);
+    this.#reconcile(this.#manager.getSnapshot(), this.#currentPageId);
   }
 
   /**
-   * Re-reads the installed manager state and publishes only when the
+   * Uses one installed manager snapshot and publishes only when the
    * projected payload (everything except stream/sequence) actually
    * changed. Deep equality ignores object key order; a new revision
    * changes the payload even when the visible page is untouched.
    */
-  #reconcile(preferredPageId: string | undefined): void {
+  #reconcile(snapshot: ConfigurationSnapshot, preferredPageId: string | undefined): void {
     if (this.#destroyed) return;
-    const projection = projectDisplayState(this.#manager.getSnapshot(), preferredPageId);
+    const projection = projectDisplayState(snapshot, preferredPageId);
     this.#currentPageId = projection.currentPageId;
     if (isDeepStrictEqual(projection.payload, this.#cachedPayload)) return;
     this.#publish(projection.payload);
@@ -155,9 +154,13 @@ class DisplayStateServiceImpl implements DisplayStateService {
     try {
       while (this.#pending.length > 0 && !this.#destroyed) {
         const state = this.#pending.shift() as DisplayState;
-        for (const listener of [...this.#listeners]) {
+        for (const [listener, registration] of [...this.#listeners]) {
           if (this.#destroyed) break;
-          if (!this.#listeners.has(listener)) continue;
+          if (
+            this.#listeners.get(listener) !== registration ||
+            state.sequence <= registration.afterSequence
+          )
+            continue;
           try {
             const result: unknown = listener(structuredClone(state));
             if (

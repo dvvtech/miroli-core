@@ -176,10 +176,11 @@ it("follows the control sequence exactly once per change", async () => {
 
   const events: DisplayState[] = [];
   const versions: number[] = [];
+  const cachedDuringDelivery: DisplayState[] = [];
   service.subscribe((s) => {
     events.push(s);
     // The new state must already be visible inside the handler.
-    expect(service.getSnapshot()).toEqual(s);
+    cachedDuringDelivery.push(service.getSnapshot());
   });
   manager.subscribe((v) => versions.push(v.revision));
 
@@ -236,6 +237,7 @@ it("follows the control sequence exactly once per change", async () => {
   expect(restored).toMatchObject({ status: "ready", sequence: 7, revision: 8 });
   if (restored.status === "ready") expect(restored.page.id).toBe(PAGE_B);
   expect(restored.sequence).toBe((initial.sequence as number) + 6);
+  expect(cachedDuringDelivery).toEqual(events);
   for (const event of events) assertValid(event);
 });
 
@@ -469,7 +471,7 @@ it("isolates listeners: mutation, throws, rejected promises, reentry, unsubscrib
   await start();
   const service = makeService();
   const seenBySecond: DisplayState[] = [];
-  let reentered = false;
+  const reentrantSelections: string[] = [];
   service.subscribe((s) => {
     // Mutating the received copy must not leak anywhere.
     if (s.status === "ready") {
@@ -483,14 +485,14 @@ it("isolates listeners: mutation, throws, rejected promises, reentry, unsubscrib
   });
   const unsubscribeSecond = service.subscribe((s) => {
     seenBySecond.push(s);
-    if (!reentered && s.status === "ready" && s.page.id === PAGE_B) {
-      reentered = true;
-      expect(service.selectPage(PAGE_A)).toBe("changed");
+    if (s.sequence === 2 && s.status === "ready" && s.page.id === PAGE_B) {
+      reentrantSelections.push(service.selectPage(PAGE_A));
     }
   });
 
   // The throwing listeners do not block the operation or other listeners.
   expect(service.selectPage(PAGE_B)).toBe("changed");
+  expect(reentrantSelections).toEqual(["changed"]);
   expect(seenBySecond.map((s) => s.sequence)).toEqual([2, 3]);
   const pages = seenBySecond.map((s) => (s.status === "ready" ? s.page.id : s.status));
   expect(pages).toEqual([PAGE_B, PAGE_A]);
@@ -516,6 +518,55 @@ it("isolates listeners: mutation, throws, rejected promises, reentry, unsubscrib
   // unhandled rejections, so reaching the end proves isolation.
   await Promise.resolve();
   await Promise.resolve();
+});
+
+it("only delivers newer changes to a listener joining while events are queued", async () => {
+  await start();
+  const service = makeService();
+  const existing: number[] = [];
+  const joined: number[] = [];
+  service.subscribe((state) => {
+    existing.push(state.sequence);
+    if (state.sequence !== 2) return;
+    service.selectPage(PAGE_A);
+    service.selectPage(PAGE_B);
+    // The initial snapshot already includes both queued changes.
+    service.subscribe((next) => joined.push(next.sequence));
+    joined.push(service.getSnapshot().sequence);
+    // A later change in the same drain must still be delivered.
+    service.selectPage(PAGE_A);
+  });
+
+  service.selectPage(PAGE_B);
+  expect(existing).toEqual([2, 3, 4, 5]);
+  expect(joined).toEqual([4, 5]);
+});
+
+it("does not deliver an in-flight event to a replacement subscription", async () => {
+  await start();
+  const service = makeService();
+  const seen: number[] = [];
+  const listener = (state: DisplayState) => seen.push(state.sequence);
+  service.subscribe((state) => {
+    if (state.sequence !== 2) return;
+    unsubscribe();
+    service.subscribe(listener);
+  });
+  const unsubscribe = service.subscribe(listener);
+
+  service.selectPage(PAGE_B);
+  unsubscribe();
+  service.selectPage(PAGE_A);
+  expect(seen).toEqual([3]);
+});
+
+it("selects and projects a page from one manager snapshot", async () => {
+  await start();
+  const service = makeService();
+  const read = vi.spyOn(manager, "getSnapshot");
+  expect(service.selectPage(PAGE_B)).toBe("changed");
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(service.getSnapshot()).toMatchObject({ sequence: 2, page: { id: PAGE_B } });
 });
 
 it("returns independent cached copies without re-reading the manager", async () => {
