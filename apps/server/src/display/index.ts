@@ -8,3 +8,16 @@ export {
   type DisplayStateService,
   type SelectPageResult,
 } from "./service.js";
+export {
+  evaluateSocketTransport,
+  isLoopbackIp,
+  normalizeIpAddress,
+  parseHostAuthority,
+  parseOriginAuthority,
+  resolveClientKind,
+  CONTROL_PANEL_VITE_PORT,
+  DISPLAY_VITE_PORT,
+  type SocketTransportDecision,
+  type SocketTransportFacts,
+} from "./access.js";
+export { attachDisplayDelivery } from "./delivery.js";

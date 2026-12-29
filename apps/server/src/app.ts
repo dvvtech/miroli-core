@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import fastifyStatic from "@fastify/static";
 import type { ConfigurationActionErrorResponse, HealthResponse } from "@miroli/shared";
 import {
-  isClientKind,
   SOCKET_EVENTS,
   type ClientToServerEvents,
   type ScreenTestRequestPayload,
@@ -17,7 +17,15 @@ import {
   ConfigurationStorage,
   resolveDataDir,
 } from "./configuration/index.js";
+import { parseDevDisplayIps } from "./config.js";
 import { toConfigurationStatusResponse } from "./configurationStatus.js";
+import {
+  attachDisplayDelivery,
+  createDisplayStateService,
+  evaluateSocketTransport,
+  resolveClientKind,
+  type DisplayStateService,
+} from "./display/index.js";
 
 export interface StaticDirs {
   controlPanelDir?: string;
@@ -32,6 +40,11 @@ export interface BuildAppOptions {
   configurationManager?: ConfigurationManager;
   /** Data directory for the internally created manager (tests). */
   dataDir?: string;
+  /**
+   * Exact extra display IPs for the development test network; defaults to
+   * `parseDevDisplayIps()` (empty outside `NODE_ENV=development`).
+   */
+  devDisplayIps?: readonly string[];
 }
 
 export interface BuiltApp {
@@ -39,6 +52,8 @@ export interface BuiltApp {
   io: Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
   version: string;
   configurationManager: ConfigurationManager;
+  /** In-memory display state source for delivery (tests/internal commands). */
+  displayStateService: DisplayStateService;
   close: () => Promise<void>;
 }
 
@@ -187,44 +202,104 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     });
   }
 
-  const io = new Server<
-    ClientToServerEvents,
-    ServerToClientEvents,
-    Record<string, never>,
-    SocketData
-  >(app.server);
+  // One display state service per app instance, created only after the
+  // startup load and successful static registration, before any socket
+  // can connect. If wiring the transport below fails, its subscription
+  // on the manager is released again.
+  const displayStateService = createDisplayStateService(configurationManager);
+  const devDisplayIps: readonly string[] = options.devDisplayIps ?? parseDevDisplayIps();
+  const getBackendPort = (): number | undefined => {
+    const address = app.server.address();
+    return address !== null && typeof address === "object" ? address.port : undefined;
+  };
+  let deliveryClosing = false;
 
-  io.on("connection", (socket) => {
-    const kind = socket.handshake.query.kind;
-    const kindValue = Array.isArray(kind) ? kind[0] : kind;
-    socket.data.clientKind = isClientKind(kindValue) ? kindValue : undefined;
-    app.log.info({ socketId: socket.id, clientKind: socket.data.clientKind }, "socket connected");
+  let io: Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
+  try {
+    io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(
+      app.server,
+    );
 
-    socket.on(SOCKET_EVENTS.screenTestRequest, (payload: ScreenTestRequestPayload) => {
-      if (socket.data.clientKind !== "control-panel") {
-        app.log.info(
-          { socketId: socket.id, clientKind: socket.data.clientKind },
-          "ignored screen test",
-        );
-        return;
-      }
-      const packet = {
-        requestedAt: typeof payload?.requestedAt === "number" ? payload.requestedAt : Date.now(),
-      };
-      for (const client of io.sockets.sockets.values()) {
-        if (client.data.clientKind === "display") {
-          client.emit(SOCKET_EVENTS.screenTest, packet);
+    // Per-request transport policy (D9): Engine.IO middleware runs for
+    // every HTTP request — initial handshake, each polling request and
+    // the WebSocket upgrade — so a later request with a forbidden
+    // address, Host or Origin cannot draw data from an admitted session.
+    // Successful connection alone never grants display snapshots; that
+    // admission is decided per socket below.
+    io.engine.use(
+      (request: IncomingMessage, _response: ServerResponse, next: (err?: unknown) => void) => {
+        if (deliveryClosing) return next(new Error("socket transport is closing"));
+        const decision = evaluateSocketTransport({
+          remoteAddress: request.socket?.remoteAddress,
+          host: request.headers.host,
+          origin: request.headers.origin,
+          backendPort: getBackendPort(),
+          devDisplayIps,
+        });
+        if (!decision.allowed) return next(new Error("socket transport forbidden"));
+        next();
+      },
+    );
+
+    io.on("connection", (socket) => {
+      const kind = resolveClientKind(socket.handshake.query.kind, socket.request.url);
+      socket.data.clientKind = kind;
+      app.log.info({ socketId: socket.id, clientKind: socket.data.clientKind }, "socket connected");
+
+      // Display delivery is admitted separately from role recognition and
+      // re-evaluated against the original handshake facts before every
+      // emission (first snapshot included). Non-display and ineligible
+      // sockets get no subscription at all.
+      let cleanupDelivery: (() => void) | undefined;
+      if (kind === "display") {
+        const facts = {
+          remoteAddress: socket.handshake.address ?? socket.request.socket?.remoteAddress,
+          host: socket.request.headers.host,
+          origin: socket.request.headers.origin,
+        } as const;
+        const canDeliver = (): boolean =>
+          !deliveryClosing &&
+          socket.connected &&
+          evaluateSocketTransport({
+            ...facts,
+            backendPort: getBackendPort(),
+            devDisplayIps,
+          }).displayEligible;
+        if (canDeliver()) {
+          cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver);
         }
       }
-    });
 
-    socket.on("disconnect", () => {
-      app.log.info(
-        { socketId: socket.id, clientKind: socket.data.clientKind },
-        "socket disconnected",
-      );
+      socket.on(SOCKET_EVENTS.screenTestRequest, (payload: ScreenTestRequestPayload) => {
+        if (socket.data.clientKind !== "control-panel") {
+          app.log.info(
+            { socketId: socket.id, clientKind: socket.data.clientKind },
+            "ignored screen test",
+          );
+          return;
+        }
+        const packet = {
+          requestedAt: typeof payload?.requestedAt === "number" ? payload.requestedAt : Date.now(),
+        };
+        for (const client of io.sockets.sockets.values()) {
+          if (client.data.clientKind === "display") {
+            client.emit(SOCKET_EVENTS.screenTest, packet);
+          }
+        }
+      });
+
+      socket.on("disconnect", () => {
+        cleanupDelivery?.();
+        app.log.info(
+          { socketId: socket.id, clientKind: socket.data.clientKind },
+          "socket disconnected",
+        );
+      });
     });
-  });
+  } catch (error) {
+    displayStateService.destroy();
+    throw error;
+  }
 
   // Idempotent: concurrent/repeated close() calls share one shutdown.
   // io.disconnectSockets(true) is intentionally NOT used: it delivers
@@ -233,6 +308,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   let closing: Promise<void> | undefined;
   const close = (): Promise<void> => {
     closing ??= (async (): Promise<void> => {
+      // Stop new delivery and registrations first: the service drops its
+      // manager subscription and every per-socket listener exactly once,
+      // so a retry finishing after this point cannot revive delivery.
+      deliveryClosing = true;
+      displayStateService.destroy();
+      io.removeAllListeners("connection");
       // A user-triggered retry in flight is awaited, never abandoned.
       if (activeRetry) await activeRetry.catch(() => undefined);
       await new Promise<void>((resolve) => io.close(() => resolve()));
@@ -241,5 +322,5 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     return closing;
   };
 
-  return { app, io, version, configurationManager, close };
+  return { app, io, version, configurationManager, displayStateService, close };
 }

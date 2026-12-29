@@ -1,6 +1,26 @@
+import { normalizeIpAddress } from "./display/access.js";
+
 export interface ServerConfig {
   host: string;
   port: number;
+}
+
+/**
+ * Exact extra display IPs for the isolated development test network
+ * (MC-003G3): honoured only when `NODE_ENV=development`. The value is a
+ * comma-separated list of exact IP addresses — no wildcards, no subnets,
+ * never taken from a query. Invalid entries are dropped (fail closed:
+ * a mistyped list grants nothing) and the result is deduplicated.
+ */
+export function parseDevDisplayIps(env: NodeJS.ProcessEnv = process.env): string[] {
+  if (env.NODE_ENV !== "development") return [];
+  const raw = env.MIROLI_DEV_DISPLAY_IPS ?? "";
+  const result: string[] = [];
+  for (const entry of raw.split(",")) {
+    const ip = normalizeIpAddress(entry);
+    if (ip !== undefined && !result.includes(ip)) result.push(ip);
+  }
+  return result;
 }
 
 export function parseServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
