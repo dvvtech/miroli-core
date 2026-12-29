@@ -105,12 +105,25 @@ export type InferSettings<TSchema extends SettingsSchema> = {
   -readonly [K in keyof TSchema]: SettingValue<TSchema[K]>;
 };
 
+// Infer the schema first, then check only the select defaults against their own options.
+type CheckSelectDefaults<S extends SettingsSchema> = {
+  [
+    K in keyof S as S[K] extends SelectSettingField
+      ? S[K]["default"] extends SettingValue<S[K]>
+        ? never
+        : K
+      : never
+  ]: never;
+};
+
 /**
  * Declares a settings schema, preserving literal types and field order.
  * The result is plain serializable data; runtime validation of an
  * `unknown` description is available separately via `parseSettingsSchema`.
  */
-export function defineSettings<const TSchema extends SettingsSchema>(schema: TSchema): TSchema {
+export function defineSettings<const TSchema extends SettingsSchema>(
+  schema: TSchema & NoInfer<CheckSelectDefaults<TSchema>>,
+): TSchema {
   return schema;
 }
 
@@ -323,14 +336,23 @@ function parseOptions(value: unknown, path: string, issues: Issues): SettingOpti
     issue(issues, "invalid_type", path, "Expected an array");
     return undefined;
   }
-  if (value.length === 0) {
+  const length = value.length;
+  if (
+    Reflect.ownKeys(value).some(
+      (key) => typeof key !== "string" || (key !== "length" && !isArrayIndexKey(key)),
+    )
+  ) {
+    issue(issues, "unknown_field", path, "Unexpected property on options array");
+    return undefined;
+  }
+  if (length === 0) {
     issue(issues, "invalid_value", path, "Options must not be empty");
     return undefined;
   }
   const options: SettingOption[] = [];
   const seen = new Set<string>();
   let ok = true;
-  for (let i = 0; i < value.length; i++) {
+  for (let i = 0; i < length; i++) {
     const optionPath = `${path}[${i}]`;
     if (!hasOwn(value, String(i))) {
       issue(issues, "invalid_value", optionPath, "Array must not contain holes");
@@ -397,13 +419,17 @@ function parseVisibleWhen(
   };
 }
 
-function parseField(name: string, raw: unknown, issues: Issues): FieldInfo {
+function parseField(name: string, input: unknown, issues: Issues): FieldInfo {
   const info: FieldInfo = { name, descriptorValid: false };
   const path = name;
-  if (!isPlainObject(raw)) {
+  if (!isPlainObject(input)) {
     issue(issues, "invalid_type", path, "Expected an object");
     return info;
   }
+  // Snapshot own properties once so accessors cannot change a value between checks and copying.
+  const raw: RecordValue = Object.fromEntries(
+    Reflect.ownKeys(input).map((key) => [key, Reflect.get(input, key)]),
+  );
   const startIssues = issues.length;
 
   let type: SettingFieldType | undefined;
@@ -607,7 +633,9 @@ function checkVisibleWhenReferences(infos: FieldInfo[], issues: Issues): void {
     }
   }
   const cyclic = new Set<string>();
+  const visited = new Set<string>();
   for (const start of edges.keys()) {
+    if (visited.has(start)) continue;
     const trail: string[] = [];
     const seenAt = new Map<string, number>();
     let current: string | undefined = start;
@@ -620,6 +648,8 @@ function checkVisibleWhenReferences(infos: FieldInfo[], issues: Issues): void {
         }
         break;
       }
+      if (visited.has(current)) break;
+      visited.add(current);
       seenAt.set(current, trail.length);
       trail.push(current);
       current = edges.get(current);
@@ -706,35 +736,25 @@ export function parseSettingsSchema(input: unknown): ParseSettingsSchemaResult {
 }
 
 /**
- * Builds a fresh defaults object for a new instance. The schema is assumed
- * valid (from `defineSettings` or `parseSettingsSchema`); `{}` yields `{}`.
+ * Builds a fresh defaults object for a new instance. Throws TypeError on
+ * invalid author metadata. Use parseSettingsSchema for structured diagnostics.
  */
 export function createDefaultSettings<TSchema extends SettingsSchema>(
   schema: TSchema,
 ): InferSettings<TSchema> {
-  const values: RecordValue = {};
-  for (const key of Object.keys(schema)) {
-    const field = schema[key] as SettingField;
-    setOwn(
-      values,
-      key,
-      typeof field.default === "number" ? normalizeZero(field.default) : field.default,
-    );
-  }
-  return values as InferSettings<TSchema>;
+  const result = resolveSettings(schema, {});
+  if (!result.success) throw new TypeError("Invalid widget settings schema");
+  return result.value;
 }
 
 function resolveSettingsInner<TSchema extends SettingsSchema>(
-  schema: TSchema,
+  source: TSchema,
   input: unknown,
 ): ResolveSettingsResult<TSchema> {
+  const parsed = parseSettingsSchema(source);
+  if (!parsed.success) return parsed;
+  const schema = parsed.value;
   const issues: Issues = [];
-  if (!isPlainObject(schema)) {
-    return {
-      success: false,
-      issues: [{ code: "invalid_type", path: "$", message: "Expected a settings schema object" }],
-    };
-  }
   if (!isPlainObject(input)) {
     return {
       success: false,
@@ -748,11 +768,7 @@ function resolveSettingsInner<TSchema extends SettingsSchema>(
     if (!hasOwn(input, key)) {
       // Absent known fields fall back to their default in memory only;
       // the stored document is never rewritten by this function.
-      setOwn(
-        values,
-        key,
-        typeof field.default === "number" ? normalizeZero(field.default) : field.default,
-      );
+      setOwn(values, key, field.default);
       continue;
     }
     const constraints: ValueConstraints = {

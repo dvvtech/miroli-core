@@ -48,8 +48,9 @@ describe("settings types (compile-time)", () => {
     expect(excess).toBeDefined();
   });
 
-  it("leaves select default validation to the runtime parser", () => {
+  it("rejects a literal select default outside its options at compile time and at runtime", () => {
     const bad = defineSettings({
+      // @ts-expect-error the only allowed default for mode is "a"
       mode: {
         type: "select",
         label: "Режим",
@@ -805,5 +806,78 @@ describe("visibleWhen and isSettingVisible", () => {
     expect(hasIssue(cycleIssues, "invalid_value", "b.visibleWhen.field")).toBe(true);
     expect(hasIssue(cycleIssues, "invalid_value", "c.visibleWhen.field")).toBe(true);
     expect(hasIssue(cycleIssues, "invalid_value", "free.visibleWhen.field")).toBe(false);
+  });
+});
+
+describe("settings schema boundaries", () => {
+  it("does not return invalid defaults even when the schema type was widened", () => {
+    const bad = {
+      mode: {
+        type: "select" as const,
+        label: "Mode",
+        default: "other",
+        options: [{ value: "a", label: "A" }],
+      },
+    };
+    expect(() => createDefaultSettings(bad)).toThrow(TypeError);
+    expect(hasIssue(issuesOf(resolveSettings(bad, {})), "invalid_value", "mode.default")).toBe(
+      true,
+    );
+    const invalidRange = {
+      size: { type: "range" as const, label: "Size", min: 1, max: 5, default: 10 },
+    };
+    expect(() => createDefaultSettings(invalidRange)).toThrow(TypeError);
+    expect(resolveSettings(invalidRange, {}).success).toBe(false);
+  });
+
+  it("copies only the value that was actually validated", () => {
+    let reads = 0;
+    const input = {
+      count: {
+        type: "number",
+        label: "Count",
+        get default() {
+          return ++reads === 1 ? 3 : () => 4;
+        },
+      },
+    };
+    const parsed = parseSettingsSchema(input);
+    expect(reads).toBe(1);
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.value.count?.default).toBe(3);
+    expect(parseSettingsSchema(JSON.parse(JSON.stringify(parsed.value)))).toEqual(parsed);
+  });
+
+  it("rejects extra keys on the options array that can change serialization", () => {
+    const options = Object.assign([{ value: "a", label: "A" }], { toJSON: () => [] });
+    const result = parseSettingsSchema({
+      f: { type: "select", label: "F", options, default: "a" },
+    });
+    expect(hasIssue(issuesOf(result), "unknown_field", "f.options")).toBe(true);
+  });
+
+  it("handles long shared tails and reports only actual cycle members", () => {
+    const chain = Object.fromEntries(
+      Array.from({ length: 1000 }, (_, i) => [
+        "k" + i,
+        {
+          type: "boolean",
+          label: "Flag",
+          default: true,
+          visibleWhen: { field: "k" + (i + 1), equals: true },
+        },
+      ]),
+    );
+    const end = { type: "boolean", label: "End", default: true };
+    expect(parseSettingsSchema({ ...chain, k1000: end }).success).toBe(true);
+    const cyclic = parseSettingsSchema({
+      ...chain,
+      k1000: { ...end, visibleWhen: { field: "k999", equals: false } },
+    });
+    expect(issuesOf(cyclic).map((i) => i.path)).toEqual([
+      "k999.visibleWhen.field",
+      "k1000.visibleWhen.field",
+    ]);
   });
 });
