@@ -40,7 +40,7 @@
  *   size: { width: place.width, height: place.height },
  *   host: hostElement,
  * });
- * runtime.getState(instance.id); // { state: "active", health: "ok" }
+ * runtime.getState(instance.id); // loading until the loader settles
  * runtime.remove(instance.id); // hide / leave page / delete
  * runtime.destroy(); // Display shutdown
  * ```
@@ -226,11 +226,32 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
   let destroyed = false;
 
   function logError(code: string): void {
+    invoke(
+      () => rootLogger.error(code),
+      () => {},
+    );
+  }
+
+  function isCurrentGeneration(record: InstanceRecord, generation: number): boolean {
+    return !destroyed && records.get(record.id) === record && record.generation === generation;
+  }
+
+  // A void callback can still be an async function in TypeScript. Observe its
+  // rejection without awaiting it or delaying synchronous lifecycle work.
+  function invoke(callback: () => void, onFailure: () => void): void {
     try {
-      rootLogger.error(code);
+      const result: unknown = callback();
+      if (result !== undefined) void Promise.resolve(result).catch(onFailure);
     } catch {
-      // A broken logger must never break instance isolation.
+      onFailure();
     }
+  }
+
+  function releaseController(controller: WidgetController<never> | undefined): void {
+    invoke(
+      () => controller?.destroy?.(),
+      () => logError(CODE_DESTROY_FAILED),
+    );
   }
 
   function createScope(record: InstanceRecord, generation: number): GenerationScope {
@@ -243,11 +264,8 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       logger: undefined as unknown as WidgetLogger,
       health: undefined as unknown as WidgetHealth,
     };
-    const isCurrent = (): boolean =>
-      scope.active &&
-      !destroyed &&
-      records.get(record.id) === record &&
-      record.generation === generation;
+    const isCurrent = (): boolean => scope.active && isCurrentGeneration(record, generation);
+    const handlerFailed = () => failInstance(record, generation, CODE_HANDLER_FAILED);
 
     scope.timers = {
       setTimeout(handler, delay) {
@@ -255,11 +273,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         const id = globalThis.setTimeout(() => {
           scope.timeouts.delete(id);
           if (!isCurrent()) return;
-          try {
-            handler();
-          } catch {
-            failInstance(record, CODE_HANDLER_FAILED);
-          }
+          invoke(handler, handlerFailed);
         }, delay);
         scope.timeouts.add(id);
         return id;
@@ -268,27 +282,22 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         if (!isCurrent()) return 0 as unknown as IntervalId;
         const id = globalThis.setInterval(() => {
           if (!isCurrent()) return;
-          try {
-            handler();
-          } catch {
-            failInstance(record, CODE_HANDLER_FAILED);
-          }
+          invoke(handler, handlerFailed);
         }, delay);
         scope.intervals.add(id);
         return id;
       },
     };
 
-    const forward =
-      (level: "debug" | "info" | "warn" | "error") =>
-      (message: string): void => {
-        if (!isCurrent()) return;
-        try {
-          rootLogger[level](message);
-        } catch {
-          // Logger failures are contained like widget failures would be hidden.
-        }
-      };
+    const forward = (level: "debug" | "info" | "warn" | "error") => (): void => {
+      if (!isCurrent()) return;
+      try {
+        // Never forward free-form widget text, even if it looks like a code.
+        rootLogger[level](`widget-${level}`);
+      } catch {
+        // Logger failures are contained like widget failures would be hidden.
+      }
+    };
     scope.logger = {
       debug: forward("debug"),
       info: forward("info"),
@@ -351,14 +360,17 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
    * D8 order: mark inactive, abort, cancel timers/frames, destroy once,
    * and always drop the owned DOM node and references.
    */
-  function teardownGeneration(record: InstanceRecord): void {
-    record.generation += 1;
+  function teardownGeneration(record: InstanceRecord): boolean {
+    const generation = ++record.generation;
+    record.state = "destroying";
     const scope = record.scope;
     const controller = record.controller;
     const wrapper = record.wrapper;
     record.scope = undefined;
     record.controller = undefined;
     record.definition = undefined;
+    record.effective = undefined;
+    record.failedEffective = undefined;
     record.wrapper = undefined;
     record.container = undefined;
     record.lastNotifiedSize = undefined;
@@ -389,28 +401,25 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       scope.intervals.clear();
     }
 
-    if (controller?.destroy !== undefined) {
-      try {
-        controller.destroy();
-      } catch {
-        // A throwing destroy never blocks removal or replacement.
-        logError(CODE_DESTROY_FAILED);
-      }
-    }
+    releaseController(controller);
 
     try {
       wrapper?.remove();
     } catch {
       // DOM release is guaranteed on our side regardless of host behaviour.
     }
+    // abort, destroy and DOM callbacks can synchronously replace this record.
+    // Only the operation that still owns it may publish the next state.
+    return isCurrentGeneration(record, generation);
   }
 
   /** Transition a record to `error`: teardown plus a safe code, no details. */
-  function failInstance(record: InstanceRecord, code: string): void {
-    if (records.get(record.id) !== record) return;
+  function failInstance(record: InstanceRecord, generation: number, code: string): void {
+    if (!isCurrentGeneration(record, generation)) return;
     if (record.state === "error" || record.state === "unavailable") return;
-    record.failedEffective = record.effective;
-    teardownGeneration(record);
+    const failed = record.effective;
+    if (!teardownGeneration(record)) return;
+    record.failedEffective = failed;
     record.state = "error";
     record.code = code;
     record.health = "error";
@@ -422,7 +431,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     code: string,
     attempted: EffectiveInput | undefined,
   ): void {
-    teardownGeneration(record);
+    if (!teardownGeneration(record)) return;
     record.effective = attempted;
     record.failedEffective = attempted;
     record.state = "unavailable";
@@ -444,15 +453,8 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         : undefined;
     if (requestFrame === undefined) return;
     record.frameId = requestFrame(() => {
+      if (!isCurrentGeneration(record, generation) || record.state !== "active") return;
       record.frameId = undefined;
-      if (
-        destroyed ||
-        records.get(record.id) !== record ||
-        record.generation !== generation ||
-        record.state !== "active"
-      ) {
-        return;
-      }
       const pending = record.pendingResizeSize;
       record.pendingResizeSize = undefined;
       if (pending === undefined) return;
@@ -462,12 +464,10 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       }
       const controller = record.controller;
       record.lastNotifiedSize = pending;
-      if (controller?.resize === undefined) return;
-      try {
-        controller.resize(cloneSize(pending));
-      } catch {
-        failInstance(record, CODE_RESIZE_FAILED);
-      }
+      invoke(
+        () => controller?.resize?.(cloneSize(pending)),
+        () => failInstance(record, generation, CODE_RESIZE_FAILED),
+      );
     });
   }
 
@@ -503,17 +503,17 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     try {
       mounted = definition.mount(buildContext(record, effective, scope));
     } catch {
-      failInstance(record, CODE_MOUNT_FAILED);
+      failInstance(record, generation, CODE_MOUNT_FAILED);
       return;
     }
-    // The widget ran synchronously; it may have failed itself via a timer
-    // callback queued during mount only after this point, so just record
-    // a usable controller and become active.
-    if (records.get(record.id) !== record || record.generation !== generation) return;
-    record.controller =
-      mounted !== undefined && mounted !== null && typeof mounted === "object"
-        ? mounted
-        : undefined;
+    // A synchronous event during mount may already have removed this instance.
+    // Its controller was not yet visible to teardown in that case.
+    const controller = mounted !== null && typeof mounted === "object" ? mounted : undefined;
+    if (!isCurrentGeneration(record, generation)) {
+      releaseController(controller);
+      return;
+    }
+    record.controller = controller;
     record.state = "active";
     record.code = undefined;
     record.failedEffective = undefined;
@@ -521,12 +521,11 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     // Initial size notification happens in responsive mode only; in scale
     // mode the widget works at the manifest size from the context.
     const manifest = registry.get(effective.type)?.manifest;
-    if (manifest?.layout.resizeMode === "responsive" && record.controller?.resize !== undefined) {
-      try {
-        record.controller.resize(cloneSize(effective.size));
-      } catch {
-        failInstance(record, CODE_RESIZE_FAILED);
-      }
+    if (manifest?.layout.resizeMode === "responsive") {
+      invoke(
+        () => controller?.resize?.(cloneSize(effective.size)),
+        () => failInstance(record, generation, CODE_RESIZE_FAILED),
+      );
     }
   }
 
@@ -557,27 +556,27 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     pending.then(
       (loaded) => {
         if (isStale() || record.state !== "loading") return;
-        const definition = loaded?.definition;
-        if (definition === undefined || typeof definition.mount !== "function") {
-          failInstance(record, CODE_LOAD_FAILED);
-          return;
-        }
-        const css = typeof loaded.css === "string" ? loaded.css : undefined;
         try {
-          mountLoaded(record, generation, definition, css);
+          const definition = loaded?.definition;
+          if (!definition || typeof definition.mount !== "function") {
+            failInstance(record, generation, CODE_LOAD_FAILED);
+            return;
+          }
+          const css = typeof loaded.css === "string" ? loaded.css : undefined;
+          if (!isStale()) mountLoaded(record, generation, definition, css);
         } catch {
-          failInstance(record, CODE_MOUNT_FAILED);
+          failInstance(record, generation, CODE_MOUNT_FAILED);
         }
       },
       () => {
         if (isStale() || record.state !== "loading") return;
-        failInstance(record, CODE_LOAD_FAILED);
+        failInstance(record, generation, CODE_LOAD_FAILED);
       },
     );
   }
 
   function startFresh(record: InstanceRecord, effective: EffectiveInput): void {
-    teardownGeneration(record);
+    if (!teardownGeneration(record)) return;
     record.effective = effective;
     record.failedEffective = undefined;
     record.code = undefined;
@@ -671,6 +670,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     }
 
     // --- Loading: keep only the latest input, mount with it once. -------
+    if (record.state === "mounting" && previous && sameEffective(previous, effective)) return;
     if (record.state === "loading") {
       if (previous !== undefined && sameEffective(previous, effective)) return;
       if (previous !== undefined && previous.type !== effective.type) {
@@ -705,16 +705,22 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         return;
       }
       const controller = record.controller;
-      if (controller?.update !== undefined) {
-        const generation = record.generation;
-        try {
-          controller.update(buildContext(record, effective, record.scope));
-        } catch {
-          failInstance(record, CODE_UPDATE_FAILED);
-          return;
-        }
-        if (records.get(record.id) !== record || record.generation !== generation) return;
-        if (sizeChanged) scheduleResize(record);
+      const generation = record.generation;
+      const scope = record.scope;
+      let update: WidgetController<never>["update"];
+      try {
+        update = controller?.update;
+      } catch {
+        failInstance(record, generation, CODE_UPDATE_FAILED);
+        return;
+      }
+      if (!isCurrentGeneration(record, generation)) return;
+      if (update !== undefined) {
+        invoke(
+          () => update.call(controller, buildContext(record, effective, scope)),
+          () => failInstance(record, generation, CODE_UPDATE_FAILED),
+        );
+        if (isCurrentGeneration(record, generation) && sizeChanged) scheduleResize(record);
         return;
       }
       // No update method: recreate only this instance.
@@ -722,8 +728,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       return;
     }
 
-    // --- Mounting cannot be observed synchronously by callers; idle,
-    // --- error and unavailable records (with changed input) start fresh.
+    // Changed input during mount or teardown supersedes the older request.
     startFresh(record, effective);
   }
 

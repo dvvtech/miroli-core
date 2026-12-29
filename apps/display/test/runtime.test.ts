@@ -860,3 +860,183 @@ describe("failure containment", () => {
     runtime.destroy();
   });
 });
+
+describe("Runtime isolation regressions (MC-003D-R1)", () => {
+  it("never forwards widget-controlled strings to the root logger", async () => {
+    const sink = vi.fn();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      logger: { debug: sink, info: sink, warn: sink, error: sink },
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            ctx.logger.debug(ctx.settings.label);
+            ctx.logger.info("response body");
+            ctx.logger.warn("private-token");
+            ctx.logger.error("raw exception");
+          },
+        }),
+    });
+    runtime.upsert(input({ settings: { label: "private-label" } }));
+    await flush();
+    expect(sink.mock.calls).toEqual([
+      ["widget-debug"],
+      ["widget-info"],
+      ["widget-warn"],
+      ["widget-error"],
+    ]);
+    runtime.destroy();
+  });
+
+  it("keeps the newest request when abort synchronously replaces the same UUID", async () => {
+    const first = input();
+    const calls: string[] = [];
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: (type) => async () =>
+        loaded({
+          mount(ctx) {
+            calls.push(type + "/" + ctx.type + "/" + ctx.settings.label);
+            if (calls.length === 1) {
+              ctx.signal.addEventListener("abort", () => {
+                runtime.upsert({ ...first, settings: { label: "Latest" } });
+              });
+            }
+          },
+        }),
+    });
+    runtime.upsert(first);
+    await flush();
+    runtime.upsert({ ...first, type: "miroli.scaled" });
+    await flush();
+    expect(calls).toEqual(["miroli.clock/miroli.clock/One", "miroli.clock/miroli.clock/Latest"]);
+    expect(first.host.childElementCount).toBe(1);
+    runtime.destroy();
+  });
+
+  it("releases the controller returned after synchronous removal during mount", async () => {
+    const cleanup = vi.fn();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            runtime.remove(ctx.instanceId);
+            return { destroy: cleanup };
+          },
+        }),
+    });
+    const first = input();
+    runtime.upsert(first);
+    await flush();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(runtime.getState(first.instanceId)).toBeUndefined();
+    expect(first.host.childElementCount).toBe(0);
+  });
+
+  it("ignores an old update failure after it starts a replacement", async () => {
+    const first = input();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            ctx.container.textContent = ctx.type;
+            return {
+              update() {
+                runtime.upsert({ ...first, type: "miroli.scaled" });
+                throw new Error("old generation");
+              },
+            };
+          },
+        }),
+    });
+    runtime.upsert(first);
+    await flush();
+    runtime.upsert({ ...first, locale: "en-US" });
+    await flush();
+    expect(runtime.getState(first.instanceId)?.state).toBe("active");
+    expect(first.host.firstElementChild?.shadowRoot?.textContent).toBe("miroli.scaled");
+    runtime.destroy();
+  });
+
+  it("contains rejected managed callbacks and ignores stale rejections", async () => {
+    vi.useFakeTimers();
+    const pending = deferred<void>();
+    const first = input();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            if (ctx.type !== "miroli.clock") return;
+            ctx.timers.setTimeout(async () => {
+              await pending.promise;
+            }, 1);
+            ctx.timers.setInterval(async () => {
+              throw new Error("private timer failure");
+            }, 5);
+          },
+        }),
+    });
+    runtime.upsert(first);
+    await flush();
+    vi.advanceTimersByTime(5);
+    await flush();
+    expect(runtime.getState(first.instanceId)?.code).toBe("widget-handler-failed");
+    expect(vi.getTimerCount()).toBe(0);
+    runtime.upsert({ ...first, type: "miroli.scaled" });
+    await flush();
+    pending.reject(new Error("stale timer"));
+    await flush();
+    expect(runtime.getState(first.instanceId)?.state).toBe("active");
+    runtime.destroy();
+  });
+
+  it("isolates throwing controller accessors and completes shutdown of neighbours", async () => {
+    const first = input();
+    const second = input({ instanceId: "instance-2" });
+    const cleanup = vi.fn();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            if (ctx.instanceId === second.instanceId) return { destroy: cleanup };
+            return {
+              get destroy(): () => void {
+                throw new Error("private destroy failure");
+              },
+            };
+          },
+        }),
+    });
+    runtime.upsert(first);
+    runtime.upsert(second);
+    await flush();
+    expect(() => runtime.destroy()).not.toThrow();
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(first.host.childElementCount + second.host.childElementCount).toBe(0);
+  });
+
+  it("discards the delayed loader of a previous type on the same record", async () => {
+    const first = input();
+    const delayed = deferred<LoadedWidget>();
+    const stale = vi.fn();
+    const current = vi.fn();
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: (type) =>
+        type === "miroli.clock" ? () => delayed.promise : async () => loaded({ mount: current }),
+    });
+    runtime.upsert(first);
+    runtime.upsert({ ...first, type: "miroli.scaled" });
+    await flush();
+    delayed.resolve(loaded({ mount: stale }));
+    await flush();
+    expect(stale).not.toHaveBeenCalled();
+    expect(current).toHaveBeenCalledTimes(1);
+    expect(runtime.getState(first.instanceId)?.state).toBe("active");
+    runtime.destroy();
+  });
+});
