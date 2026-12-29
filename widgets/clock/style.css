@@ -9,9 +9,17 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
-  line-height: 1.15;
+  line-height: 1.1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.clock-root [hidden] {
+  display: none;
+}
+
+.clock-meta-sep {
+  white-space: pre;
 }
 
 .clock-city {
@@ -33,6 +41,7 @@
 /* B. Horizontal: time left, weekday and date stacked on the right. */
 .clock-root[data-appearance="horizontal"] .clock-body {
   flex-direction: row;
+  column-gap: 0.5rem;
 }
 
 .clock-root[data-appearance="horizontal"] .clock-meta {
@@ -71,6 +80,11 @@
   align-items: baseline;
 }
 
+.clock-hour {
+  min-width: 2ch;
+  text-align: right;
+}
+
 .clock-sep {
   flex: 0 0 auto;
 }
@@ -88,7 +102,7 @@
   }
   50%,
   100% {
-    opacity: 0.15;
+    opacity: 0;
   }
 }
 

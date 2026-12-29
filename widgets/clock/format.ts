@@ -49,8 +49,34 @@ function partValue(parts: Intl.DateTimeFormatPart[], type: string): string {
   return part?.value ?? "";
 }
 
-function pad2(value: string): string {
-  return value.length >= 2 ? value : value.padStart(2, "0");
+type Slot = "time" | "weekday" | "date";
+type CachedFormat = {
+  key: string;
+  formatter: Intl.DateTimeFormat;
+  zero: string;
+};
+
+/** Three bounded slots owned by one mounted clock. No shared cross-widget state. */
+export type ClockFormatCache = Partial<Record<Slot, CachedFormat>>;
+
+function getFormat(
+  cache: ClockFormatCache,
+  slot: Slot,
+  locale: string,
+  options: Intl.DateTimeFormatOptions,
+): CachedFormat {
+  const key = JSON.stringify([locale, options]);
+  const existing = cache[slot];
+  if (existing?.key === key) return existing;
+  const formatter = new Intl.DateTimeFormat(locale, options);
+  // A localized hour is not necessarily ASCII. Keep the digits from Intl.
+  const zero =
+    slot === "time"
+      ? new Intl.NumberFormat(locale, {
+          numberingSystem: formatter.resolvedOptions().numberingSystem,
+        }).format(0)
+      : "";
+  return (cache[slot] = { key, formatter, zero });
 }
 
 export function applyTextCase(
@@ -87,6 +113,7 @@ export function formatClock(
   settings: ClockSettings,
   deviceLocale: string,
   deviceTimeZone: string,
+  cache: ClockFormatCache = {},
 ): ClockParts {
   const effective = effectiveContext(settings, deviceLocale, deviceTimeZone);
   const zone = effective.timeZone.trim();
@@ -96,37 +123,31 @@ export function formatClock(
   const locale = effective.locale;
   const instant = new Date(nowMs);
 
-  const timeFormatter = new Intl.DateTimeFormat(locale, {
+  const timeFormat = getFormat(cache, "time", locale, {
     timeZone: zone,
-    hour: "numeric",
+    hour: "2-digit",
     minute: "2-digit",
     ...(settings.showSeconds ? { second: "2-digit" as const } : {}),
     hourCycle: settings.hourFormat === "24" ? "h23" : "h12",
   });
-  const timeParts = timeFormatter.formatToParts(instant);
-  const rawHour = Number.parseInt(partValue(timeParts, "hour"), 10);
-  let hour: string;
-  if (settings.hourFormat === "24") {
-    // h23 yields 0–23 (midnight is 0, never 24). Defensive modulo keeps a
-    // host that reports 24 from leaking into the display.
-    const hour24 = ((rawHour % 24) + 24) % 24;
-    hour = settings.showLeadingZero ? pad2(String(hour24)) : String(hour24);
-  } else {
-    // h12 yields 1–12 (midnight and noon are 12, no day-period is shown).
-    const hour12 = ((rawHour + 11) % 12) + 1;
-    hour = settings.showLeadingZero ? pad2(String(hour12)) : String(hour12);
-  }
-  const minute = pad2(partValue(timeParts, "minute"));
-  const second = settings.showSeconds ? pad2(partValue(timeParts, "second")) : "";
+  const timeParts = timeFormat.formatter.formatToParts(instant);
+  const twoDigits = partValue(timeParts, "hour");
+  const { zero } = timeFormat;
+  const hour =
+    !settings.showLeadingZero && twoDigits !== zero && twoDigits.startsWith(zero)
+      ? twoDigits.slice(zero.length)
+      : twoDigits;
+  const minute = partValue(timeParts, "minute");
+  const second = settings.showSeconds ? partValue(timeParts, "second") : "";
 
   let weekday = "";
   if (settings.showWeekday) {
-    const weekdayFormatter = new Intl.DateTimeFormat(locale, {
+    const weekdayFormatter = getFormat(cache, "weekday", locale, {
       timeZone: zone,
       weekday: settings.weekdayFormat,
     });
     weekday = applyTextCase(
-      partValue(weekdayFormatter.formatToParts(instant), "weekday"),
+      partValue(weekdayFormatter.formatter.formatToParts(instant), "weekday"),
       settings.textCase,
       locale,
     );
@@ -138,7 +159,7 @@ export function formatClock(
       settings.dateFormat === "dot" ||
       settings.dateFormat === "dash" ||
       settings.dateFormat === "slash";
-    const dateFormatter = new Intl.DateTimeFormat(locale, {
+    const dateFormatter = getFormat(cache, "date", locale, {
       timeZone: zone,
       day: numeric ? "2-digit" : "numeric",
       month:
@@ -149,23 +170,22 @@ export function formatClock(
             : "2-digit",
       ...(settings.showYear ? { year: "numeric" as const } : {}),
     });
-    const parts = dateFormatter.formatToParts(instant);
-    const day = partValue(parts, "day");
-    const month = partValue(parts, "month");
-    const year = settings.showYear ? partValue(parts, "year") : "";
+    const parts = dateFormatter.formatter.formatToParts(instant);
     let assembled: string;
-    let yearSeparator = " ";
-    if (settings.dateFormat === "dot") {
-      assembled = `${pad2(day)}.${pad2(month)}`;
-      yearSeparator = ".";
-    } else if (settings.dateFormat === "dash") {
-      assembled = `${pad2(day)}-${pad2(month)}`;
-      yearSeparator = "-";
-    } else if (settings.dateFormat === "slash") {
-      assembled = `${pad2(day)}/${pad2(month)}`;
-      yearSeparator = "/";
-    } else assembled = `${day} ${month}`;
-    if (year !== "") assembled += `${yearSeparator}${year}`;
+    if (numeric) {
+      const separator =
+        settings.dateFormat === "dot" ? "." : settings.dateFormat === "dash" ? "-" : "/";
+      const fields = [partValue(parts, "day"), partValue(parts, "month")];
+      if (settings.showYear) fields.push(partValue(parts, "year"));
+      assembled = fields.join(separator);
+    } else {
+      // Preserve grammatical literals such as "29. Dezember" and "29 de diciembre".
+      // Russian D3 deliberately omits the year suffix "г.".
+      assembled = parts.map((part) => part.value).join("");
+      if (settings.showYear && /^ru(?:-|$)/i.test(locale)) {
+        assembled = assembled.replace(/\s*г\.?\s*$/u, "");
+      }
+    }
     date = applyTextCase(assembled, settings.textCase, locale);
   }
 

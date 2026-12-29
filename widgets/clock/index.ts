@@ -4,7 +4,12 @@ import type {
   WidgetDefinition,
   WidgetSize,
 } from "@miroli/display/contracts";
-import { formatClock, nextBoundaryDelay, type ClockParts } from "./format.js";
+import {
+  formatClock,
+  nextBoundaryDelay,
+  type ClockFormatCache,
+  type ClockParts,
+} from "./format.js";
 import type { ClockSettings } from "./settings.js";
 
 /**
@@ -18,6 +23,24 @@ import type { ClockSettings } from "./settings.js";
  */
 
 const HEALTH_INVALID_TIME_ZONE = "clock-invalid-time-zone";
+
+const LAYOUT_KEYS: readonly (keyof ClockSettings)[] = [
+  "appearance",
+  "hourFormat",
+  "showSeconds",
+  "showCity",
+  "cityName",
+  "timeFont",
+  "timeFontWeight",
+  "timeFontSize",
+  "secondsFontSize",
+  "dateFont",
+  "dateFontWeight",
+  "dateFontSize",
+  "cityFont",
+  "cityFontWeight",
+  "cityFontSize",
+];
 
 const FONT_STACKS: Readonly<Record<string, string>> = {
   inter: 'Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
@@ -54,6 +77,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
     let destroyed = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
     let invalidZone = false;
+    const cache: ClockFormatCache = {};
     let lastParts: ClockParts | undefined;
 
     const root = doc.createElement("div");
@@ -90,31 +114,31 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       const settings = current.settings;
       const width = size.width > 0 && Number.isFinite(size.width) ? size.width : 400;
       const height = size.height > 0 && Number.isFinite(size.height) ? size.height : 150;
-      const metaVisible = settings.showDate || settings.showWeekday;
-      let heightUnits = 1;
-      if (settings.appearance !== "horizontal" && metaVisible) heightUnits += 0.3;
-      if (cityVisible()) heightUnits += 0.24;
-      let timePx = (height / heightUnits) * (settings.timeFontSize / 100);
-
-      // Rough proportional fit (exact fitting is F3): tabular estimate of
-      // the widest expected line, then scale the whole group down.
-      const hourText = lastParts?.hour ?? (settings.hourFormat === "24" ? "00" : "12");
-      const timeChars = hourText.length + 1 + 2 + (settings.showSeconds ? 3 : 0);
-      let estimated = timePx * timeChars * 0.6;
-      if (settings.appearance === "horizontal" && metaVisible) {
-        const metaText =
-          weekday.textContent && date.textContent
-            ? Math.max(weekday.textContent.length, date.textContent.length)
-            : (weekday.textContent?.length ?? 0) + (date.textContent?.length ?? 0);
-        estimated += timePx * (settings.dateFontSize / 100) * metaText * 0.55;
-      }
-      if (estimated > width && estimated > 0) timePx *= width / estimated;
-      if (cityVisible()) {
-        const cityPx = timePx * (settings.cityFontSize / 100);
-        const cityWidth = cityPx * current.settings.cityName.trim().length * 0.55;
-        if (cityWidth > width && cityWidth > 0) timePx *= width / cityWidth;
-      }
-      timePx = Math.max(1, timePx);
+      // F1 only estimates line lengths. Use the freshly rendered text and
+      // reserve two hour digits even at 9:59 with the leading zero disabled.
+      const horizontal = settings.appearance === "horizontal";
+      const dateRatio = settings.dateFontSize / 100;
+      const cityRatio = settings.cityFontSize / 100;
+      const dayLength = weekday.textContent?.length ?? 0;
+      const dateLength = date.textContent?.length ?? 0;
+      const lines = Number(dayLength > 0) + Number(dateLength > 0);
+      const lineLength = horizontal
+        ? Math.max(dayLength, dateLength)
+        : dayLength + dateLength + (lines === 2 ? 2 : 0);
+      const dateWidth = lineLength * dateRatio * 0.6;
+      const timeWidth = 3.1 + (settings.showSeconds ? (1.6 * settings.secondsFontSize) / 100 : 0);
+      const cityWidth = (city.textContent?.length ?? 0) * cityRatio * 0.6;
+      const widthUnits = Math.max(
+        cityWidth,
+        horizontal ? timeWidth + dateWidth : Math.max(timeWidth, dateWidth),
+      );
+      const heightUnits =
+        (horizontal ? Math.max(1, lines * dateRatio) : 1 + (lines ? dateRatio : 0)) +
+        (cityVisible() ? cityRatio : 0);
+      const room = horizontal && lines > 0 ? Math.max(1, width - 8) : width;
+      // Allow for the system fallback font’s line metrics until F3.
+      const fit = Math.min(height / (1.2 * heightUnits), room / widthUnits);
+      const timePx = Math.max(1, (fit * settings.timeFontSize) / 100);
 
       const datePx = timePx * (settings.dateFontSize / 100);
       const cityPx = timePx * (settings.cityFontSize / 100);
@@ -172,20 +196,18 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       setHidden(city, !cityVisible());
       setText(city, cityVisible() ? settings.cityName.trim() : "");
       setHidden(seconds, !settings.showSeconds);
-      setHidden(meta, !(settings.showDate || settings.showWeekday));
       setHidden(weekday, !settings.showWeekday);
       setHidden(date, !settings.showDate);
       const metaSepVisible =
         settings.appearance !== "horizontal" && settings.showDate && settings.showWeekday;
       setHidden(metaSep, !metaSepVisible);
-      applySizes();
     }
 
-    function render(nowMs: number): void {
+    function render(nowMs: number, layoutChanged = false): void {
       if (destroyed) return;
       let parts: ClockParts;
       try {
-        parts = formatClock(nowMs, current.settings, current.locale, current.timeZone);
+        parts = formatClock(nowMs, current.settings, current.locale, current.timeZone, cache);
       } catch {
         // Unknown/invalid active zone: never substitute a wrong time.
         // Show a neutral placeholder and report a safe health code only.
@@ -194,8 +216,10 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         setText(second, "");
         setText(weekday, "");
         setText(date, "");
+        setHidden(meta, true);
         setHidden(sep1, true);
         setHidden(sep2, true);
+        if (!invalidZone || layoutChanged) applySizes();
         lastParts = undefined;
         if (!invalidZone) {
           invalidZone = true;
@@ -203,6 +227,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         }
         return;
       }
+      setHidden(meta, !(current.settings.showDate || current.settings.showWeekday));
       setHidden(sep1, false);
       setHidden(sep2, !current.settings.showSeconds);
       setText(hour, parts.hour);
@@ -213,6 +238,9 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       if (invalidZone) {
         invalidZone = false;
         current.health.setOk();
+      }
+      if (layoutChanged || parts.date !== lastParts?.date || parts.weekday !== lastParts?.weekday) {
+        applySizes();
       }
       lastParts = parts;
     }
@@ -225,10 +253,17 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       }
     }
 
-    function schedule(nowMs: number): void {
+    function schedule(renderedAt: number): void {
       clearPending();
-      if (destroyed) return;
-      const delay = nextBoundaryDelay(nowMs, current.settings.showSeconds);
+      if (destroyed || doc.hidden) return;
+      const nowMs = Date.now();
+      const period = current.settings.showSeconds ? 1000 : 60000;
+      // A slow first render may cross the boundary. Refresh immediately
+      // instead of displaying the previous minute for another full period.
+      const delay =
+        Math.floor(renderedAt / period) === Math.floor(nowMs / period)
+          ? nextBoundaryDelay(nowMs, current.settings.showSeconds)
+          : 0;
       timerId = current.timers.setTimeout(() => {
         timerId = undefined;
         if (destroyed) return;
@@ -272,18 +307,20 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
     const controller: WidgetController<ClockSettings> = {
       update(next) {
         if (destroyed) return;
-        const showSecondsChanged = next.settings.showSeconds !== current.settings.showSeconds;
+        const previous = current.settings;
+        const showSecondsChanged = next.settings.showSeconds !== previous.showSeconds;
+        const layoutChanged =
+          size.width !== next.size.width ||
+          size.height !== next.size.height ||
+          LAYOUT_KEYS.some((key) => previous[key] !== next.settings[key]);
         current = next;
         size = next.size;
         applySettings();
         // Immediate content, but keep the pending boundary timer unless the
         // period itself changed (color/size-only updates never reschedule).
-        render(Date.now());
-        if (showSecondsChanged) {
-          schedule(Date.now());
-        } else if (timerId === undefined) {
-          schedule(Date.now());
-        }
+        const now = Date.now();
+        render(now, layoutChanged);
+        if (showSecondsChanged || timerId === undefined) schedule(now);
       },
       resize(nextSize) {
         if (destroyed) return;

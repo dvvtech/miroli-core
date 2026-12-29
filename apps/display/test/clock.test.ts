@@ -612,3 +612,108 @@ describe("generated registry + Runtime + Placement integration", () => {
     expect(container.querySelector('[data-instance-id="clock-moscow"]')).toBeNull();
   });
 });
+
+describe("clock regressions (MC-003F1-R1)", () => {
+  it("reuses Intl formatters on ticks and color changes, then respects a new zone", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const build = vi.spyOn(Intl, "DateTimeFormat");
+    const inst = mountDirect({ showSeconds: true });
+    const first = build.mock.calls.length;
+    expect(first).toBeGreaterThan(0);
+    vi.advanceTimersByTime(60000);
+    inst.controller.update?.(inst.context({ timeColor: "#123456" }));
+    expect(build.mock.calls).toHaveLength(first);
+    inst.controller.update?.(inst.context({ useDeviceTimeZone: false, timeZone: "Asia/Tokyo" }));
+    expect(inst.text(".clock-hour")).toBe("05");
+    expect(inst.text(".clock-date")).toBe("30 декабря");
+    expect(build.mock.calls.length).toBeGreaterThan(first);
+    inst.controller.destroy?.();
+  });
+
+  it("uses the current date line on update and recalculates at local midnight", () => {
+    vi.setSystemTime(new Date("2026-09-30T20:59:58Z"));
+    const inst = mountDirect({ showDate: false, showWeekday: false });
+    const options = {
+      appearance: "horizontal",
+      showWeekday: true,
+      showDate: true,
+      showYear: true,
+    } as const;
+    inst.controller.update?.(inst.context(options));
+    const initial = inst.el(".clock-hour").style.fontSize;
+    inst.controller.update?.(inst.context({ ...options, timeColor: "#FF0000" }));
+    expect(inst.el(".clock-hour").style.fontSize).toBe(initial);
+    vi.advanceTimersByTime(2000);
+    expect(inst.text(".clock-date")).toBe("1 октября 2026");
+    const after = inst.el(".clock-hour").style.fontSize;
+    inst.controller.resize?.({ width: 400, height: 150 });
+    expect(inst.el(".clock-hour").style.fontSize).toBe(after);
+    inst.controller.destroy?.();
+  });
+
+  it("reserves both hour digits before 9:59 even when zero is suppressed", () => {
+    vi.setSystemTime(new Date("2026-12-29T09:59:59Z"));
+    const size = { width: 240, height: 200 };
+    const inst = mountDirect(
+      { showDate: false, showWeekday: false, showLeadingZero: false },
+      { timeZone: "UTC", size },
+    );
+    inst.controller.resize?.(size);
+    const before = inst.el(".clock-hour").style.fontSize;
+    vi.advanceTimersByTime(1000);
+    expect(inst.text(".clock-hour")).toBe("10");
+    inst.controller.resize?.(size);
+    expect(inst.el(".clock-hour").style.fontSize).toBe(before);
+    inst.controller.destroy?.();
+  });
+
+  it("keeps all date punctuation hidden while the active zone is invalid", () => {
+    const inst = mountDirect({ useDeviceTimeZone: false, timeZone: "Invalid/Zone" });
+    expect(inst.el(".clock-meta").hidden).toBe(true);
+    inst.controller.update?.(inst.context({ timeZone: "UTC" }));
+    expect(inst.el(".clock-meta").hidden).toBe(false);
+    expect(inst.calls.oks).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("keeps a hidden clock paused through updates, mode changes and mounting", () => {
+    const inst = mountDirect();
+    let hidden = true;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+    inst.controller.update?.(inst.context({ showSeconds: true }));
+    const other = mountDirect();
+    expect(vi.getTimerCount()).toBe(0);
+    hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(2);
+    inst.controller.destroy?.();
+    other.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("cancels the previous period on 1000 mode changes, keeping one pending timer", () => {
+    const inst = mountDirect();
+    for (let i = 0; i < 1000; i++) {
+      inst.controller.update?.(inst.context({ showSeconds: i % 2 === 0 }));
+      expect(vi.getTimerCount()).toBe(1);
+    }
+    expect(inst.calls.clearTimeout).toBe(1000);
+    inst.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("catches up if rendering crosses the next minute before a timer is armed", () => {
+    const boundary = Date.parse("2026-01-01T12:46:00.000Z");
+    vi.setSystemTime(new Date(boundary));
+    vi.spyOn(Date, "now")
+      .mockReturnValueOnce(boundary - 1)
+      .mockReturnValue(boundary + 1);
+    const inst = mountDirect({}, { timeZone: "UTC" });
+    expect(inst.text(".clock-minute")).toBe("45");
+    vi.advanceTimersByTime(1);
+    expect(inst.text(".clock-minute")).toBe("46");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+});

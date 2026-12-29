@@ -324,3 +324,35 @@ describe("clock formatting", () => {
     expect(nextBoundaryDelay(boundary, false)).toBe(60000);
   });
 });
+
+describe("localized digits and calendar literals (MC-003F1-R1)", () => {
+  it("handles non-Latin device digits without parsing localized hours as ASCII", () => {
+    const instant = Date.parse("2026-12-29T05:04:03Z");
+    const locale = "ar-EG-u-nu-arab";
+    const parts = formatClock(instant, settings({ showSeconds: true }), locale, "UTC");
+    expect(parts).toMatchObject({ hour: "٠٥", minute: "٠٤", second: "٠٣" });
+    expect(formatClock(instant, settings({ showLeadingZero: false }), locale, "UTC").hour).toBe(
+      "٥",
+    );
+    expect(
+      formatClock(
+        Date.parse("2026-12-29T00:00:00Z"),
+        settings({ showLeadingZero: false }),
+        locale,
+        "UTC",
+      ).hour,
+    ).toBe("٠");
+  });
+
+  it("keeps the language's separators for text dates", () => {
+    for (const locale of ["de-DE", "es-ES"]) {
+      const expected = new Intl.DateTimeFormat(locale, {
+        timeZone: "UTC",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+      }).format(INSTANT);
+      expect(formatClock(INSTANT, settings({ showYear: true }), locale, "UTC").date).toBe(expected);
+    }
+  });
+});
