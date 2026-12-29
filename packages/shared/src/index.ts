@@ -1,3 +1,5 @@
+import type { DisplayState } from "./displayState.js";
+
 export interface HealthResponse {
   status: "ok";
   version: string;
@@ -69,6 +71,7 @@ export function isClientKind(value: unknown): value is ClientKind {
 export const SOCKET_EVENTS = {
   screenTestRequest: "screen:test-request",
   screenTest: "screen:test",
+  displayState: "display:state",
 } as const;
 
 export interface ScreenTestRequestPayload {
@@ -85,6 +88,7 @@ export interface ClientToServerEvents {
 
 export interface ServerToClientEvents {
   [SOCKET_EVENTS.screenTest]: (payload: ScreenTestPayload) => void;
+  [SOCKET_EVENTS.displayState]: (payload: DisplayState) => void;
 }
 
 export interface SocketData {
@@ -92,6 +96,7 @@ export interface SocketData {
 }
 
 export * from "./configuration.js";
+export * from "./displayState.js";
 export * from "./widgets/manifest.js";
 export * from "./widgets/settings.js";
 export * from "./widgets/registry.js";
