@@ -211,7 +211,16 @@ class Generator {
   async scan(): Promise<void> {
     let names: string[];
     try {
-      await lstat(this.widgetsDir);
+      const root = await lstat(this.widgetsDir);
+      if (root.isSymbolicLink()) {
+        this.error({
+          path: ".",
+          stage: "scan",
+          code: "symlink_not_allowed",
+          message: "Widgets catalog must not be a symbolic link",
+        });
+        return;
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
         return; // Absent catalog on a clean checkout is a valid empty registry.
@@ -296,6 +305,21 @@ class Generator {
         message: "Expected a regular file",
       });
       return undefined;
+    }
+    // CSS is not read by the TS compiler. Verify readability even before Display
+    // has a runtime consumer that would cause Vite to load this file.
+    if (fileName === "style.css") {
+      try {
+        await readFile(abs);
+      } catch {
+        this.error({
+          path: rel,
+          stage: "scan",
+          code: "read_failed",
+          message: "File cannot be read",
+        });
+        return undefined;
+      }
     }
     return abs;
   }
@@ -431,36 +455,22 @@ class Generator {
   }
 
   /**
-   * TypeScript `paths` mappings affect resolution but are not rewritten in
-   * emitted JavaScript, so the bare `@miroli/shared` specifier would remain
-   * in the temporary output. Point those specifiers at the emitted shim.
+   * Resolve the emitted bare import through a temporary ESM package. Never
+   * rewrite user strings (labels, defaults, option values) in emitted code.
    */
-  async rewriteSharedSpecifier(outDir: string, common: string): Promise<void> {
-    const shimSource = path.join(this.repoRoot, "tools/widgets/sharedShim.ts");
-    const shimEmitted = path.join(
-      outDir,
-      path.relative(common, shimSource).replace(/\.(ts|tsx|mts|cts)$/, ".js"),
+  async linkSharedShim(outDir: string, common: string): Promise<void> {
+    const source = path.join(this.repoRoot, "tools/widgets/sharedShim.ts");
+    const emitted = path.join(outDir, path.relative(common, source).replace(/\.ts$/, ".js"));
+    const pkg = path.join(outDir, "node_modules/@miroli/shared");
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      path.join(pkg, "package.json"),
+      JSON.stringify({ type: "module", exports: "./index.js" }),
     );
-    const walk = async (dir: string): Promise<string[]> => {
-      const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-      const files: string[] = [];
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) files.push(...(await walk(full)));
-        else if (entry.isFile() && entry.name.endsWith(".js")) files.push(full);
-      }
-      return files;
-    };
-    for (const file of await walk(outDir)) {
-      const text = await readFile(file, "utf8");
-      const rel = relativeImport(path.dirname(file), shimEmitted);
-      const rewritten = text
-        .replace(/"@miroli\/shared"/g, JSON.stringify(rel))
-        .replace(/'@miroli\/shared'/g, JSON.stringify(rel));
-      if (rewritten !== text) {
-        await writeFile(file, rewritten, "utf8");
-      }
-    }
+    await writeFile(
+      path.join(pkg, "index.js"),
+      `export * from ${JSON.stringify(relativeImport(pkg, emitted))};\n`,
+    );
   }
 
   /**
@@ -506,6 +516,21 @@ class Generator {
       ) {
         return;
       }
+      // A settings module may depend on helpers, never on a client entry.
+      // Check the whole TS dependency graph before evaluating the module.
+      if (
+        this.widgets.some(
+          (w) => w.indexPath !== undefined && program.getSourceFile(w.indexPath) !== undefined,
+        )
+      ) {
+        this.error({
+          path: rel,
+          stage: "settings-load",
+          code: "client_dependency",
+          message: "Settings must be independent of client entries",
+        });
+        return;
+      }
       const emitResult = program.emit();
       this.collectTypeScriptDiagnostics(emitResult.diagnostics, inWidget, "settings-typecheck");
       if (
@@ -536,7 +561,9 @@ class Generator {
       );
       const relSource = path.relative(common, settingsPath).replace(/\.(ts|tsx|mts|cts)$/, ".js");
       const emitted = path.join(outDir, relSource);
-      await this.rewriteSharedSpecifier(outDir, common);
+      if (program.getSourceFile(path.join(this.repoRoot, "tools/widgets/sharedShim.ts"))) {
+        await this.linkSharedShim(outDir, common);
+      }
       await mkdir(outDir, { recursive: true });
       await writeFile(path.join(outDir, "package.json"), '{"type":"module"}\n', "utf8");
       tempCounter += 1;
@@ -631,11 +658,11 @@ class Generator {
         const checkPath = path.join(stageDir, `check-${index}.ts`);
         checkByFile.set(path.resolve(checkPath), widget);
         const lines: string[] = [
-          `import widgetDefinition from "${relativeImport(stageDir, widget.indexPath ?? widget.dirAbs)}";`,
+          `import widgetDefinition from ${JSON.stringify(relativeImport(stageDir, widget.indexPath ?? widget.dirAbs))};`,
         ];
         if (widget.settingsPath !== undefined) {
           lines.push(
-            `import widgetSettings from "${relativeImport(stageDir, widget.settingsPath)}";`,
+            `import widgetSettings from ${JSON.stringify(relativeImport(stageDir, widget.settingsPath))};`,
           );
           lines.push(`import type { WidgetDefinition } from "@miroli/display/contracts";`);
           lines.push(`import type { InferSettings } from "@miroli/shared";`);
@@ -653,6 +680,15 @@ class Generator {
       for (const [checkPath, content] of checkContents) {
         await writeFile(checkPath, content, "utf8");
       }
+      // Check the generated loader itself with all widgets present. A valid
+      // per-widget contract alone does not ensure the heterogeneous map compiles.
+      const stagedLoader = path.join(stageDir, "widgetLoaders.ts");
+      await writeFile(
+        stagedLoader,
+        this.buildDisplayContent(this.sortedRecords(), stageDir),
+        "utf8",
+      );
+      roots.push(stagedLoader);
       const program = ts.createProgram(roots, {
         target: ts.ScriptTarget.ES2022,
         module: ts.ModuleKind.ESNext,
@@ -678,6 +714,7 @@ class Generator {
       this.collectTypeScriptDiagnostics(
         [...program.getSyntacticDiagnostics(), ...program.getSemanticDiagnostics()],
         (abs) => {
+          if (abs === stagedLoader) return "widgetLoaders.ts";
           const checkWidget = checkByFile.get(abs);
           if (checkWidget !== undefined) {
             return checkWidget.indexPath !== undefined
@@ -759,14 +796,17 @@ class Generator {
    * Successful loads are cached; a rejected load is evicted immediately so
    * the next call retries instead of replaying a cached failure.
    */
-  buildDisplayContent(records: DiscoveredWidget[]): string {
-    const displayDir = path.dirname(this.displayOut);
+  buildDisplayContent(
+    records: DiscoveredWidget[],
+    displayDir = path.dirname(this.displayOut),
+  ): string {
     const lines: string[] = [
       "// Generated by tools/widgets/generate.ts (MC-003C). Do not edit by hand.",
-      `import type { WidgetDefinition } from "../runtime/contracts.js";`,
+      `import type { WidgetDefinition } from "@miroli/display/contracts";`,
+      `import type { InferSettings, SettingsSchema } from "@miroli/shared";`,
       "",
       "export interface LoadedBuiltinWidget {",
-      "  readonly definition: WidgetDefinition;",
+      "  readonly definition: WidgetDefinition<InferSettings<SettingsSchema>>;",
       "  readonly css: string | undefined;",
       "}",
       "",
@@ -792,7 +832,8 @@ class Generator {
     const entries: string[] = [];
     for (const widget of records) {
       const id = widget.manifest?.id ?? "";
-      const fnName = `load_${id.replace(/[^A-Za-z0-9_$]/g, "_")}`;
+      // The sorted ordinal is unique even for e.g. a.b-c and a-b.c.
+      const fnName = `load_${entries.length}`;
       const indexImport = relativeImport(displayDir, widget.indexPath ?? widget.dirAbs);
       entries.push(`  ${JSON.stringify(id)}: ${fnName},`);
       lines.push(`function ${fnName}(): Promise<LoadedBuiltinWidget> {`);

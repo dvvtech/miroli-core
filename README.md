@@ -43,8 +43,8 @@ apps/
   control-panel/   панель управления: Vue 3 Composition API + Vite
 packages/
   shared/          общие контракты: HealthResponse, Socket.IO events/payloads
-# запланированы на будущее (пока отсутствуют):
-# packages/widget-sdk, widgets/*
+tools/widgets/     генератор реестра встроенных виджетов
+widgets/           каталог исходников встроенных виджетов
 .github/workflows/  CI (GitHub Actions)
 ```
 

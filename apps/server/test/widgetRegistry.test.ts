@@ -7,7 +7,7 @@
  */
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -375,6 +375,95 @@ export default defineSettings({
     },
     120_000,
   );
+
+  it("type-checks the generated Display loader with settings and distinct IDs that shared an identifier", async () => {
+    const f = await makeFixture();
+    await writeWidget(f, {
+      folder: "typed",
+      manifestObject: { id: "miroli.a-b", name: "Typed" },
+      settings: `import {defineSettings} from "@miroli/shared";
+export default defineSettings({caption:{type:"string",label:"Caption",default:"OK"}});`,
+      index: `import type {WidgetDefinition} from "@miroli/display/contracts";
+import type {InferSettings} from "@miroli/shared";
+import type settings from "./settings.js";
+const definition: WidgetDefinition<InferSettings<typeof settings>> = {
+  mount({container,settings}) {container.textContent = settings.caption;}
+};
+export default definition;`,
+    });
+    await writeWidget(f, { folder: "other", manifestObject: { id: "miroli-a.b", name: "Other" } });
+    const result = await generate(f);
+    expect(result.code, result.stderr).toBe(0);
+    const config = path.join(f.root, "tsconfig.json");
+    await writeFile(
+      config,
+      JSON.stringify({
+        extends: path.join(REPO_ROOT, "apps/display/tsconfig.json"),
+        include: [f.displayOut],
+      }),
+    );
+    const check = await runNode([
+      path.join(REPO_ROOT, "node_modules/typescript/bin/tsc"),
+      "-p",
+      config,
+      "--noEmit",
+    ]);
+    expect(check.code, check.stdout + check.stderr).toBe(0);
+  }, 120_000);
+
+  it("keeps literal shared package names intact in labels and values", async () => {
+    const f = await makeFixture();
+    await writeWidget(f, {
+      folder: "text",
+      index: "export default {mount(){}};",
+      settings: `import {defineSettings} from '@miroli/shared';
+export default defineSettings({caption:{type:"string", label:'@miroli/shared',default:"@miroli/shared"}});`,
+    });
+    const run = await generate(f);
+    expect(run.code, run.stderr).toBe(0);
+    expect((await importRegistry(f.sharedOut)).get("miroli.text")?.settings.caption).toEqual({
+      type: "string",
+      label: "@miroli/shared",
+      default: "@miroli/shared",
+    });
+  }, 120_000);
+
+  it("rejects a catalog root link without following it", async (ctx) => {
+    const f = await makeFixture();
+    const target = path.join(f.root, "target");
+    await mkdir(target);
+    try {
+      await symlink(target, f.widgetsDir, process.platform === "win32" ? "junction" : "dir");
+    } catch (error) {
+      if (
+        ["EPERM", "EACCES", "ENOSYS", "EOPNOTSUPP"].includes(
+          (error as NodeJS.ErrnoException).code ?? "",
+        )
+      ) {
+        ctx.skip();
+        return;
+      }
+      throw error;
+    }
+    const run = await generate(f);
+    expect(run.code).not.toBe(0);
+    expect(run.stderr).toContain("symlink_not_allowed");
+    expect(existsSync(f.displayOut)).toBe(false);
+  }, 120_000);
+
+  it("does not execute the widget entry through a transitive settings import", async () => {
+    const f = await makeFixture();
+    const dir = await writeWidget(f, {
+      folder: "client",
+      index: 'console.log("unexpected-client-execution"); export default {mount(){}};',
+      settings: 'import "./helper.js"; export default {};',
+    });
+    await writeFile(path.join(dir, "helper.ts"), 'import "./index.js";');
+    const run = await generate(f);
+    expect(run.stdout).not.toContain("unexpected-client-execution");
+    expect(run.code).not.toBe(0);
+    expect(run.stderr).toContain("client_dependency");
+  }, 120_000);
 
   it("does not keep a stale registry after a previously successful generation fails", async () => {
     const fixture = await makeFixture();
