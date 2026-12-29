@@ -1,6 +1,6 @@
-/* Built-in digital clock (MC-003F1): basic A/B/C layout only.
-   Final typography and text fitting belong to MC-003F2/F3; sizes, colors,
-   families and weights are applied inline by the widget. */
+/* Built-in digital clock (MC-003F2): A/B/C compositions with local fonts.
+   Families, resolved weights, colors and sizes are applied inline by the
+   widget; exact text fitting for arbitrary sizes belongs to MC-003F3. */
 
 .clock-root {
   box-sizing: border-box;
@@ -11,6 +11,7 @@
   overflow: hidden;
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
+  font-synthesis: none;
   white-space: nowrap;
 }
 
@@ -66,6 +67,12 @@
 
 .clock-root[data-appearance="extended"] .clock-time {
   align-items: flex-start;
+}
+
+/* C: reduced seconds sit at the top-right of the minutes. */
+.clock-root[data-appearance="extended"] .clock-seconds {
+  align-self: flex-start;
+  padding-top: 0.18em;
 }
 
 .clock-time {

@@ -14,6 +14,7 @@ export default defineConfig({
       "@miroli/shared": fileURLToPath(
         new URL("../../packages/shared/src/index.ts", import.meta.url),
       ),
+      "@miroli/display/fonts": fileURLToPath(new URL("./src/fonts/fonts.ts", import.meta.url)),
     },
   },
   server: {

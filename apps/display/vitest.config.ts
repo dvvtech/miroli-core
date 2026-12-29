@@ -13,6 +13,7 @@ export default defineConfig({
       "@miroli/display/runtime/contracts": fileURLToPath(
         new URL("./src/runtime/contracts.ts", import.meta.url),
       ),
+      "@miroli/display/fonts": fileURLToPath(new URL("./src/fonts/fonts.ts", import.meta.url)),
     },
   },
   test: {

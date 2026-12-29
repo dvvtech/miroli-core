@@ -650,6 +650,8 @@ class Generator {
       );
       const contractsAbs = path.join(this.repoRoot, "apps/display/src/runtime/contracts.ts");
       const contractsTarget = toPosix(path.relative(stageDir, contractsAbs));
+      const fontsAbs = path.join(this.repoRoot, "apps/display/src/fonts/fonts.ts");
+      const fontsTarget = toPosix(path.relative(stageDir, fontsAbs));
       const checkByFile = new Map<string, DiscoveredWidget>();
       const checkContents: Array<[string, string]> = [];
       const roots: string[] = [path.join(this.repoRoot, "tools/widgets/vite-env.d.ts")];
@@ -708,6 +710,7 @@ class Generator {
           "@miroli/shared": ["shared-index.ts"],
           "@miroli/display/contracts": [contractsTarget],
           "@miroli/display/runtime/contracts": [contractsTarget],
+          "@miroli/display/fonts": [fontsTarget],
         },
       });
       const widgetDirs = this.widgets.map((w) => w);

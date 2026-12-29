@@ -10,7 +10,8 @@
     "paths": {
       "@miroli/shared": ["../../packages/shared/src/index.ts"],
       "@miroli/display/contracts": ["./src/runtime/contracts.ts"],
-      "@miroli/display/runtime/contracts": ["./src/runtime/contracts.ts"]
+      "@miroli/display/runtime/contracts": ["./src/runtime/contracts.ts"],
+      "@miroli/display/fonts": ["./src/fonts/fonts.ts"]
     }
   },
   "include": ["src", "vite.config.ts", "../../widgets"]

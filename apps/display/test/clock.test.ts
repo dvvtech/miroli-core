@@ -17,6 +17,7 @@ import type {
   WidgetDefinition,
   WidgetSize,
 } from "../src/runtime/contracts";
+import { resetFontFaceCacheForTests } from "../src/fonts/fonts";
 import { createWidgetRuntime } from "../src/runtime/runtime";
 import { createWidgetPlacementLayer } from "../src/placement/widgetPlacement";
 
@@ -113,6 +114,7 @@ function mountDirect(
 const INSTANT = "2026-12-29T20:45:00Z";
 
 beforeEach(() => {
+  resetFontFaceCacheForTests();
   vi.useFakeTimers();
   document.body.innerHTML = "";
 });
@@ -213,21 +215,24 @@ describe("clock widget rendering", () => {
     inst.controller.destroy?.();
   });
 
-  it("accepts full font settings in F1 while using fallback stacks", () => {
+  it("accepts full font settings, resolves nearest weights and keeps readable fallbacks", () => {
     vi.setSystemTime(new Date(INSTANT));
     const inst = mountDirect({
       timeFont: "digital",
-      timeFontWeight: "700",
+      timeFontWeight: "100",
       dateFont: "montserrat",
       cityFont: "roboto-mono",
       showCity: true,
       cityName: "Дом",
       secondsFontSize: 100,
     });
-    expect(inst.el(".clock-hour").style.fontWeight).toBe("700");
+    // Digital has no 100 face: nearest real weight is 300, never synthesized.
+    expect(inst.el(".clock-hour").style.fontWeight).toBe("300");
+    expect(inst.el(".clock-hour").style.fontFamily).toContain('"Miroli Digital 7Seg"');
     expect(inst.el(".clock-hour").style.fontFamily).toContain("monospace");
-    expect(inst.el(".clock-date").style.fontFamily).toContain("Montserrat");
-    expect(inst.el(".clock-city").style.fontFamily).toContain("Roboto Mono");
+    expect(inst.el(".clock-second").style.fontFamily).toContain("Miroli Digital 7Seg");
+    expect(inst.el(".clock-date").style.fontFamily).toContain('"Miroli Montserrat"');
+    expect(inst.el(".clock-city").style.fontFamily).toContain('"Miroli Roboto Mono"');
     inst.controller.destroy?.();
   });
 });
@@ -715,5 +720,200 @@ describe("clock regressions (MC-003F1-R1)", () => {
     expect(inst.text(".clock-minute")).toBe("46");
     expect(vi.getTimerCount()).toBe(1);
     inst.controller.destroy?.();
+  });
+});
+
+interface ControlledFace {
+  family: string;
+  resolve: () => void;
+  reject: (reason?: unknown) => void;
+}
+
+const controlledFaces: ControlledFace[] = [];
+
+class ControlledFontFace {
+  readonly family: string;
+  loaded = false;
+  private readonly promise: Promise<ControlledFontFace>;
+  private readonly resolvePromise: () => void;
+  private readonly rejectPromise: (reason?: unknown) => void;
+
+  constructor(family: string) {
+    this.family = family;
+    let resolvePromise!: () => void;
+    let rejectPromise!: (reason?: unknown) => void;
+    this.promise = new Promise<ControlledFontFace>((resolve, reject) => {
+      resolvePromise = () => resolve(this);
+      rejectPromise = reject;
+    });
+    this.resolvePromise = resolvePromise;
+    this.rejectPromise = rejectPromise;
+    controlledFaces.push({
+      family,
+      resolve: () => {
+        if (this.loaded) this.resolvePromise();
+      },
+      reject: (reason?: unknown) => {
+        if (this.loaded) this.rejectPromise(reason ?? new Error("font failed"));
+      },
+    });
+  }
+
+  load(): Promise<ControlledFontFace> {
+    this.loaded = true;
+    return this.promise;
+  }
+}
+
+function installControlledFonts(): ControlledFace[] {
+  controlledFaces.length = 0;
+  resetFontFaceCacheForTests();
+  vi.stubGlobal("FontFace", ControlledFontFace);
+  Object.defineProperty(document, "fonts", {
+    configurable: true,
+    value: { add: vi.fn(() => undefined) },
+  });
+  return controlledFaces;
+}
+
+function settleFaces(familyFragment: string, mode: "resolve" | "reject"): void {
+  for (const face of controlledFaces) {
+    if (face.family.includes(familyFragment)) face[mode]();
+  }
+}
+
+async function flushPromises(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe("clock local fonts (MC-003F2)", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(document, "fonts");
+  });
+
+  it("lets the newest font switch (C) win over a late completion (B)", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    installControlledFonts();
+    const inst = mountDirect();
+    // A (Inter) is pending; switch to B (Roboto), then to C (Montserrat).
+    inst.controller.update?.(inst.context({ timeFont: "roboto", dateFont: "roboto" }));
+    inst.controller.update?.(inst.context({ timeFont: "montserrat", dateFont: "montserrat" }));
+    expect(inst.el(".clock-hour").style.fontFamily).toContain("Miroli Montserrat");
+    // B finishes late: it must not overwrite C or touch the timer.
+    settleFaces("Miroli Roboto", "resolve");
+    await flushPromises();
+    expect(inst.el(".clock-hour").style.fontFamily).toContain("Miroli Montserrat");
+    expect(vi.getTimerCount()).toBe(1);
+    settleFaces("Miroli Montserrat", "resolve");
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    expect(inst.el(".clock-hour").style.fontFamily).toContain("Miroli Montserrat");
+    expect(inst.text(".clock-hour")).toBe("23");
+    inst.controller.destroy?.();
+  });
+
+  it("does not re-request fonts on ticks or color-only updates", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const faces = installControlledFonts();
+    const inst = mountDirect({ showSeconds: true });
+    const afterMount = faces.length;
+    expect(afterMount).toBeGreaterThan(0);
+    vi.advanceTimersByTime(5000);
+    inst.controller.update?.(inst.context({ timeColor: "#123456", showSeconds: true }));
+    expect(faces).toHaveLength(afterMount);
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    expect(faces).toHaveLength(afterMount);
+    // A real family change does request the new family exactly once.
+    // (A weight change inside one variable family reuses its registration.)
+    inst.controller.update?.(
+      inst.context({ timeColor: "#123456", showSeconds: true, dateFont: "roboto" }),
+    );
+    expect(faces.length).toBeGreaterThan(afterMount);
+    inst.controller.destroy?.();
+  });
+
+  it("keeps working with the fallback stack when a font file fails", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    installControlledFonts();
+    const inst = mountDirect({ useDeviceTimeZone: false, timeZone: "Nowhere/Special" });
+    settleFaces("Miroli Inter", "reject");
+    await flushPromises();
+    expect(inst.text(".clock-hour")).toBe("\u2014");
+    // Font failure must not reset or duplicate the time-zone health error.
+    expect(inst.calls.errors).toEqual(["clock-invalid-time-zone"]);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("ignores a late font completion after destroy and keeps neighbours intact", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    installControlledFonts();
+    const first = mountDirect();
+    const second = mountDirect({ timeFont: "montserrat", dateFont: "montserrat" });
+    first.controller.destroy?.();
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    expect(first.container.querySelector(".clock-root")).toBeNull();
+    expect(second.text(".clock-hour")).toBe("23");
+    expect(second.el(".clock-hour").style.fontFamily).toContain("Miroli Montserrat");
+    expect(vi.getTimerCount()).toBe(1);
+    second.controller.destroy?.();
+  });
+
+  it("changes only one instance's font through Runtime and survives UUID reuse", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    installControlledFonts();
+    const runtime = createWidgetRuntime({
+      registry: builtinWidgetRegistry,
+      getLoader: (type) =>
+        type === "miroli.clock"
+          ? async () => ({ definition: clockDefinition, css: undefined })
+          : undefined,
+    });
+    const hostA = document.createElement("div");
+    const hostB = document.createElement("div");
+    document.body.append(hostA, hostB);
+    const base = {
+      instanceId: "reuse-me",
+      type: "miroli.clock",
+      settingsVersion: 1,
+      locale: "ru-RU",
+      timeZone: "Europe/Moscow",
+      size: { width: 400, height: 150 },
+    };
+    runtime.upsert({ ...base, settings: {}, host: hostA });
+    await flushPromises();
+    runtime.upsert({
+      ...base,
+      settings: { timeFont: "roboto", dateFont: "roboto" },
+      host: hostA,
+    });
+    await flushPromises();
+    // Remove and reuse the same UUID with a different font/host.
+    runtime.remove("reuse-me");
+    runtime.upsert({
+      ...base,
+      settings: { timeFont: "montserrat", dateFont: "montserrat" },
+      host: hostB,
+    });
+    await flushPromises();
+    await flushPromises();
+    const hourOf = (host: HTMLElement) =>
+      (host.firstElementChild?.shadowRoot?.querySelector(".clock-hour") as HTMLElement | null)
+        ?.style.fontFamily;
+    expect(hourOf(hostB)).toContain("Miroli Montserrat");
+    // The removed generation's late Roboto completion changes nothing.
+    settleFaces("Miroli Roboto", "resolve");
+    settleFaces("Miroli Montserrat", "resolve");
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    expect(hourOf(hostB)).toContain("Miroli Montserrat");
+    expect(runtime.getState("reuse-me")).toMatchObject({ state: "active" });
+    expect(vi.getTimerCount()).toBe(1);
+    runtime.destroy();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

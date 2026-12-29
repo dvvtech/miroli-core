@@ -4,21 +4,24 @@ import type {
   WidgetDefinition,
   WidgetSize,
 } from "@miroli/display/contracts";
+import { ensureFontFace } from "@miroli/display/fonts";
 import {
   formatClock,
   nextBoundaryDelay,
   type ClockFormatCache,
   type ClockParts,
 } from "./format.js";
+import { resolveClockFont } from "./fonts.js";
 import type { ClockSettings } from "./settings.js";
 
 /**
- * Built-in digital clock `miroli.clock` (MC-003F1, specification D1–D8).
+ * Built-in digital clock `miroli.clock` (MC-003F1/F2, specification D1–D8).
  *
  * One managed one-shot timer per instance, aligned to the next second or
  * minute boundary; all parts of a render share one `Date.now()` instant.
- * Font loading and final text fitting are F2/F3: F1 uses system fallback
- * stacks and a simple proportional size estimate from the container.
+ * Local fonts load lazily through the shared Display font library with a
+ * readable fallback stack while loading; final text fitting is F3 and
+ * this stage only estimates sizes proportionally from the container.
  * No network, no direct `window` timers, no `innerHTML`.
  */
 
@@ -41,14 +44,6 @@ const LAYOUT_KEYS: readonly (keyof ClockSettings)[] = [
   "cityFontWeight",
   "cityFontSize",
 ];
-
-const FONT_STACKS: Readonly<Record<string, string>> = {
-  inter: 'Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif',
-  roboto: 'Roboto, system-ui, -apple-system, "Segoe UI", sans-serif',
-  montserrat: 'Montserrat, system-ui, -apple-system, "Segoe UI", sans-serif',
-  "roboto-mono": '"Roboto Mono", ui-monospace, Consolas, monospace',
-  digital: '"Roboto Mono", ui-monospace, Consolas, monospace',
-};
 
 function createElement(doc: Document, className: string, text = ""): HTMLElement {
   const element = doc.createElement("span");
@@ -77,6 +72,8 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
     let destroyed = false;
     let timerId: ReturnType<typeof setTimeout> | undefined;
     let invalidZone = false;
+    let fontGeneration = 0;
+    let lastFontKey: string | undefined;
     const cache: ClockFormatCache = {};
     let lastParts: ClockParts | undefined;
 
@@ -126,7 +123,12 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         ? Math.max(dayLength, dateLength)
         : dayLength + dateLength + (lines === 2 ? 2 : 0);
       const dateWidth = lineLength * dateRatio * 0.6;
-      const timeWidth = 3.1 + (settings.showSeconds ? (1.6 * settings.secondsFontSize) / 100 : 0);
+      // The seven-segment digital face is much wider than proportional
+      // fonts; reserve its real advance so seconds are not clipped.
+      const timeWidth =
+        settings.timeFont === "digital"
+          ? 4.4 + (settings.showSeconds ? (1.1 * settings.secondsFontSize) / 100 : 0)
+          : 3.1 + (settings.showSeconds ? (1.6 * settings.secondsFontSize) / 100 : 0);
       const cityWidth = (city.textContent?.length ?? 0) * cityRatio * 0.6;
       const widthUnits = Math.max(
         cityWidth,
@@ -155,6 +157,87 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       city.style.fontSize = px(cityPx);
     }
 
+    function applyFontStyles(): void {
+      const settings = current.settings;
+      const time = resolveClockFont(settings.timeFont, settings.timeFontWeight);
+      for (const element of [hour, minute, sep1]) {
+        element.style.fontFamily = time.stack;
+        element.style.fontWeight = String(time.weight);
+        element.style.color = settings.timeColor;
+      }
+      for (const element of [sep2, second]) {
+        element.style.fontFamily = time.stack;
+        element.style.fontWeight = String(time.weight);
+        element.style.color = settings.secondsColor;
+      }
+      const dateFont = resolveClockFont(settings.dateFont, settings.dateFontWeight);
+      for (const element of [weekday, date, metaSep]) {
+        element.style.fontFamily = dateFont.stack;
+        element.style.fontWeight = String(dateFont.weight);
+        element.style.color = settings.dateColor;
+      }
+      const cityFont = resolveClockFont(settings.cityFont, settings.cityFontWeight);
+      city.style.fontFamily = cityFont.stack;
+      city.style.fontWeight = String(cityFont.weight);
+      city.style.color = settings.cityColor;
+    }
+
+    /**
+     * Lazily load the fonts the current settings actually use. Repeated
+     * updates/ticks with the same font key never re-request; a stale
+     * completion (newer request, destroy, or aborted signal) is ignored.
+     * Failures keep the fallback stack and never touch health.
+     */
+    function ensureFonts(): void {
+      const settings = current.settings;
+      // Sample text is the actually rendered glyphs of each group, so only
+      // the unicode-range subsets needed right now are fetched.
+      const groups: Array<{ id: string; weight: string; text: string }> = [
+        {
+          id: settings.timeFont,
+          weight: settings.timeFontWeight,
+          text: `${hour.textContent ?? ""}${minute.textContent ?? ""}${second.textContent ?? ""}:0123456789`,
+        },
+      ];
+      if (settings.showDate || settings.showWeekday) {
+        groups.push({
+          id: settings.dateFont,
+          weight: settings.dateFontWeight,
+          text: `${weekday.textContent ?? ""} ${date.textContent ?? ""}`,
+        });
+      }
+      if (cityVisible()) {
+        groups.push({
+          id: settings.cityFont,
+          weight: settings.cityFontWeight,
+          text: city.textContent ?? settings.cityName,
+        });
+      }
+      const resolved = groups.map((group) => ({
+        font: resolveClockFont(group.id, group.weight),
+        text: group.text,
+      }));
+      const key = resolved.map(({ font }) => `${font.definition.id}:${font.weight}`).join("|");
+      if (key === lastFontKey) return;
+      lastFontKey = key;
+      const generation = ++fontGeneration;
+      void Promise.all(
+        resolved.map(({ font, text }) => ensureFontFace(font.definition, font.weight, doc, text)),
+      )
+        .then(async () => {
+          // Also wait for lazy subset loads triggered by the rendered text
+          // itself (faces may already be cached by another instance).
+          await doc.fonts?.ready;
+          if (destroyed || generation !== fontGeneration || current.signal.aborted) return;
+          applyFontStyles();
+          applySizes();
+        })
+        .catch(() => {
+          if (destroyed || generation !== fontGeneration) return;
+          current.logger.warn("clock-font-load-failed");
+        });
+    }
+
     function applySettings(): void {
       const settings = current.settings;
       root.dataset.appearance = settings.appearance;
@@ -172,26 +255,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
             ? "flex-end"
             : "center";
 
-      const timeFamily = FONT_STACKS[settings.timeFont] ?? FONT_STACKS.inter;
-      for (const element of [hour, minute, sep1]) {
-        element.style.fontFamily = timeFamily as string;
-        element.style.fontWeight = settings.timeFontWeight;
-        element.style.color = settings.timeColor;
-      }
-      for (const element of [sep2, second]) {
-        element.style.fontFamily = timeFamily as string;
-        element.style.fontWeight = settings.timeFontWeight;
-        element.style.color = settings.secondsColor;
-      }
-      const dateFamily = FONT_STACKS[settings.dateFont] ?? FONT_STACKS.inter;
-      for (const element of [weekday, date, metaSep]) {
-        element.style.fontFamily = dateFamily as string;
-        element.style.fontWeight = settings.dateFontWeight;
-        element.style.color = settings.dateColor;
-      }
-      city.style.fontFamily = (FONT_STACKS[settings.cityFont] ?? FONT_STACKS.inter) as string;
-      city.style.fontWeight = settings.cityFontWeight;
-      city.style.color = settings.cityColor;
+      applyFontStyles();
 
       setHidden(city, !cityVisible());
       setText(city, cityVisible() ? settings.cityName.trim() : "");
@@ -291,6 +355,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
     function cleanup(): void {
       if (destroyed) return;
       destroyed = true;
+      fontGeneration += 1;
       clearPending();
       doc.removeEventListener("visibilitychange", onVisibilityChange);
       root.remove();
@@ -303,6 +368,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
 
     applySettings();
     refreshAndSchedule();
+    ensureFonts();
 
     const controller: WidgetController<ClockSettings> = {
       update(next) {
@@ -320,6 +386,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         // period itself changed (color/size-only updates never reschedule).
         const now = Date.now();
         render(now, layoutChanged);
+        ensureFonts();
         if (showSecondsChanged || timerId === undefined) schedule(now);
       },
       resize(nextSize) {
