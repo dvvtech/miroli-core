@@ -12,6 +12,7 @@
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
   font-synthesis: none;
+  text-rendering: geometricPrecision;
   white-space: nowrap;
 }
 
@@ -72,7 +73,7 @@
 /* C: reduced seconds sit at the top-right of the minutes. */
 .clock-root[data-appearance="extended"] .clock-seconds {
   align-self: flex-start;
-  padding-top: 0.18em;
+  /* The measured inset is capped by the spare line height in index.ts. */
 }
 
 .clock-time {

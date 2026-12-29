@@ -239,3 +239,32 @@ describe("clock measured layout (MC-003F3)", () => {
     expect(result!.totalHeightPx).toBeLessThanOrEqual(150);
   });
 });
+
+describe("clock fitting regressions (MC-003F3-R1)", () => {
+  it("finds a valid size below a rounding plateau instead of keeping a stale layout", () => {
+    const sizes: number[] = [];
+    const result = computeClockLayout(baseInput({ width: 40, height: 60, invalidZone: true }), {
+      measure(text, _font, size) {
+        if (text === "—" && size !== 100) sizes.push(size);
+        const width = size >= 39 && size <= 40 ? 40.01 : size;
+        return { width, ascent: 0.9 * size, descent: 0.3 * size };
+      },
+    });
+    expect(result).not.toBeNull();
+    expect(result!.timePx).toBeGreaterThan(38.5);
+    expect(result!.timePx).toBeLessThan(39);
+    expect(result!.totalWidthPx).toBeLessThanOrEqual(40);
+    expect(sizes.length).toBeLessThanOrEqual(10);
+  });
+
+  it("gives time alone in horizontal mode the same width as classic", () => {
+    const onlyTime = baseInput({ showDate: false, showWeekday: false, width: 180, height: 300 });
+    const classic = computeClockLayout(onlyTime, fakeMeasurer())!;
+    const horizontal = computeClockLayout(
+      { ...onlyTime, appearance: "horizontal" },
+      fakeMeasurer(),
+    )!;
+    expect(horizontal.timePx).toBeCloseTo(classic.timePx, 6);
+    expect(horizontal.columnGapPx).toBe(0);
+  });
+});

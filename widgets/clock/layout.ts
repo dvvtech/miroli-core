@@ -160,7 +160,8 @@ export function createTextMeasurer(doc: Document, mount?: HTMLElement): ClockTex
           el.style.left = "0";
           el.style.top = "0";
           el.style.visibility = "hidden";
-          el.style.whiteSpace = "nowrap";
+          el.style.textRendering = "geometricPrecision";
+          el.style.height = "100px";
           el.style.pointerEvents = "none";
           el.style.setProperty("font-variant-numeric", "tabular-nums");
           el.style.setProperty("letter-spacing", "normal");
@@ -189,19 +190,20 @@ export function createTextMeasurer(doc: Document, mount?: HTMLElement): ClockTex
     span.style.fontFamily = font.family;
     span.style.fontWeight = String(font.weight);
     span.style.fontSize = `${fontSizePx}px`;
-    span.style.height = `${fontSizePx}px`;
+    // Match .clock-meta-sep exactly. nowrap drops its trailing space.
+    span.style.whiteSpace = text === ", " ? "pre" : "nowrap";
     span.textContent = text;
     const rect = span.getBoundingClientRect();
     // Placement may scale/rotate the whole canvas; rects are post-transform
     // while the layout contract is pre-transform logical pixels. For a
     // uniform scale s and rotation θ the square probe's bounding box side
     // is 100*s*(|cosθ|+|sinθ|); the text box (local width W, height set to
-    // fontSizePx) has bbW+bbH = s*(|cosθ|+|sinθ|)*(W+fontSizePx). Dividing
+    // 100px) has bbW+bbH = s*(|cosθ|+|sinθ|)*(W+100). Dividing
     // out the probe factor yields W in logical pixels at any rotation.
     const sq = square.getBoundingClientRect();
     const factor = (sq.width + sq.height) / 200;
     if (!(factor > 0)) return null;
-    const width = (rect.width + rect.height) / factor - fontSizePx;
+    const width = (rect.width + rect.height) / factor - 100;
     return width > 0 || text === "" ? Math.max(0, width) : null;
   }
   return {
@@ -251,7 +253,7 @@ export function createClockLayoutComputer(
   const limit = Math.max(1, Math.floor(maxCacheEntries));
 
   function measure(text: string, font: ClockFontSpec, fontSizePx: number): MeasuredText {
-    const key = `${font.family}|${font.weight}|${fontSizePx.toFixed(3)}|${text}`;
+    const key = `${font.family}|${font.weight}|${fontSizePx}|${text}`;
     const hit = cache.get(key);
     if (hit) {
       cache.delete(key);
@@ -381,18 +383,11 @@ export function createClockLayoutComputer(
       (input.showSeconds && !input.invalidZone
         ? sep2.widthPerEm + second.widthPerEm * secondsPct
         : 0);
-    const metaWidthPerT = metaWidth;
+    const columnGapRatio = horizontal && hasMeta ? CLOCK_COLUMN_GAP_RATIO : 0;
     const bodyWidthPerT = horizontal
-      ? timeWidthPerT + CLOCK_COLUMN_GAP_RATIO + metaWidthPerT
-      : Math.max(timeWidthPerT, metaWidthPerT);
-    const widthPerT =
-      hasMeta || horizontal
-        ? Math.max(bodyWidthPerT, cityWidth)
-        : Math.max(timeWidthPerT, cityWidth);
-    // When the meta block is absent in A/C, body width is just the time.
-    const effectiveWidthPerT = horizontal
-      ? widthPerT
-      : Math.max(hasMeta ? bodyWidthPerT : timeWidthPerT, cityWidth);
+      ? timeWidthPerT + columnGapRatio + metaWidth
+      : Math.max(timeWidthPerT, metaWidth);
+    const effectiveWidthPerT = Math.max(bodyWidthPerT, cityWidth);
 
     const timeHeightPerT = timeLineHeight;
     const metaHeightPerT = horizontal
@@ -414,12 +409,8 @@ export function createClockLayoutComputer(
     // t100 is the largest 100% time size fitting both axes; the final
     // time size is t100 * timePercent, others derive from it.
     const t100 = Math.min(width / effectiveWidthPerT, height / heightPerT);
-    let timePx = t100 * timePct;
-    // The percent-scaled size is a hard ceiling for verification: the
-    // search may shrink below it (hinting overflow) or recover rounding
-    // losses up to it, but never exceed it — slack below 100% is the
-    // user's explicit `timeFontSize`, not unused room.
-    const capPx = timePx;
+    const capPx = t100 * timePct;
+    let timePx = capPx;
 
     const actual = (t: number): { widthPx: number; heightPx: number } => {
       const secondsPx = t * secondsPct;
@@ -440,7 +431,7 @@ export function createClockLayoutComputer(
         ? Math.max(dateW(weekdayText), dateW(dateText))
         : dateW(weekdayText) + dateW(dateText) + dateW(metaSepText);
       const bodyW = horizontal
-        ? timeWidth + t * CLOCK_COLUMN_GAP_RATIO + metaW
+        ? timeWidth + t * columnGapRatio + metaW
         : Math.max(timeWidth, metaW);
       const cityW = hasCity ? measure(cityText, input.cityFont, cityPx).width : 0;
       const metaH = horizontal
@@ -458,32 +449,23 @@ export function createClockLayoutComputer(
     };
 
     let totals = actual(timePx);
-    for (let pass = 0; pass < MAX_VERIFY_PASSES; pass++) {
-      const overW = totals.widthPx > width;
-      const overH = totals.heightPx > height;
-      const ratioW = totals.widthPx > 0 ? width / totals.widthPx : 1;
-      const ratioH = totals.heightPx > 0 ? height / totals.heightPx : 1;
-      if (!overW && !overH) {
-        const slack = Math.min(ratioW, ratioH);
-        if (slack <= 1.002 || timePx >= capPx * 0.999999) break;
-        // Slightly under the optimum (hinting): one bounded step up,
-        // never past the percent-scaled ceiling.
-        timePx = Math.min(capPx, timePx * Math.min(slack, 1.05) * 0.999);
-      } else {
-        timePx *= Math.min(ratioW, ratioH) * 0.999;
-      }
-      if (!(timePx > 0) || !Number.isFinite(timePx)) return null;
-      totals = actual(timePx);
-    }
     if (totals.widthPx > width || totals.heightPx > height) {
-      // Last-resort shrink by the measured overflow: still bounded.
-      const shrink = Math.min(
-        width / Math.max(totals.widthPx, 1e-9),
-        height / Math.max(totals.heightPx, 1e-9),
-      );
-      timePx *= shrink * 0.999;
-      totals = actual(timePx);
-      if (totals.widthPx > width || totals.heightPx > height) return null;
+      // A tiny overshoot can sit on a long rounding plateau. Keep the
+      // largest verified fit, never an oversized last attempt.
+      let upper = capPx;
+      let lower = 0;
+      for (let pass = 0; pass < MAX_VERIFY_PASSES; pass++) {
+        const candidate = (lower + upper) / 2;
+        const measured = actual(candidate);
+        if (measured.widthPx <= width && measured.heightPx <= height) {
+          lower = candidate;
+          totals = measured;
+        } else {
+          upper = candidate;
+        }
+      }
+      if (lower === 0) return null;
+      timePx = lower;
     }
 
     const secondsPx = timePx * secondsPct;
@@ -508,7 +490,7 @@ export function createClockLayoutComputer(
       dateLineHeight,
       cityLineHeight,
       rowGapPx: timePx * CLOCK_ROW_GAP_RATIO,
-      columnGapPx: timePx * CLOCK_COLUMN_GAP_RATIO,
+      columnGapPx: timePx * columnGapRatio,
       metaLineGapPx: metaLineGapAt(timePx),
       totalWidthPx: totals.widthPx,
       totalHeightPx: totals.heightPx,

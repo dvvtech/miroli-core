@@ -199,6 +199,14 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       metaSep.style.fontSize = px(result.datePx);
       city.style.fontSize = px(result.cityPx);
       seconds.style.fontSize = px(result.secondsPx);
+      // Extended seconds may be as large as the minutes. Keep their
+      // inset inside the main line instead of growing the flex row.
+      const spare = (result.timePx - result.secondsPx) * result.timeLineHeight;
+      seconds.style.paddingTop = px(
+        settings.appearance === "extended" && !invalidZone
+          ? Math.min(0.18 * result.secondsPx, spare / 2)
+          : 0,
+      );
 
       // Stable reserves: the hour box is right-aligned inside the widest
       // hour string, so a one-digit hour (leading zero suppressed) ends

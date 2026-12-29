@@ -1073,3 +1073,34 @@ describe("clock measured fitting (MC-003F3)", () => {
     inst.controller.destroy?.();
   });
 });
+
+describe("clock composition bounds (MC-003F3-R1)", () => {
+  it("reserves the trailing space of the visible date separator during measurement", () => {
+    const spaces: string[] = [];
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute("aria-hidden") === "true" && this.textContent === ", ")
+        spaces.push(this.style.whiteSpace);
+      return new DOMRect();
+    });
+    const inst = mountDirect({ appearance: "classic", showDate: true, showWeekday: true });
+    expect(spaces).toContain("pre");
+    inst.controller.destroy?.();
+  });
+  it("keeps the extended seconds offset within the time line at every supported size", () => {
+    const inst = mountDirect({ appearance: "extended", showSeconds: true });
+    for (const secondsFontSize of [40, 90, 100]) {
+      inst.controller.update?.(inst.context({ secondsFontSize }));
+      const main = inst.el(".clock-hour").style;
+      const seconds = inst.el(".clock-seconds").style;
+      const top = parseFloat(seconds.paddingTop);
+      const spare =
+        (parseFloat(main.fontSize) - parseFloat(seconds.fontSize)) * Number(main.lineHeight);
+      expect(top).toBeGreaterThanOrEqual(0);
+      expect(top).toBeLessThanOrEqual(spare + 0.001);
+      if (secondsFontSize === 40) expect(top).toBeGreaterThan(0);
+    }
+    inst.controller.destroy?.();
+  });
+});
