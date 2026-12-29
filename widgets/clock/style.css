@@ -1,0 +1,98 @@
+/* Built-in digital clock (MC-003F1): basic A/B/C layout only.
+   Final typography and text fitting belong to MC-003F2/F3; sizes, colors,
+   families and weights are applied inline by the widget. */
+
+.clock-root {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.clock-city {
+  flex: 0 0 auto;
+}
+
+.clock-body {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+}
+
+/* A. Classic: time on top, weekday/date line below. */
+.clock-root[data-appearance="classic"] .clock-body {
+  flex-direction: column;
+  align-items: center;
+}
+
+/* B. Horizontal: time left, weekday and date stacked on the right. */
+.clock-root[data-appearance="horizontal"] .clock-body {
+  flex-direction: row;
+}
+
+.clock-root[data-appearance="horizontal"] .clock-meta {
+  flex-direction: column;
+  align-items: flex-start;
+  text-align: left;
+}
+
+.clock-root[data-appearance="horizontal"] .clock-meta-sep {
+  display: none;
+}
+
+/* C. Extended: weekday/date on top, time below, seconds at the top. */
+.clock-root[data-appearance="extended"] .clock-body {
+  flex-direction: column;
+  align-items: center;
+}
+
+.clock-root[data-appearance="extended"] .clock-meta {
+  order: -1;
+}
+
+.clock-root[data-appearance="extended"] .clock-time {
+  align-items: flex-start;
+}
+
+.clock-time {
+  display: flex;
+  align-items: baseline;
+  flex: 0 0 auto;
+}
+
+.clock-meta {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: baseline;
+}
+
+.clock-sep {
+  flex: 0 0 auto;
+}
+
+.clock-seconds {
+  display: flex;
+  align-items: baseline;
+  flex: 0 0 auto;
+}
+
+@keyframes clock-separator-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0.15;
+  }
+}
+
+/* CSS-only blinking: the separator keeps its width and no timer is used. */
+.clock-root[data-blink="true"] .clock-sep {
+  animation: clock-separator-blink 1s step-end infinite;
+}

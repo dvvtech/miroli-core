@@ -29,6 +29,12 @@ export interface WidgetLogger {
 export interface WidgetTimers {
   setTimeout(handler: () => void, delay?: number): ReturnType<typeof setTimeout>;
   setInterval(handler: () => void, delay?: number): ReturnType<typeof setInterval>;
+  /**
+   * Cancel one timeout previously returned by this context's `setTimeout`
+   * and drop it from Runtime accounting. Foreign, repeated or stale-context
+   * identifiers are safe no-ops; intervals are never affected.
+   */
+  clearTimeout(id: ReturnType<typeof setTimeout>): void;
 }
 
 export interface WidgetHealth {

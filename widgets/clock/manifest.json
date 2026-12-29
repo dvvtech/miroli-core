@@ -1,0 +1,16 @@
+{
+  "id": "miroli.clock",
+  "name": "Цифровые часы",
+  "description": "Отображение времени, даты, дня недели и города",
+  "category": "time",
+  "keywords": ["часы", "время", "дата", "город", "clock", "time"],
+  "settingsVersion": 1,
+  "layout": {
+    "resizeMode": "responsive",
+    "defaultWidth": 400,
+    "defaultHeight": 150,
+    "minWidth": 150,
+    "minHeight": 60,
+    "lockAspectRatio": false
+  }
+}

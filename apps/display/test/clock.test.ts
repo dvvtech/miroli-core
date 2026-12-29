@@ -1,0 +1,614 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import {
+  builtinWidgetRegistry,
+  createDefaultSettings,
+  type PageConfiguration,
+  type WidgetInstance,
+  type WidgetLayout,
+  type WidgetStyle,
+} from "@miroli/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import clockDefinition from "../../../widgets/clock/index";
+import clockSettingsSchema, { type ClockSettings } from "../../../widgets/clock/settings";
+import type {
+  WidgetContext,
+  WidgetController,
+  WidgetDefinition,
+  WidgetSize,
+} from "../src/runtime/contracts";
+import { createWidgetRuntime } from "../src/runtime/runtime";
+import { createWidgetPlacementLayer } from "../src/placement/widgetPlacement";
+
+type Ctx = WidgetContext<ClockSettings>;
+
+const DEFAULTS = createDefaultSettings(clockSettingsSchema);
+
+function clockSettings(overrides: Partial<ClockSettings> = {}): ClockSettings {
+  return { ...DEFAULTS, ...overrides };
+}
+
+interface DirectInstance {
+  container: HTMLElement;
+  controller: WidgetController<ClockSettings>;
+  calls: { setTimeout: number; clearTimeout: number; errors: string[]; oks: number };
+  context(overrides?: Partial<ClockSettings>, extra?: Partial<Ctx>): Ctx;
+  root(): HTMLElement;
+  text(selector: string): string;
+  el(selector: string): HTMLElement;
+}
+
+function mountDirect(
+  overrides: Partial<ClockSettings> = {},
+  options: {
+    locale?: string;
+    timeZone?: string;
+    size?: WidgetSize;
+    container?: HTMLElement;
+  } = {},
+): DirectInstance {
+  const container = options.container ?? document.createElement("div");
+  document.body.append(container);
+  const calls = { setTimeout: 0, clearTimeout: 0, errors: [] as string[], oks: 0 };
+  const abort = new AbortController();
+  const base: Partial<Ctx> = {
+    instanceId: "direct-1",
+    type: "miroli.clock",
+    locale: options.locale ?? "ru-RU",
+    timeZone: options.timeZone ?? "Europe/Moscow",
+  };
+  function context(over: Partial<ClockSettings> = {}, extra: Partial<Ctx> = {}): Ctx {
+    return {
+      instanceId: base.instanceId as string,
+      type: "miroli.clock",
+      container,
+      settings: Object.freeze(clockSettings({ ...overrides, ...over })),
+      locale: options.locale ?? "ru-RU",
+      timeZone: options.timeZone ?? "Europe/Moscow",
+      size: options.size ?? { width: 400, height: 150 },
+      signal: abort.signal,
+      logger: { debug() {}, info() {}, warn() {}, error() {} },
+      timers: {
+        setTimeout(handler, delay) {
+          calls.setTimeout += 1;
+          return setTimeout(handler, delay);
+        },
+        setInterval(handler, delay) {
+          return setInterval(handler, delay);
+        },
+        clearTimeout(id) {
+          calls.clearTimeout += 1;
+          clearTimeout(id);
+        },
+      },
+      health: {
+        setOk() {
+          calls.oks += 1;
+        },
+        setWarning() {},
+        setError(code) {
+          calls.errors.push(code);
+        },
+      },
+      ...extra,
+    } as Ctx;
+  }
+  const ctx = context();
+  const mounted = clockDefinition.mount(ctx);
+  if (mounted === undefined || mounted === null || typeof mounted !== "object") {
+    throw new Error("clock mount returned no controller");
+  }
+  const instance: DirectInstance = {
+    container,
+    controller: mounted,
+    calls,
+    context,
+    root: () => container.querySelector<HTMLElement>(".clock-root") as HTMLElement,
+    text: (selector) => container.querySelector(selector)?.textContent ?? "",
+    el: (selector) => container.querySelector<HTMLElement>(selector) as HTMLElement,
+  };
+  return instance;
+}
+
+const INSTANT = "2026-12-29T20:45:00Z";
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  document.body.innerHTML = "";
+});
+
+afterEach(() => {
+  Reflect.deleteProperty(document, "hidden");
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+});
+
+describe("clock widget rendering", () => {
+  it("shows Moscow time, weekday and date at the default 400x150 size", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    expect(inst.text(".clock-hour")).toBe("23");
+    expect(inst.text(".clock-minute")).toBe("45");
+    expect(inst.text(".clock-weekday")).toBe("вторник");
+    expect(inst.text(".clock-date")).toBe("29 декабря");
+    expect(inst.root().dataset.appearance).toBe("classic");
+    // Default settings hide seconds and city without reserving space.
+    expect(inst.el(".clock-seconds").hidden).toBe(true);
+    expect(inst.el(".clock-city").hidden).toBe(true);
+    expect(inst.el(".clock-meta-sep").hidden).toBe(false);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("renders two zones side by side and destroying one leaves the other running", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const moscow = mountDirect();
+    const tokyo = mountDirect(
+      { useDeviceTimeZone: false, timeZone: "Asia/Tokyo", showCity: true, cityName: "Токио" },
+      {},
+    );
+    void tokyo;
+    expect(moscow.text(".clock-hour")).toBe("23");
+    const tokyoSettings = clockSettings({
+      useDeviceTimeZone: false,
+      timeZone: "Asia/Tokyo",
+      showCity: true,
+      cityName: "Токио",
+    });
+    expect(tokyo.context(tokyoSettings).timeZone).toBeDefined();
+    expect(tokyo.text(".clock-hour")).toBe("05");
+    expect(tokyo.text(".clock-city")).toBe("Токио");
+    expect(vi.getTimerCount()).toBe(2);
+
+    moscow.controller.destroy?.();
+    expect(moscow.container.querySelector(".clock-root")).toBeNull();
+    expect(tokyo.text(".clock-hour")).toBe("05");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.setSystemTime(new Date("2026-12-29T21:45:00Z"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(tokyo.text(".clock-hour")).toBe("06");
+    tokyo.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shows a neutral placeholder with a safe health code for a bad zone, then recovers on update", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({ useDeviceTimeZone: false, timeZone: "Nowhere/Special" });
+    expect(inst.text(".clock-hour")).toBe("\u2014");
+    expect(inst.text(".clock-minute")).toBe("");
+    expect(inst.calls.errors).toEqual(["clock-invalid-time-zone"]);
+    expect(inst.calls.errors[0]).not.toContain("Nowhere");
+    expect(vi.getTimerCount()).toBe(1);
+
+    inst.controller.update?.(inst.context({ useDeviceTimeZone: false, timeZone: "Europe/Moscow" }));
+    expect(inst.text(".clock-hour")).toBe("23");
+    expect(inst.calls.oks).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("inserts the city label as text and hides blank labels", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({ showCity: true, cityName: "<b>Москва</b>" });
+    const city = inst.el(".clock-city");
+    expect(city.textContent).toBe("<b>Москва</b>");
+    expect(city.querySelector("b")).toBeNull();
+    inst.controller.update?.(inst.context({ showCity: true, cityName: "   " }));
+    expect(inst.el(".clock-city").hidden).toBe(true);
+    expect(inst.el(".clock-city").textContent).toBe("");
+    inst.controller.destroy?.();
+  });
+
+  it("applies A/B/C appearance markers without changing the time format", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({ appearance: "classic" });
+    for (const appearance of ["horizontal", "extended", "classic"] as const) {
+      inst.controller.update?.(inst.context({ appearance }));
+      expect(inst.root().dataset.appearance).toBe(appearance);
+      expect(inst.text(".clock-hour")).toBe("23");
+      expect(inst.text(".clock-minute")).toBe("45");
+    }
+    inst.controller.destroy?.();
+  });
+
+  it("accepts full font settings in F1 while using fallback stacks", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({
+      timeFont: "digital",
+      timeFontWeight: "700",
+      dateFont: "montserrat",
+      cityFont: "roboto-mono",
+      showCity: true,
+      cityName: "Дом",
+      secondsFontSize: 100,
+    });
+    expect(inst.el(".clock-hour").style.fontWeight).toBe("700");
+    expect(inst.el(".clock-hour").style.fontFamily).toContain("monospace");
+    expect(inst.el(".clock-date").style.fontFamily).toContain("Montserrat");
+    expect(inst.el(".clock-city").style.fontFamily).toContain("Roboto Mono");
+    inst.controller.destroy?.();
+  });
+});
+
+describe("clock scheduling (D7)", () => {
+  it("schedules the next minute boundary: 12:45:37.250 waits 22750 ms", () => {
+    vi.setSystemTime(new Date("2026-01-01T12:45:37.250Z"));
+    const inst = mountDirect({}, { timeZone: "UTC" });
+    expect(inst.text(".clock-minute")).toBe("45");
+    vi.advanceTimersByTime(22749);
+    expect(inst.text(".clock-minute")).toBe("45");
+    vi.advanceTimersByTime(1);
+    expect(inst.text(".clock-minute")).toBe("46");
+    inst.controller.destroy?.();
+  });
+
+  it("schedules the next second boundary: 12:45:37.250 waits 750 ms with seconds", () => {
+    vi.setSystemTime(new Date("2026-01-01T12:45:37.250Z"));
+    const inst = mountDirect({ showSeconds: true }, { timeZone: "UTC" });
+    expect(inst.text(".clock-second")).toBe("37");
+    vi.advanceTimersByTime(749);
+    expect(inst.text(".clock-second")).toBe("37");
+    vi.advanceTimersByTime(1);
+    expect(inst.text(".clock-second")).toBe("38");
+    inst.controller.destroy?.();
+  });
+
+  it("waits a full period on an exact boundary", () => {
+    vi.setSystemTime(new Date("2026-01-01T12:45:00.000Z"));
+    const inst = mountDirect({}, { timeZone: "UTC" });
+    vi.advanceTimersByTime(59999);
+    expect(inst.text(".clock-minute")).toBe("45");
+    vi.advanceTimersByTime(1);
+    expect(inst.text(".clock-minute")).toBe("46");
+    inst.controller.destroy?.();
+  });
+
+  it("runs 24 virtual hours in minute mode and crosses the date", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+    expect(inst.text(".clock-hour")).toBe("23");
+    expect(inst.text(".clock-date")).toBe("30 декабря");
+    expect(inst.text(".clock-weekday")).toBe("среда");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("refreshes immediately after forward and backward clock jumps on visibility return", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    expect(inst.text(".clock-hour")).toBe("23");
+    vi.setSystemTime(new Date("2026-12-29T23:45:00Z"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(inst.text(".clock-hour")).toBe("02");
+    expect(vi.getTimerCount()).toBe(1);
+    vi.setSystemTime(new Date(INSTANT));
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(inst.text(".clock-hour")).toBe("23");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("clears the pending timer while hidden and reschedules when visible again", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(vi.getTimerCount()).toBe(0);
+    vi.setSystemTime(new Date("2026-12-29T22:45:00Z"));
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(inst.text(".clock-hour")).toBe("01");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("reschedules only when the seconds mode changes, never for color/size updates", () => {
+    vi.setSystemTime(new Date("2026-01-01T12:45:37.250Z"));
+    const inst = mountDirect({}, { timeZone: "UTC" });
+    const setBefore = inst.calls.setTimeout;
+    const clearBefore = inst.calls.clearTimeout;
+    inst.controller.update?.(inst.context({ timeColor: "#FF0000" }));
+    expect(inst.calls.setTimeout).toBe(setBefore);
+    expect(inst.calls.clearTimeout).toBe(clearBefore);
+    expect(vi.getTimerCount()).toBe(1);
+
+    inst.controller.update?.(inst.context({ showSeconds: true }));
+    expect(inst.calls.setTimeout).toBe(setBefore + 1);
+    expect(inst.calls.clearTimeout).toBe(clearBefore + 1);
+    expect(inst.el(".clock-seconds").hidden).toBe(false);
+    vi.advanceTimersByTime(750);
+    expect(inst.text(".clock-second")).toBe("38");
+    inst.controller.destroy?.();
+  });
+
+  it("keeps the timer on resize and only recomputes sizes", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    const setBefore = inst.calls.setTimeout;
+    const sizeBefore = inst.el(".clock-hour").style.fontSize;
+    inst.controller.resize?.({ width: 800, height: 300 });
+    expect(inst.calls.setTimeout).toBe(setBefore);
+    expect(inst.el(".clock-hour").style.fontSize).not.toBe(sizeBefore);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("blinks separators through CSS only, with no extra timer", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({ showSeconds: true, blinkSeparator: true });
+    expect(inst.root().dataset.blink).toBe("true");
+    expect(inst.el(".clock-sep").className).toContain("clock-sep");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("preserves DOM nodes across 1000 updates without creating timers", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect();
+    const hourEl = inst.el(".clock-hour");
+    const rootEl = inst.root();
+    const setBefore = inst.calls.setTimeout;
+    for (let i = 0; i < 1000; i++) {
+      inst.controller.update?.(inst.context({ timeColor: i % 2 === 0 ? "#FFFFFF" : "#EEEEEE" }));
+    }
+    expect(inst.el(".clock-hour")).toBe(hourEl);
+    expect(inst.root()).toBe(rootEl);
+    expect(inst.calls.setTimeout).toBe(setBefore);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(inst.container.contains(hourEl)).toBe(false);
+  });
+
+  it("runs ten instances in ten zones and cleans every timer up", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const zones = [
+      "Europe/Moscow",
+      "Asia/Tokyo",
+      "UTC",
+      "Europe/London",
+      "Europe/Berlin",
+      "America/New_York",
+      "America/Los_Angeles",
+      "Asia/Shanghai",
+      "Australia/Sydney",
+      "Pacific/Auckland",
+    ];
+    const instances = zones.map((timeZone) => mountDirect({ useDeviceTimeZone: false, timeZone }));
+    expect(vi.getTimerCount()).toBe(10);
+    expect(instances[0]?.text(".clock-hour")).toBe("23");
+    expect(instances[1]?.text(".clock-hour")).toBe("05");
+    for (const instance of instances) instance.controller.destroy?.();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("runtime clearTimeout (MC-003F1 contract addition)", () => {
+  it("cancels only the owner's timer, is repeat/foreign safe and frees accounting", async () => {
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout");
+    const contexts: Ctx[] = [];
+    const definition: WidgetDefinition<ClockSettings> = {
+      mount(context) {
+        contexts.push(context);
+        return {};
+      },
+    };
+    const loader = async () => ({ definition, css: undefined });
+    const runtime = createWidgetRuntime({
+      registry: builtinWidgetRegistry,
+      getLoader: (type) => (type === "miroli.clock" ? loader : undefined),
+    });
+    const hostA = document.createElement("div");
+    const hostB = document.createElement("div");
+    document.body.append(hostA, hostB);
+    const baseInput = {
+      type: "miroli.clock",
+      settingsVersion: 1,
+      settings: {},
+      locale: "ru-RU",
+      timeZone: "Europe/Moscow",
+      size: { width: 400, height: 150 },
+    };
+    runtime.upsert({ ...baseInput, instanceId: "a", host: hostA });
+    runtime.upsert({ ...baseInput, instanceId: "b", host: hostB });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(contexts).toHaveLength(2);
+    const [ctxA, ctxB] = contexts as unknown as [Ctx, Ctx];
+
+    const fired: string[] = [];
+    const idA = ctxA.timers.setTimeout(() => fired.push("a"), 100);
+    const idB = ctxB.timers.setTimeout(() => fired.push("b"), 100);
+    // Foreign identifier: B's timer must survive A's clearTimeout.
+    ctxA.timers.clearTimeout(idB);
+    ctxA.timers.clearTimeout(idA);
+    // Repeated clear is a safe no-op and must not reach the platform again:
+    // the accounting entry was already removed by the first clear.
+    clearSpy.mockClear();
+    ctxA.timers.clearTimeout(idA);
+    expect(clearSpy).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(100);
+    expect(fired).toEqual(["b"]);
+
+    // Stale context after removal cannot cancel the new generation.
+    runtime.remove("a");
+    const stale = ctxA;
+    runtime.upsert({ ...baseInput, instanceId: "a", host: hostA });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(contexts).toHaveLength(3);
+    const fresh = contexts[2] as Ctx;
+    const idFresh = fresh.timers.setTimeout(() => fired.push("fresh"), 50);
+    stale.timers.clearTimeout(idFresh);
+    vi.advanceTimersByTime(50);
+    expect(fired).toContain("fresh");
+    runtime.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    clearSpy.mockRestore();
+  });
+});
+
+const BASE_STYLE: WidgetStyle = {
+  opacity: 1,
+  backgroundColor: "transparent",
+  borderRadius: 0,
+  borderWidth: 0,
+  borderColor: "#FFFFFF",
+  padding: 0,
+  rotation: 0,
+};
+
+function layout(overrides: Partial<WidgetLayout> = {}): WidgetLayout {
+  return { x: 10, y: 20, width: 400, height: 150, zIndex: 0, locked: false, ...overrides };
+}
+
+function clockWidget(id: string, settings: Record<string, string | boolean>): WidgetInstance {
+  return {
+    id,
+    type: "miroli.clock",
+    settingsVersion: 1,
+    name: "Часы",
+    visible: true,
+    layouts: {
+      landscape: layout(),
+      portrait: layout({ x: 30, y: 40 }),
+    },
+    style: { ...BASE_STYLE },
+    settings,
+  };
+}
+
+function pageOf(widgets: WidgetInstance[]): PageConfiguration {
+  return { id: "page-1", name: "Main", background: { color: "#000000" }, widgets };
+}
+
+async function flushLoaders(): Promise<void> {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+  // Give the real dynamic import a chance to settle across macrotasks too.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await Promise.resolve();
+}
+
+function shadowOf(container: HTMLElement, instanceId: string): ShadowRoot {
+  const host = container.querySelector<HTMLElement>(
+    `[data-instance-id="${instanceId}"] > div > div`,
+  );
+  const shadow = host?.shadowRoot;
+  if (!shadow) throw new Error(`no shadow root for ${instanceId} yet`);
+  return shadow;
+}
+
+async function waitShadow(container: HTMLElement, instanceId: string): Promise<ShadowRoot> {
+  await vi.waitFor(() => shadowOf(container, instanceId), { timeout: 5000, interval: 20 });
+  return shadowOf(container, instanceId);
+}
+
+describe("generated registry + Runtime + Placement integration", () => {
+  it("shows two real clock instances, updates one and removes it without touching the neighbour", async () => {
+    // The generated loader performs a real dynamic import; run this one
+    // scenario on real timers and pin Date.now() instead of faking time.
+    vi.useRealTimers();
+    vi.spyOn(Date, "now").mockReturnValue(Date.parse(INSTANT));
+    const container = document.createElement("div");
+    document.body.append(container);
+    const layer = createWidgetPlacementLayer(container, { observeResize: false });
+
+    const moscow = clockWidget("clock-moscow", {
+      useDeviceTimeZone: false,
+      timeZone: "Europe/Moscow",
+      useDeviceLanguage: false,
+      language: "ru-RU",
+      showCity: true,
+      cityName: "Москва",
+    });
+    const tokyo = clockWidget("clock-tokyo", {
+      useDeviceTimeZone: false,
+      timeZone: "Asia/Tokyo",
+      useDeviceLanguage: false,
+      language: "en-GB",
+      showCity: true,
+      cityName: "Tokyo",
+    });
+    layer.apply({
+      page: pageOf([moscow, tokyo]),
+      locale: "ru-RU",
+      timeZone: "UTC",
+      rotation: 0,
+      size: { width: 1080, height: 1080 },
+    });
+    await flushLoaders();
+
+    const moscowShadow = await waitShadow(container, "clock-moscow");
+    const tokyoShadow = await waitShadow(container, "clock-tokyo");
+    const moscowHour = () => moscowShadow.querySelector(".clock-hour")?.textContent;
+    expect(moscowHour()).toBe("23");
+    expect(moscowShadow.querySelector(".clock-weekday")?.textContent).toBe("вторник");
+    expect(moscowShadow.querySelector(".clock-city")?.textContent).toBe("Москва");
+    expect(tokyoShadow.querySelector(".clock-hour")?.textContent).toBe("05");
+    expect(tokyoShadow.querySelector(".clock-weekday")?.textContent).toBe("Wednesday");
+    // The widget stylesheet (loaded as text by the generated loader in the
+    // browser build; Vitest serves CSS imports as empty) carries the blink.
+    const css = readFileSync(resolve(process.cwd(), "../../widgets/clock/style.css"), "utf8");
+    expect(css).toContain("clock-separator-blink");
+
+    // Update Moscow: HTML-like city text stays text, appearance switches,
+    // and the very same DOM nodes are preserved.
+    const hourEl = moscowShadow.querySelector<HTMLElement>(".clock-hour");
+    const updatedMoscow: WidgetInstance = {
+      ...moscow,
+      settings: {
+        ...(moscow.settings as Record<string, string | boolean>),
+        cityName: "<i>Дом</i>",
+        appearance: "horizontal",
+      },
+    };
+    layer.apply({
+      page: pageOf([updatedMoscow, tokyo]),
+      locale: "ru-RU",
+      timeZone: "UTC",
+      rotation: 0,
+      size: { width: 1080, height: 1080 },
+    });
+    await flushLoaders();
+    expect(moscowShadow.querySelector(".clock-hour")).toBe(hourEl);
+    expect(moscowShadow.querySelector(".clock-city")?.textContent).toBe("<i>Дом</i>");
+    expect(moscowShadow.querySelector(".clock-city")?.querySelector("i")).toBeNull();
+    expect(moscowShadow.querySelector(".clock-root")?.getAttribute("data-appearance")).toBe(
+      "horizontal",
+    );
+    expect(tokyoShadow.querySelector(".clock-hour")?.textContent).toBe("05");
+
+    // Portrait orientation keeps the same instance alive.
+    layer.apply({
+      page: pageOf([updatedMoscow, tokyo]),
+      locale: "ru-RU",
+      timeZone: "UTC",
+      rotation: 0,
+      size: { width: 600, height: 1200 },
+    });
+    await flushLoaders();
+    expect(moscowHour()).toBe("23");
+
+    // Removing Tokyo must not disturb Moscow.
+    layer.apply({
+      page: pageOf([updatedMoscow]),
+      locale: "ru-RU",
+      timeZone: "UTC",
+      rotation: 0,
+      size: { width: 600, height: 1200 },
+    });
+    await flushLoaders();
+    expect(container.querySelector('[data-instance-id="clock-tokyo"]')).toBeNull();
+    expect(moscowHour()).toBe("23");
+
+    layer.destroy();
+    expect(container.querySelector('[data-instance-id="clock-moscow"]')).toBeNull();
+  });
+});

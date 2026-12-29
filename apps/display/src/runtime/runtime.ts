@@ -278,6 +278,18 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         scope.timeouts.add(id);
         return id;
       },
+      clearTimeout(id) {
+        // Only a timeout registered by this still-current generation may be
+        // cancelled; foreign/repeated/stale identifiers are safe no-ops and
+        // never touch another instance's accounting.
+        if (!isCurrent() || !scope.timeouts.has(id)) return;
+        scope.timeouts.delete(id);
+        try {
+          globalThis.clearTimeout(id);
+        } catch {
+          // Best-effort cancellation; the handler re-checks the generation.
+        }
+      },
       setInterval(handler, delay) {
         if (!isCurrent()) return 0 as unknown as IntervalId;
         const id = globalThis.setInterval(() => {
