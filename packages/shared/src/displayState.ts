@@ -282,11 +282,12 @@ function parseSettingsValue(
     ancestors.add(value);
     const out: JsonValue[] = [];
     let ok = true;
-    for (let i = 0; i < value.length; i++) {
+    const length = value.length;
+    for (let i = 0; i < length; i++) {
       if (!hasOwn(value, String(i))) {
         issue(issues, "invalid_value", path);
         ok = false;
-        continue;
+        break;
       }
       const item = parseSettingsValue(value[i], path, issues, ancestors, depth + 1);
       if (item === undefined) ok = false;
@@ -329,6 +330,7 @@ function parseSettingsValue(
 function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle | undefined {
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
+  const issueCount = issues.length;
   checkKeys(obj, STYLE_FIELDS, STYLE_FIELDS, path, issues);
 
   const finiteField = (key: string): number | undefined =>
@@ -366,7 +368,7 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
     borderColor === undefined ||
     padding === undefined ||
     rotation === undefined ||
-    issues.some((entry) => entry.path.startsWith(path))
+    issues.length !== issueCount
   ) {
     return undefined;
   }
@@ -376,6 +378,7 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
 function parseLayout(value: unknown, path: string, issues: Issues): DisplayLayout | undefined {
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
+  const issueCount = issues.length;
   checkKeys(obj, LAYOUT_FIELDS, LAYOUT_FIELDS, path, issues);
 
   const finiteField = (key: string): number | undefined =>
@@ -399,16 +402,8 @@ function parseLayout(value: unknown, path: string, issues: Issues): DisplayLayou
     y === undefined ||
     width === undefined ||
     height === undefined ||
-    zIndex === undefined
-  ) {
-    return undefined;
-  }
-  if (
-    x < 0 ||
-    y < 0 ||
-    width <= 0 ||
-    height <= 0 ||
-    issues.some((entry) => entry.path === path || entry.path.startsWith(`${path}.`))
+    zIndex === undefined ||
+    issues.length !== issueCount
   ) {
     return undefined;
   }
@@ -476,10 +471,11 @@ function parseWidget(
 
   let visible: boolean | undefined;
   if (hasOwn(obj, "visible")) {
-    if (typeof obj.visible !== "boolean") {
+    const rawVisible = obj.visible;
+    if (typeof rawVisible !== "boolean") {
       issue(issues, "invalid_type", childPath(path, "visible"));
     } else {
-      visible = obj.visible;
+      visible = rawVisible;
     }
   }
 
@@ -493,10 +489,11 @@ function parseWidget(
   let settings: DisplayWidget["settings"] | undefined;
   if (hasOwn(obj, "settings")) {
     const settingsPath = childPath(path, "settings");
-    if (!isPlainObject(obj.settings)) {
+    const rawSettings = obj.settings;
+    if (!isPlainObject(rawSettings)) {
       issue(issues, "invalid_type", settingsPath);
     } else {
-      const parsed = parseSettingsValue(obj.settings, settingsPath, issues, new Set(), 1);
+      const parsed = parseSettingsValue(rawSettings, settingsPath, issues, new Set(), 1);
       if (isPlainObject(parsed)) settings = parsed;
     }
   }
@@ -538,19 +535,21 @@ function parsePage(value: unknown, path: string, issues: Issues): DisplayPage | 
   let widgets: DisplayWidget[] | undefined;
   if (hasOwn(obj, "widgets")) {
     const widgetsPath = childPath(path, "widgets");
-    if (!Array.isArray(obj.widgets)) {
+    const rawWidgets = obj.widgets;
+    if (!Array.isArray(rawWidgets)) {
       issue(issues, "invalid_type", widgetsPath);
     } else {
       widgets = [];
       const seenIds = new Set<string>();
-      for (let i = 0; i < obj.widgets.length; i++) {
+      const length = rawWidgets.length;
+      for (let i = 0; i < length; i++) {
         const widgetPath = `${widgetsPath}[${i}]`;
-        if (!hasOwn(obj.widgets, String(i))) {
+        if (!hasOwn(rawWidgets, String(i))) {
           issue(issues, "invalid_value", widgetPath);
           widgets = undefined;
-          continue;
+          break;
         }
-        const widget = parseWidget(obj.widgets[i], widgetPath, issues, seenIds);
+        const widget = parseWidget(rawWidgets[i], widgetPath, issues, seenIds);
         if (widget === undefined) widgets = undefined;
         else widgets?.push(widget);
       }
@@ -573,12 +572,12 @@ function parseState(input: unknown): ParseDisplayStateResult {
     checkKeys(input, [...READY_FIELDS], [], "$", issues);
     return { success: false, issues };
   }
-  if (typeof input.status !== "string") {
+  const status = input.status;
+  if (typeof status !== "string") {
     issue(issues, "invalid_type", "status");
     checkKeys(input, [...READY_FIELDS], [], "$", issues);
     return { success: false, issues };
   }
-  const status = input.status;
   if (status !== "ready" && status !== "recovery") {
     issue(issues, "invalid_value", "status");
     checkKeys(input, [...READY_FIELDS], [], "$", issues);

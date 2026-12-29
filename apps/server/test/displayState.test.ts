@@ -500,6 +500,44 @@ describe("widget validation", () => {
 
 const WIDGET_ID_DEAD = "dead-beef";
 
+describe("single-read snapshots and sparse arrays", () => {
+  it.each(["visible", "settings", "status", "widgets"])(
+    "uses the same %s value for validation and output",
+    (field) => {
+      const input = ready();
+      const owner =
+        field === "status" ? input : field === "widgets" ? pageOf(input) : firstWidgetOf(input);
+      const original = owner[field];
+      let reads = 0;
+      Object.defineProperty(owner, field, {
+        enumerable: true,
+        get: () => (++reads === 1 ? original : {}),
+      });
+      expect(parseDisplayState(input)).toEqual({ success: true, value: ready() });
+      expect(reads).toBe(1);
+    },
+  );
+
+  it.each(["widgets", "settings"])("stops at the first hole in %s", (field) => {
+    const input = ready();
+    const sparse = new Array<unknown>(1024);
+    let readPastHole = false;
+    Object.defineProperty(sparse, 1, {
+      get() {
+        readPastHole = true;
+        return null;
+      },
+    });
+    if (field === "widgets") pageOf(input).widgets = sparse;
+    else firstWidgetOf(input).settings = { list: sparse };
+
+    const issues = issuesOf(input);
+    const path = field === "widgets" ? "page.widgets[0]" : "page.widgets[0].settings";
+    expectIssue(issues, "invalid_value", path);
+    expect(readPastHole).toBe(false);
+  });
+});
+
 describe("settings protection", () => {
   it("requires settings to be a JSON object", () => {
     for (const settings of [[], "x", 1, null]) {
