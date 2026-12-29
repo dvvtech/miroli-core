@@ -6,44 +6,36 @@ import type {
 } from "@miroli/display/contracts";
 import { ensureFontFace } from "@miroli/display/fonts";
 import {
+  effectiveContext,
   formatClock,
   nextBoundaryDelay,
   type ClockFormatCache,
   type ClockParts,
 } from "./format.js";
 import { resolveClockFont } from "./fonts.js";
+import {
+  createClockLayoutComputer,
+  createTextMeasurer,
+  type ClockLayoutComputer,
+  type ClockLayoutInput,
+  type ClockTextMeasurer,
+} from "./layout.js";
 import type { ClockSettings } from "./settings.js";
 
 /**
- * Built-in digital clock `miroli.clock` (MC-003F1/F2, specification D1–D8).
+ * Built-in digital clock `miroli.clock` (MC-003F1/F2/F3, specification D1–D8).
  *
  * One managed one-shot timer per instance, aligned to the next second or
  * minute boundary; all parts of a render share one `Date.now()` instant.
  * Local fonts load lazily through the shared Display font library with a
- * readable fallback stack while loading; final text fitting is F3 and
- * this stage only estimates sizes proportionally from the container.
+ * readable fallback stack while loading. Text fitting lives in
+ * `layout.ts`: measured composition sizes with a stable time reserve
+ * (`layout.ts` header), recomputed only when the layout key changes —
+ * never on ordinary ticks, repaints or moves.
  * No network, no direct `window` timers, no `innerHTML`.
  */
 
 const HEALTH_INVALID_TIME_ZONE = "clock-invalid-time-zone";
-
-const LAYOUT_KEYS: readonly (keyof ClockSettings)[] = [
-  "appearance",
-  "hourFormat",
-  "showSeconds",
-  "showCity",
-  "cityName",
-  "timeFont",
-  "timeFontWeight",
-  "timeFontSize",
-  "secondsFontSize",
-  "dateFont",
-  "dateFontWeight",
-  "dateFontSize",
-  "cityFont",
-  "cityFontWeight",
-  "cityFontSize",
-];
 
 function createElement(doc: Document, className: string, text = ""): HTMLElement {
   const element = doc.createElement("span");
@@ -76,6 +68,23 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
     let lastFontKey: string | undefined;
     const cache: ClockFormatCache = {};
     let lastParts: ClockParts | undefined;
+    const textMeasurer: ClockTextMeasurer = createTextMeasurer(doc, context.container);
+    const layoutComputer: ClockLayoutComputer = createClockLayoutComputer(textMeasurer);
+    let lastLayoutKey: string | undefined;
+    let digitsForLocale: { locale: string; digits: readonly string[] } | undefined;
+
+    function localeDigits(locale: string): readonly string[] {
+      if (digitsForLocale?.locale === locale) return digitsForLocale.digits;
+      let digits: string[];
+      try {
+        const formatter = new Intl.NumberFormat(locale);
+        digits = Array.from({ length: 10 }, (_, i) => formatter.format(i));
+      } catch {
+        digits = [..."0123456789"];
+      }
+      digitsForLocale = { locale, digits };
+      return digits;
+    }
 
     const root = doc.createElement("div");
     root.className = "clock-root";
@@ -107,54 +116,118 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       return current.settings.showCity && current.settings.cityName.trim() !== "";
     }
 
-    function applySizes(): void {
+    function applySizes(force = false): void {
+      if (destroyed) return;
       const settings = current.settings;
-      const width = size.width > 0 && Number.isFinite(size.width) ? size.width : 400;
-      const height = size.height > 0 && Number.isFinite(size.height) ? size.height : 150;
-      // F1 only estimates line lengths. Use the freshly rendered text and
-      // reserve two hour digits even at 9:59 with the leading zero disabled.
-      const horizontal = settings.appearance === "horizontal";
-      const dateRatio = settings.dateFontSize / 100;
-      const cityRatio = settings.cityFontSize / 100;
-      const dayLength = weekday.textContent?.length ?? 0;
-      const dateLength = date.textContent?.length ?? 0;
-      const lines = Number(dayLength > 0) + Number(dateLength > 0);
-      const lineLength = horizontal
-        ? Math.max(dayLength, dateLength)
-        : dayLength + dateLength + (lines === 2 ? 2 : 0);
-      const dateWidth = lineLength * dateRatio * 0.6;
-      // The seven-segment digital face is much wider than proportional
-      // fonts; reserve its real advance so seconds are not clipped.
-      const timeWidth =
-        settings.timeFont === "digital"
-          ? 4.4 + (settings.showSeconds ? (1.1 * settings.secondsFontSize) / 100 : 0)
-          : 3.1 + (settings.showSeconds ? (1.6 * settings.secondsFontSize) / 100 : 0);
-      const cityWidth = (city.textContent?.length ?? 0) * cityRatio * 0.6;
-      const widthUnits = Math.max(
-        cityWidth,
-        horizontal ? timeWidth + dateWidth : Math.max(timeWidth, dateWidth),
-      );
-      const heightUnits =
-        (horizontal ? Math.max(1, lines * dateRatio) : 1 + (lines ? dateRatio : 0)) +
-        (cityVisible() ? cityRatio : 0);
-      const room = horizontal && lines > 0 ? Math.max(1, width - 8) : width;
-      // Allow for the system fallback font’s line metrics until F3.
-      const fit = Math.min(height / (1.2 * heightUnits), room / widthUnits);
-      const timePx = Math.max(1, (fit * settings.timeFontSize) / 100);
+      const { locale } = effectiveContext(settings, current.locale, current.timeZone);
+      const cityText = cityVisible() ? settings.cityName.trim() : "";
+      const timeFont = resolveClockFont(settings.timeFont, settings.timeFontWeight);
+      const dateFont = resolveClockFont(settings.dateFont, settings.dateFontWeight);
+      const cityFont = resolveClockFont(settings.cityFont, settings.cityFontWeight);
+      // The layout key covers everything that can change the measured
+      // geometry: size, composition, formats, rendered date/weekday and
+      // city texts, effective locale/zone state and every font/size
+      // setting. Alignment and colors are absent on purpose — they only
+      // move or repaint the group. Ordinary ticks keep the same key.
+      const key = JSON.stringify([
+        size.width,
+        size.height,
+        settings.appearance,
+        settings.hourFormat,
+        settings.showLeadingZero,
+        settings.showSeconds,
+        settings.showDate,
+        settings.showWeekday,
+        settings.weekdayFormat,
+        settings.dateFormat,
+        settings.showYear,
+        settings.textCase,
+        weekday.textContent ?? "",
+        date.textContent ?? "",
+        cityText,
+        locale,
+        invalidZone,
+        settings.timeFontSize,
+        settings.secondsFontSize,
+        settings.dateFontSize,
+        settings.cityFontSize,
+        timeFont.stack,
+        timeFont.weight,
+        dateFont.stack,
+        dateFont.weight,
+        cityFont.stack,
+        cityFont.weight,
+        sep1.textContent ?? ":",
+      ]);
+      if (!force && key === lastLayoutKey) return;
+      const input: ClockLayoutInput = {
+        appearance: settings.appearance,
+        hourFormat: settings.hourFormat,
+        showLeadingZero: settings.showLeadingZero,
+        showSeconds: settings.showSeconds,
+        showWeekday: settings.showWeekday && !invalidZone,
+        showDate: settings.showDate && !invalidZone,
+        weekdayText: weekday.textContent ?? "",
+        dateText: date.textContent ?? "",
+        cityText,
+        separatorText: sep1.textContent ?? ":",
+        digits: localeDigits(locale),
+        invalidZone,
+        timeFontSize: settings.timeFontSize,
+        secondsFontSize: settings.secondsFontSize,
+        dateFontSize: settings.dateFontSize,
+        cityFontSize: settings.cityFontSize,
+        timeFont: { family: timeFont.stack, weight: timeFont.weight },
+        dateFont: { family: dateFont.stack, weight: dateFont.weight },
+        cityFont: { family: cityFont.stack, weight: cityFont.weight },
+        width: size.width,
+        height: size.height,
+      };
+      const result = layoutComputer.compute(input);
+      // No usable area (zero/invalid size): keep the last good sizes and
+      // do not record the failed key, so a later usable size recomputes.
+      if (!result) return;
+      lastLayoutKey = key;
 
-      const datePx = timePx * (settings.dateFontSize / 100);
-      const cityPx = timePx * (settings.cityFontSize / 100);
-      const secondsPx = timePx * (settings.secondsFontSize / 100);
+      hour.style.fontSize = px(result.timePx);
+      minute.style.fontSize = px(result.timePx);
+      sep1.style.fontSize = px(result.timePx);
+      sep2.style.fontSize = px(result.secondsPx);
+      second.style.fontSize = px(result.secondsPx);
+      weekday.style.fontSize = px(result.datePx);
+      date.style.fontSize = px(result.datePx);
+      metaSep.style.fontSize = px(result.datePx);
+      city.style.fontSize = px(result.cityPx);
+      seconds.style.fontSize = px(result.secondsPx);
 
-      hour.style.fontSize = px(timePx);
-      minute.style.fontSize = px(timePx);
-      sep1.style.fontSize = px(timePx);
-      sep2.style.fontSize = px(secondsPx);
-      second.style.fontSize = px(secondsPx);
-      weekday.style.fontSize = px(datePx);
-      date.style.fontSize = px(datePx);
-      metaSep.style.fontSize = px(datePx);
-      city.style.fontSize = px(cityPx);
+      // Stable reserves: the hour box is right-aligned inside the widest
+      // hour string, so a one-digit hour (leading zero suppressed) ends
+      // where a two-digit hour ends; minute/second boxes keep every
+      // following block at a fixed offset while the values tick.
+      hour.style.minWidth = px(result.hourReservePx);
+      minute.style.minWidth = px(result.minuteReservePx);
+      second.style.minWidth = px(result.secondReservePx);
+
+      hour.style.lineHeight = String(result.timeLineHeight);
+      minute.style.lineHeight = String(result.timeLineHeight);
+      sep1.style.lineHeight = String(result.timeLineHeight);
+      sep2.style.lineHeight = String(result.timeLineHeight);
+      second.style.lineHeight = String(result.timeLineHeight);
+      weekday.style.lineHeight = String(result.dateLineHeight);
+      date.style.lineHeight = String(result.dateLineHeight);
+      metaSep.style.lineHeight = String(result.dateLineHeight);
+      city.style.lineHeight = String(result.cityLineHeight);
+
+      root.style.gap = cityText === "" ? "0px" : px(result.rowGapPx);
+      if (settings.appearance === "horizontal") {
+        body.style.columnGap = px(result.columnGapPx);
+        body.style.rowGap = "0px";
+        meta.style.rowGap = px(result.metaLineGapPx);
+      } else {
+        body.style.rowGap = px(result.rowGapPx);
+        body.style.columnGap = "0px";
+        meta.style.rowGap = "0px";
+      }
     }
 
     function applyFontStyles(): void {
@@ -235,7 +308,9 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
           if (results.some((result) => result.status === "rejected"))
             current.logger.warn("clock-font-load-failed");
           applyFontStyles();
-          applySizes();
+          // Metrics taken with the fallback stack are now stale.
+          layoutComputer.clear();
+          applySizes(true);
         })
         .catch(() => {
           if (destroyed || generation !== fontGeneration || current.signal.aborted) return;
@@ -272,7 +347,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       setHidden(metaSep, !metaSepVisible);
     }
 
-    function render(nowMs: number, layoutChanged = false): void {
+    function render(nowMs: number): void {
       if (destroyed) return;
       let parts: ClockParts;
       try {
@@ -280,6 +355,8 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       } catch {
         // Unknown/invalid active zone: never substitute a wrong time.
         // Show a neutral placeholder and report a safe health code only.
+        const wasInvalid = invalidZone;
+        invalidZone = true;
         setText(hour, "\u2014");
         setText(minute, "");
         setText(second, "");
@@ -288,15 +365,16 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         setHidden(meta, true);
         setHidden(sep1, true);
         setHidden(sep2, true);
-        if (!invalidZone || layoutChanged) applySizes();
+        applySizes();
         lastParts = undefined;
-        if (!invalidZone) {
-          invalidZone = true;
+        if (!wasInvalid) {
           current.health.setError(HEALTH_INVALID_TIME_ZONE);
           ensureFonts();
         }
         return;
       }
+      const dateChanged =
+        parts.date !== lastParts?.date || parts.weekday !== lastParts?.weekday || invalidZone;
       setHidden(meta, !(current.settings.showDate || current.settings.showWeekday));
       setHidden(sep1, false);
       setHidden(sep2, !current.settings.showSeconds);
@@ -309,10 +387,10 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         invalidZone = false;
         current.health.setOk();
       }
-      if (layoutChanged || parts.date !== lastParts?.date || parts.weekday !== lastParts?.weekday) {
-        applySizes();
-        ensureFonts();
-      }
+      // `applySizes` itself decides from the layout key whether anything
+      // measurable changed; a plain tick within one date never measures.
+      applySizes();
+      if (dateChanged) ensureFonts();
       lastParts = parts;
     }
 
@@ -363,6 +441,8 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       if (destroyed) return;
       destroyed = true;
       fontGeneration += 1;
+      layoutComputer.clear();
+      textMeasurer.dispose?.();
       clearPending();
       doc.removeEventListener("visibilitychange", onVisibilityChange);
       root.remove();
@@ -381,17 +461,13 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         if (destroyed) return;
         const previous = current.settings;
         const showSecondsChanged = next.settings.showSeconds !== previous.showSeconds;
-        const layoutChanged =
-          size.width !== next.size.width ||
-          size.height !== next.size.height ||
-          LAYOUT_KEYS.some((key) => previous[key] !== next.settings[key]);
         current = next;
         size = next.size;
         applySettings();
         // Immediate content, but keep the pending boundary timer unless the
         // period itself changed (color/size-only updates never reschedule).
         const now = Date.now();
-        render(now, layoutChanged);
+        render(now);
         ensureFonts();
         if (showSecondsChanged || timerId === undefined) schedule(now);
       },

@@ -113,9 +113,42 @@ function mountDirect(
 
 const INSTANT = "2026-12-29T20:45:00Z";
 
+/** Deterministic canvas measurer for the measured layout (MC-003F3). */
+const measureCalls = { count: 0 };
+
+class FakeCanvasContext {
+  font = "";
+  fontVariantNumeric = "";
+  measureText(text: string) {
+    measureCalls.count += 1;
+    const size = Number.parseFloat(/([\d.]+)px/.exec(this.font)?.[1] ?? "16");
+    let units = 0;
+    for (const char of text) {
+      if (char === "1") units += 0.3;
+      else if (char >= "0" && char <= "9") units += 0.65;
+      else if (char === ":") units += 0.32;
+      else if (char === " ") units += 0.28;
+      else if (char === ",") units += 0.3;
+      else units += 0.52;
+    }
+    return {
+      width: units * size,
+      fontBoundingBoxAscent: size * 0.92,
+      fontBoundingBoxDescent: size * 0.28,
+      actualBoundingBoxAscent: size * 0.8,
+      actualBoundingBoxDescent: size * 0.2,
+    };
+  }
+}
+
 beforeEach(() => {
   resetFontFaceCacheForTests();
   vi.useFakeTimers();
+  measureCalls.count = 0;
+  const fake = new FakeCanvasContext();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
+    (() => fake) as unknown as typeof HTMLCanvasElement.prototype.getContext,
+  );
   document.body.innerHTML = "";
 });
 
@@ -931,5 +964,112 @@ describe("clock local fonts (MC-003F2)", () => {
     expect(vi.getTimerCount()).toBe(1);
     runtime.destroy();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("clock measured fitting (MC-003F3)", () => {
+  it("never measures on ordinary ticks, repaints, same-value updates or same-size resize", () => {
+    vi.setSystemTime(new Date("2026-12-29T20:45:37Z"));
+    const inst = mountDirect({ showSeconds: true }, { size: { width: 400, height: 150 } });
+    measureCalls.count = 0;
+    vi.advanceTimersByTime(10000);
+    inst.controller.update?.(inst.context({ timeColor: "#123456", showSeconds: true }));
+    inst.controller.update?.(inst.context({ timeColor: "#123456", showSeconds: true }));
+    inst.controller.resize?.({ width: 400, height: 150 });
+    expect(measureCalls.count).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("recalculates after the displayed date changes at local midnight", () => {
+    vi.setSystemTime(new Date("2026-09-30T20:59:30Z"));
+    const inst = mountDirect();
+    expect(inst.text(".clock-date")).toBe("30 сентября");
+    measureCalls.count = 0;
+    vi.advanceTimersByTime(30000);
+    expect(inst.text(".clock-date")).toBe("1 октября");
+    expect(measureCalls.count).toBeGreaterThan(0);
+    inst.controller.destroy?.();
+  });
+
+  it("recalculates on a font change and invalidates metrics when the font arrives", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    installControlledFonts();
+    const inst = mountDirect({ showSeconds: true });
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    measureCalls.count = 0;
+    inst.controller.update?.(inst.context({ showSeconds: true, timeFont: "roboto" }));
+    expect(measureCalls.count).toBeGreaterThan(0);
+    measureCalls.count = 0;
+    settleFaces("Miroli Roboto", "resolve");
+    for (let i = 0; i < 30 && measureCalls.count === 0; i++) await Promise.resolve();
+    // The completion cleared fallback metrics and re-measured for real.
+    expect(measureCalls.count).toBeGreaterThan(0);
+    inst.controller.destroy?.();
+  });
+
+  it("keeps the 9:59 -> 10:00 reserve and size stable without a leading zero", () => {
+    vi.setSystemTime(new Date("2026-09-30T06:59:59Z"));
+    const inst = mountDirect(
+      { showLeadingZero: false, showSeconds: true, showCity: true, cityName: "Санкт-Петербург" },
+      { timeZone: "Europe/Moscow", size: { width: 400, height: 150 } },
+    );
+    expect(inst.text(".clock-hour")).toBe("9");
+    const reserve = inst.el(".clock-hour").style.minWidth;
+    const fontSize = inst.el(".clock-hour").style.fontSize;
+    expect(Number.parseFloat(reserve)).toBeGreaterThan(0);
+    measureCalls.count = 0;
+    vi.advanceTimersByTime(1000);
+    expect(inst.text(".clock-hour")).toBe("10");
+    expect(measureCalls.count).toBe(0);
+    expect(inst.el(".clock-hour").style.minWidth).toBe(reserve);
+    expect(inst.el(".clock-hour").style.fontSize).toBe(fontSize);
+    // Separators and the seconds block follow the fixed reserves.
+    expect(inst.el(".clock-minute").style.minWidth).toBe(reserve);
+    inst.controller.destroy?.();
+  });
+
+  it("survives a zero-size period, a resize series and keeps one DOM tree", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({}, { size: { width: 400, height: 150 } });
+    const nodeCount = inst.container.querySelectorAll("*").length;
+    const initial = inst.el(".clock-hour").style.fontSize;
+    inst.controller.resize?.({ width: 0, height: 0 });
+    // Degenerate sizes keep the last good geometry, nothing is measured.
+    expect(inst.el(".clock-hour").style.fontSize).toBe(initial);
+    inst.controller.resize?.({ width: 150.5, height: 60.25 });
+    const small = inst.el(".clock-hour").style.fontSize;
+    expect(small).not.toBe(initial);
+    inst.controller.resize?.({ width: 800, height: 300 });
+    expect(inst.el(".clock-hour").style.fontSize).not.toBe(small);
+    inst.controller.resize?.({ width: 400, height: 150 });
+    expect(inst.el(".clock-hour").style.fontSize).toBe(initial);
+    expect(inst.container.querySelectorAll("*").length).toBe(nodeCount);
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
+  it("mounts with no usable area and fits when a size arrives", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const inst = mountDirect({}, { size: { width: 0, height: 0 } });
+    expect(inst.text(".clock-hour")).toBe("23");
+    inst.controller.resize?.({ width: 400, height: 150 });
+    expect(Number.parseFloat(inst.el(".clock-hour").style.fontSize)).toBeGreaterThan(0);
+    inst.controller.destroy?.();
+  });
+
+  it("fits a very long unbroken city label without truncating the setting", () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const city = "Санкт-Петербург-" + "x".repeat(300);
+    const inst = mountDirect({ showCity: true, cityName: city });
+    expect(inst.el(".clock-city").textContent).toBe(city);
+    const timePx = Number.parseFloat(inst.el(".clock-hour").style.fontSize);
+    expect(Number.isFinite(timePx)).toBe(true);
+    expect(timePx).toBeGreaterThan(0);
+    // The unbroken label dominates: the fitted time size collapses
+    // far below the ~90px of an unlabelled 400x150 clock.
+    expect(timePx).toBeLessThan(20);
+    inst.controller.destroy?.();
   });
 });

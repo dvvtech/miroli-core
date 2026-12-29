@@ -1,6 +1,6 @@
-/* Built-in digital clock (MC-003F2): A/B/C compositions with local fonts.
-   Families, resolved weights, colors and sizes are applied inline by the
-   widget; exact text fitting for arbitrary sizes belongs to MC-003F3. */
+/* Built-in digital clock (MC-003F2/F3): A/B/C compositions with local fonts.
+   Families, resolved weights, colors, measured sizes, stable time reserves
+   and proportional gaps are applied inline by the widget (layout.ts). */
 
 .clock-root {
   box-sizing: border-box;
@@ -39,10 +39,10 @@
   align-items: center;
 }
 
-/* B. Horizontal: time left, weekday and date stacked on the right. */
+/* B. Horizontal: time left, weekday and date stacked on the right.
+   The column gap is set inline from the measured layout (proportional). */
 .clock-root[data-appearance="horizontal"] .clock-body {
   flex-direction: row;
-  column-gap: 0.5rem;
 }
 
 .clock-root[data-appearance="horizontal"] .clock-meta {
@@ -87,8 +87,10 @@
   align-items: baseline;
 }
 
+/* The hour box width is the measured two-digit reserve (inline), not a
+   character-count guess: a suppressed leading zero right-aligns inside
+   the same reserved width and never moves the separator. */
 .clock-hour {
-  min-width: 2ch;
   text-align: right;
 }
 
