@@ -14,22 +14,25 @@
     "packages/shared"
   ],
   "scripts": {
-    "dev": "npm run build --workspace=@miroli/shared && concurrently -k -n server,control-panel,display -c blue,green,magenta \"npm run dev --workspace=@miroli/server\" \"npm run dev --workspace=@miroli/control-panel\" \"npm run dev --workspace=@miroli/display\"",
-    "build": "npm run build --workspace=@miroli/shared && npm run build --workspace=@miroli/display && npm run build --workspace=@miroli/control-panel && npm run build --workspace=@miroli/server",
+    "widgets:generate": "tsc -p tools/widgets/tsconfig.json && node tools/widgets/dist/tools/widgets/generate.js",
+    "dev": "npm run widgets:generate && npm run build --workspace=@miroli/shared && concurrently -k -n server,control-panel,display -c blue,green,magenta \"npm run dev --workspace=@miroli/server\" \"npm run dev --workspace=@miroli/control-panel\" \"npm run dev --workspace=@miroli/display\"",
+    "build": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run build --workspace=@miroli/display && npm run build --workspace=@miroli/control-panel && npm run build --workspace=@miroli/server",
     "start": "node apps/server/dist/index.js",
     "config:init": "node apps/server/dist/configInit.js",
-    "test": "npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server",
+    "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server",
     "lint": "eslint .",
-    "typecheck": "npm run build --workspace=@miroli/shared && npm run typecheck --workspaces --if-present",
+    "typecheck": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run typecheck --workspaces --if-present",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
   "devDependencies": {
     "@eslint/js": "^9.25.0",
+    "@types/node": "^22.15.3",
     "concurrently": "^9.1.2",
     "eslint": "^9.25.0",
     "eslint-plugin-vue": "^10.0.0",
     "prettier": "^3.5.3",
+    "typescript": "^5.8.3",
     "typescript-eslint": "^8.31.0",
     "vue-eslint-parser": "^10.0.0"
   }

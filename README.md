@@ -131,6 +131,31 @@ Backend завершается по `SIGINT`/`SIGTERM` с закрытием HTT
 GitHub Actions (`.github/workflows/ci.yml`): Node 22 на Ubuntu и Windows —
 `npm ci`, `format:check`, `lint`, `typecheck`, `build`, `test`.
 
+## Встроенные виджеты: автоматический реестр (MC-003C)
+
+В корневой каталог `widgets/` можно добавить каталог нового встроенного
+типа (`manifest.json` и `index.ts` обязательны, `settings.ts` и `style.css`
+опциональны; соглашения — в [widgets/README.md](widgets/README.md)).
+Регистрация вручную нигде не требуется: корневые `typecheck`, `build`,
+`test` и `dev` сначала выполняют `npm run widgets:generate`
+(`tools/widgets/generate.ts`), который обнаруживает каталоги, проверяет
+манифесты и схемы существующими парсерами MC-003A/B, тип-чеклит клиентские
+модули против контракта Display без их исполнения и только после успешной
+проверки всего набора публикует два сгенерированных модуля:
+`packages/shared/src/widgets/generated/registry.ts` (метаданные для всех
+трёх приложений; `builtinWidgetRegistry.list()/get(id)`) и
+`apps/display/src/generated/widgetLoaders.ts` (ленивые загрузчики только
+для Display; `getBuiltinWidgetLoader(id)`). Сгенерированные файлы не
+коммитятся; `npm start` каталог не сканирует. Отсутствующий или пустой
+`widgets/` даёт пустой реестр, удаление каталога после пересборки убирает
+тип из реестра, ошибка виджета останавливает сборку. Для изменения состава
+каталогов в dev достаточно перезапустить `npm run dev`. Циклическая
+зависимость чистой сборки решена отдельной точкой входа генератора:
+доверенный `settings.ts` компилируется с разрешением `@miroli/shared` в
+шим валидаторов (`tools/widgets/sharedShim.ts`) без `dist` и без
+сгенерированного реестра. Runtime, часы и интерфейс каталога остаются
+этапами MC-003D–H.
+
 ## Конфигурация: модель v1 (MC-002A)
 
 Общие типы документа лежат в `@miroli/shared`, фабрика и валидатор — в

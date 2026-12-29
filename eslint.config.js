@@ -4,7 +4,15 @@ import tseslint from "typescript-eslint";
 
 export default tseslint.config(
   {
-    ignores: ["**/dist/**", "**/node_modules/**", "**/coverage/**"],
+    ignores: [
+      "**/dist/**",
+      "**/node_modules/**",
+      "**/coverage/**",
+      "packages/shared/src/widgets/generated/**",
+      "apps/display/src/generated/**",
+      ".widgets-stage-*/**",
+      ".widget-test-*/**",
+    ],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
@@ -22,7 +30,11 @@ export default tseslint.config(
     },
   },
   {
-    files: ["apps/display/src/**/*.{ts,vue}", "apps/control-panel/src/**/*.{ts,vue}"],
+    files: [
+      "apps/display/src/**/*.{ts,vue}",
+      "apps/control-panel/src/**/*.{ts,vue}",
+      "widgets/**/*.{ts,vue}",
+    ],
     languageOptions: {
       globals: {
         window: "readonly",
