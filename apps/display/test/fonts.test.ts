@@ -69,7 +69,7 @@ beforeEach(() => {
   vi.stubGlobal("FontFace", FakeFontFace);
   Object.defineProperty(document, "fonts", {
     configurable: true,
-    value: { add: vi.fn(() => undefined) },
+    value: { add: vi.fn(() => undefined), delete: vi.fn() },
   });
 });
 
@@ -180,6 +180,42 @@ describe("ensureFontFace loading", () => {
     expect(faces).toHaveLength(8);
     resolveAllFaces();
     await retried;
+  });
+
+  it("waits for new subsets and shares overlapping loads across weights", async () => {
+    const inter = FONT_FAMILIES.inter!;
+    const digits = ensureFontFace(inter, "300", document, "23:45");
+    const both = ensureFontFace(inter, "400", document, "23:45 Москва");
+    expect(both).not.toBe(digits);
+    expect(faces).toHaveLength(2);
+    const latin = faces.find((f) => f.source.includes("-latin-"))!;
+    const cyrillic = faces.find((f) => f.source.includes("-cyrillic-"))!;
+    latin.resolve();
+    await digits;
+    const failure = expect(both).rejects.toThrow("unavailable");
+    cyrillic.reject(new Error("unavailable"));
+    await failure;
+    expect(document.fonts.delete).toHaveBeenCalledWith(cyrillic);
+    expect(document.fonts.delete).toHaveBeenCalledTimes(1);
+    const retry = ensureFontFace(inter, "300", document, "00:00 Ёж");
+    expect(faces).toHaveLength(3);
+    expect(faces[2]?.source).toBe(cyrillic.source);
+    faces[2]?.resolve();
+    await retry;
+    await ensureFontFace(inter, "700", document, "Я");
+    expect(faces).toHaveLength(3);
+  });
+
+  it("registers fonts independently in different documents", async () => {
+    const other = document.implementation.createHTMLDocument();
+    const add = vi.fn();
+    Object.defineProperty(other, "fonts", { value: { add } });
+    const first = ensureFontFace(FONT_FAMILIES.digital!, "400", document, "12");
+    const second = ensureFontFace(FONT_FAMILIES.digital!, "400", other, "12");
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(faces).toHaveLength(2);
+    resolveAllFaces();
+    await Promise.all([first, second]);
   });
 
   it("resolves without FontFace support and keeps the fallback stack usable", async () => {

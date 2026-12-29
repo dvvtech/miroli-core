@@ -196,14 +196,14 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         {
           id: settings.timeFont,
           weight: settings.timeFontWeight,
-          text: `${hour.textContent ?? ""}${minute.textContent ?? ""}${second.textContent ?? ""}:0123456789`,
+          text: invalidZone ? "—" : ":0123456789",
         },
       ];
       if (settings.showDate || settings.showWeekday) {
         groups.push({
           id: settings.dateFont,
           weight: settings.dateFontWeight,
-          text: `${weekday.textContent ?? ""} ${date.textContent ?? ""}`,
+          text: `${weekday.textContent ?? ""}${metaSep.hidden ? "" : ", "}${date.textContent ?? ""}`,
         });
       }
       if (cityVisible()) {
@@ -217,23 +217,28 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         font: resolveClockFont(group.id, group.weight),
         text: group.text,
       }));
-      const key = resolved.map(({ font }) => `${font.definition.id}:${font.weight}`).join("|");
+      // The same family can need a new subset after a language or city change.
+      const key = JSON.stringify(
+        resolved.map(({ font, text }) => [font.definition.id, font.weight, text]),
+      );
       if (key === lastFontKey) return;
       lastFontKey = key;
       const generation = ++fontGeneration;
-      void Promise.all(
+      void Promise.allSettled(
         resolved.map(({ font, text }) => ensureFontFace(font.definition, font.weight, doc, text)),
       )
-        .then(async () => {
+        .then(async (results) => {
           // Also wait for lazy subset loads triggered by the rendered text
           // itself (faces may already be cached by another instance).
           await doc.fonts?.ready;
           if (destroyed || generation !== fontGeneration || current.signal.aborted) return;
+          if (results.some((result) => result.status === "rejected"))
+            current.logger.warn("clock-font-load-failed");
           applyFontStyles();
           applySizes();
         })
         .catch(() => {
-          if (destroyed || generation !== fontGeneration) return;
+          if (destroyed || generation !== fontGeneration || current.signal.aborted) return;
           current.logger.warn("clock-font-load-failed");
         });
     }
@@ -288,6 +293,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
         if (!invalidZone) {
           invalidZone = true;
           current.health.setError(HEALTH_INVALID_TIME_ZONE);
+          ensureFonts();
         }
         return;
       }
@@ -305,6 +311,7 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
       }
       if (layoutChanged || parts.date !== lastParts?.date || parts.weekday !== lastParts?.weekday) {
         applySizes();
+        ensureFonts();
       }
       lastParts = parts;
     }
@@ -368,7 +375,6 @@ const clockDefinition: WidgetDefinition<ClockSettings> = {
 
     applySettings();
     refreshAndSchedule();
-    ensureFonts();
 
     const controller: WidgetController<ClockSettings> = {
       update(next) {

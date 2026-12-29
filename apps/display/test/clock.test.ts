@@ -835,6 +835,22 @@ describe("clock local fonts (MC-003F2)", () => {
     inst.controller.destroy?.();
   });
 
+  it("loads new city and date subsets even when family and weight stay the same", async () => {
+    vi.setSystemTime(new Date(INSTANT));
+    const faces = installControlledFonts();
+    const inst = mountDirect({ showCity: true, cityName: "London" }, { locale: "en-GB" });
+    const count = faces.length;
+    inst.controller.update?.(inst.context({ cityName: "Москва" }));
+    expect(faces).toHaveLength(count + 1);
+    inst.controller.update?.(inst.context({ cityName: "Łódź" }, { locale: "ru-RU" }));
+    expect(faces).toHaveLength(count + 2);
+    settleFaces("Miroli Inter", "resolve");
+    await flushPromises();
+    expect(inst.text(".clock-city")).toBe("Łódź");
+    expect(vi.getTimerCount()).toBe(1);
+    inst.controller.destroy?.();
+  });
+
   it("keeps working with the fallback stack when a font file fails", async () => {
     vi.setSystemTime(new Date(INSTANT));
     installControlledFonts();

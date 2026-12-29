@@ -6,11 +6,11 @@
  * font installed on the host OS can never mask a failed local load.
  * Registration is lazy: a face is created and fetched only when a widget
  * actually requests a family/weight, and concurrent requests share one
- * cached promise per family+resolved weight. The cache holds font data
+ * cached promise per document and subset. The cache holds font data
  * only — never widget instances or DOM nodes.
  *
  * Sources, versions, copyrights and licenses are documented in
- * `docs/fonts.md`; license texts live next to this module in `licenses/`.
+ * `docs/fonts.md`; license texts ship from `public/fonts/licenses/`.
  */
 import interCyrillicExtUrl from "./assets/inter-cyrillic-ext-wght-normal.woff2?url";
 import interCyrillicUrl from "./assets/inter-cyrillic-wght-normal.woff2?url";
@@ -216,7 +216,21 @@ export function fontFamilyStack(definition: FontFamilyDefinition): string {
   return `"${definition.family}", ${definition.fallback}`;
 }
 
-const loadCache = new Map<string, Promise<void>>();
+type LoadCache = Map<string, Promise<void>>;
+let documents = new WeakMap<FontFaceSet, LoadCache>();
+
+// Keys contain only the family and face indices, never user text.
+// Different combinations can share a subset that is already in flight.
+function cached(cache: LoadCache, key: string, load: () => Promise<void>): Promise<void> {
+  const existing = cache.get(key);
+  if (existing) return existing;
+  const pending = load().catch((error: unknown) => {
+    cache.delete(key);
+    throw error;
+  });
+  cache.set(key, pending);
+  return pending;
+}
 
 /** Characters of `text` covered by one face's `unicode-range`, if any. */
 function relevantText(text: string, unicodeRange: string): string {
@@ -238,11 +252,9 @@ function relevantText(text: string, unicodeRange: string): string {
 }
 
 /**
- * Register (once per family+resolved weight) and load the family's faces
- * in the given document. Concurrent callers share the same promise; a
- * rejected load is evicted so a later explicit request may retry — there
- * is no automatic retry loop. Resolves immediately when the CSS Font
- * Loading API is unavailable (the fallback stack still applies).
+ * Load all matching subsets in this document, sharing each file across
+ * weights of a variable font. An omitted sample requests all subsets.
+ * A failed face can be retried on the next explicit request.
  */
 export function ensureFontFace(
   definition: FontFamilyDefinition,
@@ -250,74 +262,48 @@ export function ensureFontFace(
   ownerDocument: Document | undefined = globalThis.document,
   sampleText?: string,
 ): Promise<void> {
-  const resolvedWeight = resolveFontWeight(definition, requestedWeight);
-  // Variable faces cover every resolved weight with one registration;
-  // static families register per weight.
-  const key = definition.faces.every((face) => face.format === "woff2-variations")
-    ? definition.id
-    : `${definition.id}:${resolvedWeight}`;
-  const existing = loadCache.get(key);
-  if (existing !== undefined) return existing;
-
-  const promise = (async (): Promise<void> => {
-    const FontFaceCtor = globalThis.FontFace as
-      | (new (family: string, source: string, descriptors?: FontFaceDescriptors) => FontFace)
-      | undefined;
-    const fonts = ownerDocument?.fonts;
-    if (
-      typeof FontFaceCtor !== "function" ||
-      fonts === undefined ||
-      typeof fonts.add !== "function"
-    ) {
-      return;
-    }
-    const pairs = definition.faces
-      .filter((face) => {
-        if (face.format === "woff2-variations") {
-          const [min, max] = face.weight.split(" ").map((part) => Number(part));
-          return (
-            min !== undefined && max !== undefined && resolvedWeight >= min && resolvedWeight <= max
-          );
-        }
-        return Number(face.weight) === resolvedWeight;
-      })
-      .map((spec) => {
-        const face = new FontFaceCtor(
-          definition.family,
-          `url("${spec.url}") format("${spec.format}")`,
-          {
-            style: "normal",
-            weight: spec.weight,
-            unicodeRange: spec.unicodeRange,
-            display: "swap",
-          },
-        );
-        fonts.add(face);
-        return { spec, face };
-      });
-    // With sample text, only faces whose unicode-range covers actual
-    // glyphs are fetched (whitespace shared by every subset does not
-    // trigger a fetch on its own); without it every face is loaded.
-    await Promise.all(
-      pairs.map(({ spec, face }) => {
-        if (sampleText === undefined) return face.load();
-        const relevant = relevantText(sampleText, spec.unicodeRange);
-        if (relevant.trim() === "") return Promise.resolve(face);
-        // The DOM lib signature omits the optional text argument that
-        // browsers accept to scope loading to covered glyphs.
-        const loadable = face as FontFace & { load(text?: string): Promise<FontFace> };
-        return loadable.load(relevant);
-      }),
-    );
-  })().catch((error: unknown) => {
-    loadCache.delete(key);
-    throw error;
+  const fonts = ownerDocument?.fonts;
+  if (typeof globalThis.FontFace !== "function" || !fonts || typeof fonts.add !== "function") {
+    return Promise.resolve();
+  }
+  const cache = documents.get(fonts) ?? new Map<string, Promise<void>>();
+  documents.set(fonts, cache);
+  const weight = resolveFontWeight(definition, requestedWeight);
+  const indices = definition.faces.flatMap((spec, index) => {
+    const [min, max = min] = spec.weight.split(" ").map(Number);
+    if (min === undefined || max === undefined || weight < min || weight > max) return [];
+    if (sampleText !== undefined && !relevantText(sampleText, spec.unicodeRange).trim()) return [];
+    return [index];
   });
-  loadCache.set(key, promise);
-  return promise;
+  return cached(cache, definition.id + ":set:" + indices.join(","), async () => {
+    await Promise.all(
+      indices.map((index) =>
+        cached(cache, definition.id + ":face:" + index, async () => {
+          const spec = definition.faces[index]!;
+          const face = new FontFace(
+            definition.family,
+            `url("${spec.url}") format("${spec.format}")`,
+            {
+              style: "normal",
+              weight: spec.weight,
+              unicodeRange: spec.unicodeRange,
+              display: "swap",
+            },
+          );
+          fonts.add(face);
+          try {
+            await face.load();
+          } catch (error) {
+            fonts.delete?.(face);
+            throw error;
+          }
+        }),
+      ),
+    );
+  });
 }
 
 /** Test hook: forget cached loads (font data only, no widget state). */
 export function resetFontFaceCacheForTests(): void {
-  loadCache.clear();
+  documents = new WeakMap();
 }
