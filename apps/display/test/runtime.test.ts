@@ -1390,9 +1390,9 @@ describe("automatic recovery (MC-003H1)", () => {
         }),
     });
     const host = document.createElement("div");
-    const triggerResizeFailure = (width: number) => {
+    const triggerResizeFailure = (width: number, locale = "ru-RU") => {
       resizeBoom = true;
-      runtime.upsert(input({ host, size: { width, height: 200 } }));
+      runtime.upsert(input({ host, locale, size: { width, height: 200 } }));
       frames.runFrames();
       resizeBoom = false;
       expect(runtime.getState("instance-1")?.state).toBe("error");
@@ -1406,7 +1406,7 @@ describe("automatic recovery (MC-003H1)", () => {
     await flush();
     expect(runtime.getState("instance-1")?.state).toBe("active");
     expect(contexts).toHaveLength(2); // one auto attempt spent
-    return { runtime, contexts, triggerResizeFailure };
+    return { runtime, contexts, triggerResizeFailure, host };
   }
 
   it("599999ms of active time does not restore the budget; short generations do not sum", async () => {
@@ -1445,6 +1445,29 @@ describe("automatic recovery (MC-003H1)", () => {
     expect(contexts).toHaveLength(3);
     runtime.destroy();
   });
+
+  it.each([
+    [599_999, 30_000],
+    [600_000, 5_000],
+  ] as const)(
+    "preserves the budget earned over %i ms across a clean remount",
+    async (elapsed, delay) => {
+      const { runtime, contexts, triggerResizeFailure, host } = await stableSetup();
+      vi.advanceTimersByTime(elapsed);
+      // No update method: a locale change recreates this same instance.
+      runtime.upsert(input({ host, locale: "fr-FR" }));
+      await flush();
+      expect(contexts).toHaveLength(3);
+      triggerResizeFailure(600, "fr-FR");
+      vi.advanceTimersByTime(delay - 1);
+      await flush();
+      expect(contexts).toHaveLength(3);
+      vi.advanceTimersByTime(1);
+      await flush();
+      expect(contexts).toHaveLength(4);
+      runtime.destroy();
+    },
+  );
 
   it("changed own settings reset the budget immediately, even after exhaustion", async () => {
     vi.useFakeTimers();

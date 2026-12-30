@@ -471,6 +471,14 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
    * and always drop the owned DOM node and references.
    */
   function teardownGeneration(record: InstanceRecord): boolean {
+    // A clean remount can also end a stable run. Credit it before clearing
+    // activeSince, without adding time from separate generations or cleanup.
+    if (
+      record.activeSince !== undefined &&
+      monotonicNow() - record.activeSince >= STABILITY_RESET_MS
+    ) {
+      record.autoAttemptsUsed = 0;
+    }
     const generation = ++record.generation;
     record.state = "destroying";
     const scope = record.scope;
@@ -537,15 +545,6 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
   function failInstance(record: InstanceRecord, generation: number, code: string): void {
     if (!isCurrentGeneration(record, generation)) return;
     if (record.state === "error" || record.state === "unavailable") return;
-    // Stability is measured at the failure, before cleanup, on the
-    // monotonic clock. Loading/waiting/gaps never counted: `activeSince`
-    // only spans the current generation's continuous `active` period.
-    if (
-      record.activeSince !== undefined &&
-      monotonicNow() - record.activeSince >= STABILITY_RESET_MS
-    ) {
-      record.autoAttemptsUsed = 0;
-    }
     const failed = record.effective;
     if (!teardownGeneration(record)) return;
     record.failedEffective = failed;
