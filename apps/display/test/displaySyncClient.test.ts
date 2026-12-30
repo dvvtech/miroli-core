@@ -123,6 +123,7 @@ class Harness {
   time = 0;
   hidden = false;
   maxPendingFrames = 0;
+  readonly timerHistory: (() => void)[] = [];
   readonly frameHistory: (() => void)[] = [];
   #timers: TimerEntry[] = [];
   #frames = new Map<number, () => void>();
@@ -133,6 +134,7 @@ class Harness {
 
   setTimeout = (callback: () => void, delayMs: number): number => {
     const id = this.#nextId++;
+    this.timerHistory.push(callback);
     this.#timers.push({ id, at: this.time + delayMs, callback });
     return id;
   };
@@ -276,6 +278,8 @@ describe("transport selection", () => {
 
   it("creates one socket with a single display kind and own retries", () => {
     const rig = makeRig({ url: "http://192.168.0.112:3000" });
+    expect(rig.socket.connectCalls).toBe(0);
+    rig.client.start();
     expect(rig.socketOptions).toHaveLength(1);
     expect(rig.socketOptions[0]).toMatchObject({
       path: "/socket.io",
@@ -284,7 +288,7 @@ describe("transport selection", () => {
       autoConnect: false,
       reconnection: false,
     });
-    expect(rig.socket.connectCalls).toBe(0);
+    expect(rig.socket.connectCalls).toBe(1);
     rig.client.stop();
   });
 });
@@ -369,6 +373,7 @@ describe("mandatory control sequence", () => {
     });
     expect(shown().at(-1)).toBe(`${PAGE_A}/8`);
 
+    const oldState = socket.handlers(SOCKET_EVENTS.displayState)[0]!;
     // Step 7: a foreign stream inside the connection is never shown.
     const pageCount = pages.length;
     socket.sendGoodState(ready(STREAM_T, 1, PAGE_B));
@@ -388,7 +393,9 @@ describe("mandatory control sequence", () => {
       streamId: STREAM_T,
       sequence: 1,
     });
-    socket.sendGoodState(ready(STREAM_S, 100, PAGE_C));
+    oldState(ready(STREAM_S, 100, PAGE_C));
+    expect(client.getSnapshot().status).toBe("ready");
+    expect(harness.pendingTimers).toBe(0);
     harness.runFrames();
     expect(pages).toHaveLength(pageCount + 1);
     expect(client.getSnapshot().lastAcceptedState).toMatchObject({
@@ -672,29 +679,27 @@ describe("hidden tab and frames", () => {
 });
 
 describe("screen:test", () => {
-  it("forwards events and sends requests over the same socket, also in recovery", () => {
-    const rig = makeRig();
-    rig.client.start();
-    expect(rig.client.requestScreenTest(1)).toBe(false);
-    rig.socket.serverConnect();
-    expect(rig.client.requestScreenTest(2)).toBe(true);
-    rig.socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 42 });
-    expect(rig.screenTests).toEqual([{ requestedAt: 42 }]);
-    rig.socket.sendGoodState(recovery(STREAM_S, 1));
-    expect(rig.client.requestScreenTest(3)).toBe(true);
-    expect(rig.socket.emitted).toEqual([
-      { event: SOCKET_EVENTS.screenTestRequest, payload: { requestedAt: 2 } },
-      { event: SOCKET_EVENTS.screenTestRequest, payload: { requestedAt: 3 } },
-    ]);
-    // A screen test never touches stream/sequence/timers.
-    const before = rig.client.getSnapshot();
-    rig.socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 43 });
-    rig.socket.fire(SOCKET_EVENTS.screenTest, "garbage");
-    expect(rig.client.getSnapshot().lastAcceptedState).toEqual(before.lastAcceptedState);
-    expect(rig.screenTests).toEqual([{ requestedAt: 42 }, { requestedAt: 43 }]);
-    rig.client.stop();
-    expect(rig.client.requestScreenTest(4)).toBe(false);
-    expect(rig.socket.emitted).toHaveLength(2);
+  it("only receives tests before the first page, in ready and recovery", () => {
+    const { client, socket, screenTests, harness } = makeRig();
+    client.start();
+    socket.serverConnect();
+    socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 1 });
+    expect(harness.pendingTimers).toBe(1);
+    socket.sendState(ready(STREAM_S, 1, PAGE_A));
+    harness.runFrames();
+    socket.sendState(ready(STREAM_S, 2, PAGE_B));
+    const before = client.getSnapshot();
+    socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 2 });
+    expect(client.getSnapshot()).toEqual(before);
+    expect(harness.pendingFrames).toBe(1);
+    socket.sendState(recovery(STREAM_S, 3));
+    socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 3 });
+    socket.fire(SOCKET_EVENTS.screenTest, "garbage");
+    expect(client.getSnapshot().status).toBe("recovery");
+    client.stop();
+    socket.fire(SOCKET_EVENTS.screenTest, { requestedAt: 4 });
+    expect(screenTests).toEqual([{ requestedAt: 1 }, { requestedAt: 2 }, { requestedAt: 3 }]);
+    expect(socket.emitted).toEqual([]);
   });
 });
 
@@ -934,4 +939,148 @@ describe("load cycles", () => {
     expect(rig.harness.pendingTimers).toBe(0);
     expect(rig.harness.pendingFrames).toBe(0);
   });
+});
+
+describe("MC-003G4-R1 generation isolation", () => {
+  it("ignores an old listener even when the new connection has the same stream", () => {
+    const { client, socket, harness, pages, screenTests } = makeRig();
+    client.start();
+    socket.serverConnect();
+    socket.sendState(ready(STREAM_S, 1, PAGE_A));
+    harness.runFrames();
+    const oldState = socket.handlers(SOCKET_EVENTS.displayState)[0]!;
+    const oldTest = socket.handlers(SOCKET_EVENTS.screenTest)[0]!;
+    const oldDisconnect = socket.handlers("disconnect")[0]!;
+    socket.serverDisconnect();
+    harness.advance(1000);
+    socket.serverConnect();
+    socket.sendGoodState(ready(STREAM_S, 2, PAGE_B));
+    oldState(ready(STREAM_S, 100, PAGE_C));
+    oldTest({ requestedAt: 1 });
+    harness.runFrames();
+    oldDisconnect();
+    expect(pages.map((p) => p.page.id)).toEqual([PAGE_A, PAGE_B]);
+    expect(screenTests).toEqual([]);
+    expect(client.getSnapshot().status).toBe("ready");
+    expect(harness.pendingTimers).toBe(0);
+    client.stop();
+  });
+
+  it("ignores a previous connect during a new attempt", () => {
+    const { client, socket, harness } = makeRig();
+    client.start();
+    const connect = socket.handlers("connect")[0]!;
+    socket.serverConnectError();
+    harness.advance(1000);
+    connect();
+    expect(client.getSnapshot().status).toBe("connecting");
+    client.stop();
+  });
+
+  it.each(["connect", "snapshot", "retry"])(
+    "a stale %s timer cannot orphan its successor",
+    (phase) => {
+      const { client, socket, harness } = makeRig();
+      client.start();
+      if (phase === "snapshot") socket.serverConnect();
+      if (phase === "retry") socket.serverConnectError();
+      const stale = harness.timerHistory.at(-1)!;
+      if (phase !== "retry") socket.serverDisconnect();
+      harness.advance(1000);
+      if (phase === "snapshot") socket.serverConnect();
+      if (phase === "retry") socket.serverConnectError();
+      stale();
+      client.stop();
+      expect(harness.pendingTimers).toBe(0);
+    },
+  );
+
+  it("preserves recovery accepted during onPage", () => {
+    const rig = makeRig({ onPage: () => rig.socket.sendState(recovery(STREAM_S, 2)) });
+    rig.client.start();
+    syncWith(rig, ready(STREAM_S, 1, PAGE_A));
+    rig.harness.runFrames();
+    expect(rig.client.getSnapshot()).toMatchObject({
+      status: "recovery",
+      confirmedStatus: "recovery",
+      lastShownReadyState: { sequence: 1 },
+    });
+    rig.client.stop();
+  });
+
+  it("reports restored synchronisation without waiting for a visible frame", () => {
+    const rig = makeRig();
+    rig.client.start();
+    syncWith(rig, recovery(STREAM_S, 1));
+    rig.socket.serverDisconnect();
+    rig.harness.advance(1000);
+    rig.harness.setHidden(true);
+    syncWith(rig, ready(STREAM_S, 2, PAGE_A));
+    expect(rig.snapshots.at(-1)).toMatchObject({
+      status: "synchronizing",
+      confirmedStatus: "ready",
+      syncLostAt: undefined,
+      hasShownPage: false,
+    });
+    expect(rig.harness.pendingTimers).toBe(0);
+    expect(rig.pages).toEqual([]);
+    rig.client.stop();
+  });
+
+  it("arms the first-snapshot timer before notifying synchronous listeners", () => {
+    const rig = makeRig({
+      onStateChange: (s) => {
+        if (s.status === "synchronizing" && !s.confirmedStatus)
+          rig.socket.sendState(recovery(STREAM_S, 1));
+      },
+    });
+    rig.client.start();
+    rig.socket.serverConnect();
+    expect(rig.client.getSnapshot().status).toBe("recovery");
+    expect(rig.harness.pendingTimers).toBe(0);
+    rig.client.stop();
+  });
+
+  it("does not continue a stale notification after a synchronous stop", () => {
+    const seen: string[] = [];
+    const rig = makeRig({
+      onStateChange: (s) => {
+        if (s.status === "synchronizing") rig.client.stop();
+      },
+    });
+    rig.client.subscribe((s) => seen.push(s.status));
+    rig.client.start();
+    rig.socket.serverConnect();
+    expect(seen).toEqual(["connecting"]);
+  });
+});
+
+it("releases the previous connection before creating a new transport", () => {
+  const sockets: FakeSocket[] = [];
+  const harness = new Harness();
+  const client = createDisplaySyncClient({
+    environment: harness.environment(),
+    createSocket: () => {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  client.start();
+  const first = sockets[0]!;
+  first.serverConnect();
+  first.sendState(ready(STREAM_S, 1, PAGE_A));
+  first.serverDisconnect();
+  harness.advance(1000);
+  expect(sockets).toHaveLength(2);
+  expect(first.disconnectCalls).toBe(1);
+  expect(first.listenerCount(SOCKET_EVENTS.displayState)).toBe(0);
+  const second = sockets[1]!;
+  second.serverConnect();
+  first.sendState(ready(STREAM_S, 100, PAGE_C));
+  second.sendState(ready(STREAM_T, 1, PAGE_B));
+  harness.runFrames();
+  expect(client.getSnapshot().lastShownReadyState?.page.id).toBe(PAGE_B);
+  client.stop();
+  expect(harness.visibilityListeners).toBe(0);
 });

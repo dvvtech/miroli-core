@@ -166,7 +166,7 @@ describe("display sync client against a real backend", () => {
     await emitScreenTest(first.address, 99);
     await waitFor(() => rig.screenTests.length === 1, "screen test");
     expect(rig.screenTests[0]).toEqual({ requestedAt: 99 });
-    expect(rig.client.requestScreenTest(100)).toBe(true);
+    expect(rig.client.getSnapshot().lastAcceptedState?.sequence).toBe(2);
 
     // Stop the backend: the shown page stays, synchronisation is lost.
     await first.built.close();
@@ -205,7 +205,8 @@ describe("display sync client against a real backend", () => {
 
     await emitScreenTest(address, 7);
     await waitFor(() => rig.screenTests.length === 1, "screen test in recovery");
-    expect(rig.client.requestScreenTest(8)).toBe(true);
+    expect(rig.screenTests).toEqual([{ requestedAt: 7 }]);
+    expect(rig.client.getSnapshot().status).toBe("recovery");
 
     // The client itself never retries configuration loading; the panel
     // route does, and the already connected display turns ready.
