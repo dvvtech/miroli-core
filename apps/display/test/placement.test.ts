@@ -768,6 +768,44 @@ describe("placement isolation (MC-003E-R1)", () => {
     expect(host.style.position).toBe("static");
   });
 
+  it("does not carry a controller across pages even when the widget UUID collides (G5)", async () => {
+    const s = setup();
+    const w = widget();
+    applyPage(s.layer, [w]);
+    await flush();
+    const first = s.rec.contexts[0] as unknown as Ctx;
+    const firstHost = s.runtimeHostOf(w.id);
+
+    // Same widget UUID, different page id: previous instance is released
+    // and a fresh one mounts on a new host instead of being reused.
+    s.layer.apply({
+      page: { ...page([widget({ id: w.id, settings: { label: "Other page" } })]), id: "page-2" },
+      locale: "ru-RU",
+      timeZone: "Europe/Moscow",
+      rotation: 0,
+      size: { width: 1920, height: 1080 },
+    });
+    await flush();
+    expect(first.signal.aborted).toBe(true);
+    expect(s.rec.destroys).toBe(1);
+    expect(s.rec.contexts).toHaveLength(2);
+    expect(s.runtimeHostOf(w.id)).not.toBe(firstHost);
+    expect((s.rec.contexts[1] as unknown as Ctx).signal).not.toBe(first.signal);
+
+    // Re-applying the same (second) page preserves the new instance.
+    s.layer.apply({
+      page: { ...page([widget({ id: w.id, settings: { label: "Other page" } })]), id: "page-2" },
+      locale: "ru-RU",
+      timeZone: "Europe/Moscow",
+      rotation: 0,
+      size: { width: 1920, height: 1080 },
+    });
+    await flush();
+    expect(s.rec.contexts).toHaveLength(2);
+    expect(s.rec.destroys).toBe(1);
+    s.layer.destroy();
+  });
+
   it("keeps the most recent page applied synchronously during teardown", async () => {
     const a = widget(),
       b = widget(),

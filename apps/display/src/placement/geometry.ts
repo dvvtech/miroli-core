@@ -18,10 +18,9 @@
  */
 
 import type {
+  DisplayLayout,
   DisplayRotation,
   LayoutOrientation,
-  WidgetLayout,
-  WidgetLayouts,
   WidgetStyle,
 } from "@miroli/shared";
 
@@ -137,10 +136,10 @@ export function canvasPointToScreen(geometry: CanvasGeometry, point: CanvasPoint
  * skipped, never given an invented layout).
  */
 export function selectWidgetLayout(
-  layouts: WidgetLayouts,
+  layouts: Partial<Record<LayoutOrientation, DisplayLayout>>,
   width: number,
   height: number,
-): WidgetLayout | undefined {
+): DisplayLayout | undefined {
   if (width > height) return layouts.landscape;
   if (width < height) return layouts.portrait;
   return layouts.landscape ?? layouts.portrait;

@@ -30,9 +30,9 @@
 import { builtinWidgetRegistry } from "@miroli/shared";
 import type {
   BuiltinWidgetRegistry,
+  DisplayPage,
   DisplayRotation,
-  PageConfiguration,
-  WidgetInstance,
+  DisplayWidget,
   WidgetManifest,
   WidgetStyle,
 } from "@miroli/shared";
@@ -60,8 +60,12 @@ export {
 } from "./geometry";
 
 export interface WidgetPlacementInput {
-  /** The one page to show; already validated by Core. Never mutated here. */
-  readonly page: PageConfiguration;
+  /**
+   * The one page to show; already validated by Core. Never mutated here.
+   * Only the fields the Display projection carries are required, so a
+   * full v1 `PageConfiguration` is also accepted structurally.
+   */
+  readonly page: DisplayPage;
   /** Device language, forwarded to every instance. */
   readonly locale: string;
   /** Device IANA time zone, forwarded to every instance. */
@@ -102,7 +106,7 @@ export interface WidgetPlacementLayer {
 }
 
 interface DesiredWidget {
-  readonly instance: WidgetInstance;
+  readonly instance: DisplayWidget;
   readonly index: number;
   readonly layout: NonNullable<ReturnType<typeof selectWidgetLayout>>;
 }
@@ -146,6 +150,7 @@ export function createWidgetPlacementLayer(
     dependencies.registry ?? dependencies.runtimeDependencies?.registry ?? builtinWidgetRegistry;
 
   let destroyed = false;
+  let appliedPageId: string | undefined;
   let lastInput: WidgetPlacementInput | undefined;
   let lastValidSize: AvailableSize | undefined;
   let applying = false;
@@ -248,6 +253,19 @@ export function createWidgetPlacementLayer(
   }
 
   function render(input: WidgetPlacementInput, geometry: CanvasGeometry): void {
+    // Page boundary (G5): instances are matched by UUID only within one
+    // page. A different page id releases every previous entry first, even
+    // when the next page reuses the same widget UUIDs, so no controller,
+    // host or timer is carried across pages. The same layer (and its
+    // ResizeObserver) is kept; only the entries change.
+    if (input.page.id !== appliedPageId) {
+      appliedPageId = input.page.id;
+      for (const entry of [...entries.values()]) {
+        entries.delete(entry.id);
+        releaseEntry(entry);
+        if (destroyed || pending) return;
+      }
+    }
     canvas.style.width = px(geometry.logicalWidth);
     canvas.style.height = px(geometry.logicalHeight);
     canvas.style.backgroundColor = input.page.background.color;
