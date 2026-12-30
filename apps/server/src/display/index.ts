@@ -39,3 +39,19 @@ export {
   type DisplayDiagnosticsStoreDependencies,
 } from "./diagnostics.js";
 export { attachDisplayDiagnostics, type DiagnosticsSocketLike } from "./diagnosticsAttach.js";
+export {
+  attachDisplayCommands,
+  createDisplayCommands,
+  RESTART_CONFIRM_WINDOW_MS,
+  RESTART_MIN_INTERVAL_MS,
+  RESTART_OVERALL_TIMEOUT_MS,
+  type CommandsSocketLike,
+  type DisplayCommands,
+  type DisplayCommandsDependencies,
+  type DisplayCommandTransport,
+  type DisplayRestartOutcome,
+  type DisplayRestartRejectOutcomeReason,
+  type DisplayRestartRequest,
+  type DisplayRestartTargetView,
+} from "./commands.js";
+export type { DisplayRestartTargetSnapshot } from "./diagnostics.js";

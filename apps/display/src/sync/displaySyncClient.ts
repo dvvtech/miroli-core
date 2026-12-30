@@ -28,8 +28,10 @@ import {
   DisplayDiagnosticsPublisher,
   type DisplayDiagnosticsSource,
 } from "./diagnosticsPublisher.js";
+import { DisplayRestartCoordinator, type DisplayRestartSource } from "./restartCoordinator.js";
 
 export type { DisplayDiagnosticsSource } from "./diagnosticsPublisher.js";
+export type { DisplayRestartSource } from "./restartCoordinator.js";
 
 export type DisplaySyncStatus =
   "connecting" | "synchronizing" | "ready" | "disconnected" | "recovery";
@@ -111,6 +113,12 @@ export interface DisplaySyncClientOptions {
    * publishes the applied page's diagnostics on its own socket.
    */
   diagnosticsSource?: DisplayDiagnosticsSource;
+  /**
+   * Local restart source (MC-003H4): when present, targeted Backend
+   * restart offers for the applied page are confirmed and, after an
+   * allowed decision, executed through it on this same socket.
+   */
+  restartSource?: DisplayRestartSource;
 }
 
 export interface DisplaySyncClient {
@@ -196,6 +204,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   readonly #onStateChange: DisplaySyncClientOptions["onStateChange"];
   readonly #onScreenTest: DisplaySyncClientOptions["onScreenTest"];
   readonly #diagnostics: DisplayDiagnosticsPublisher | undefined;
+  readonly #restart: DisplayRestartCoordinator;
   #currentSocket: DisplaySyncSocketLike | undefined;
   readonly #listeners = new Set<Listener>();
 
@@ -302,6 +311,24 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     }
   };
 
+  readonly #handleRestartOffer: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    try {
+      this.#restart.handleOffer(this.#generation, ...args);
+    } catch {
+      /* Restart handling never disturbs synchronisation. */
+    }
+  };
+
+  readonly #handleRestartDecision: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    try {
+      this.#restart.handleDecision(this.#generation, ...args);
+    } catch {
+      /* Restart handling never disturbs synchronisation. */
+    }
+  };
+
   readonly #handleVisibility = (): void => {
     if (!this.#running || this.#env.isHidden() || this.#pendingReady === undefined) return;
     this.#scheduleFrame();
@@ -368,6 +395,9 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
         : new DisplayDiagnosticsPublisher(options.diagnosticsSource, this.#env, {
             emit: (event: string, payload: unknown) => this.#emitDiagnostics(event, payload),
           });
+    this.#restart = new DisplayRestartCoordinator(options.restartSource, this.#env, {
+      emit: (event: string, payload: unknown) => this.#emitDiagnostics(event, payload),
+    });
   }
 
   /**
@@ -399,6 +429,11 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#running = false;
     try {
       this.#diagnostics?.endAttempt();
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    try {
+      this.#restart.endAttempt();
     } catch {
       /* Teardown continues regardless. */
     }
@@ -464,6 +499,10 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     bind(SOCKET_EVENTS.screenTest, this.#handleScreenTest);
     // Installed with the other handlers before connect (H-D7).
     bind(SOCKET_EVENTS.displayDiagnosticsResync, this.#handleDiagnosticsResync);
+    // Restart messages likewise, before connect (MC-003H4): an offer
+    // can never arrive at a socket without its coordinator bound.
+    bind(SOCKET_EVENTS.displayRestartOffer, this.#handleRestartOffer);
+    bind(SOCKET_EVENTS.displayRestartDecision, this.#handleRestartDecision);
   }
 
   #beginAttempt(): void {
@@ -476,6 +515,11 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
       this.#diagnostics?.beginAttempt(generation);
     } catch {
       /* A publisher failure never blocks the attempt itself. */
+    }
+    try {
+      this.#restart.beginAttempt(generation);
+    } catch {
+      /* A coordinator failure never blocks the attempt itself. */
     }
     this.#currentStreamId = undefined;
     this.#lastAcceptedSequence = 0;
@@ -503,6 +547,11 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     if (!this.#running || !this.#attemptActive || generation !== this.#generation) return;
     try {
       this.#diagnostics?.endAttempt(generation);
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    try {
+      this.#restart.endAttempt(generation);
     } catch {
       /* Teardown continues regardless. */
     }
@@ -550,6 +599,11 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
       );
     } catch {
       /* Diagnostics never disturb page synchronisation. */
+    }
+    try {
+      this.#restart.onStateAccepted(this.#generation, value.streamId, value.sequence, value.status);
+    } catch {
+      /* Restart coordination never disturbs page synchronisation. */
     }
     if (value.status === "recovery") {
       this.#cancelPendingFrame();
@@ -605,7 +659,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     // Diagnostics start only after the consumer actually applied this
     // page without throwing — and only if no newer state superseded it
     // during the call (a nested recovery wins).
-    if (!consumerFailed && this.#diagnostics !== undefined) {
+    if (!consumerFailed) {
       const accepted = this.#lastAcceptedState;
       if (
         this.#running &&
@@ -617,9 +671,16 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
         accepted.sequence === ready.sequence
       ) {
         try {
-          this.#diagnostics.pageApplied(generation, ready);
+          this.#diagnostics?.pageApplied(generation, ready);
         } catch {
           /* Diagnostics activation is isolated from synchronisation. */
+        }
+        // The applied pair is the only pair a restart may target (H4);
+        // an order before-frame offer therefore finds nothing applied.
+        try {
+          this.#restart.pageApplied(generation, ready);
+        } catch {
+          /* Restart activation is isolated from synchronisation. */
         }
       }
     }

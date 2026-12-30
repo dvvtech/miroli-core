@@ -21,12 +21,15 @@ import {
 import { parseDevDisplayIps } from "./config.js";
 import { toConfigurationStatusResponse } from "./configurationStatus.js";
 import {
+  attachDisplayCommands,
   attachDisplayDelivery,
   attachDisplayDiagnostics,
+  createDisplayCommands,
   createDisplayDiagnosticsStore,
   createDisplayStateService,
   evaluateSocketTransport,
   resolveClientKind,
+  type DisplayCommands,
   type DisplayDiagnosticsStore,
   type DisplayStateService,
 } from "./display/index.js";
@@ -60,6 +63,8 @@ export interface BuiltApp {
   displayStateService: DisplayStateService;
   /** In-memory per-connection Display diagnostics (MC-003H3, internal only). */
   displayDiagnostics: DisplayDiagnosticsStore;
+  /** Internal targeted widget restarts (MC-003H4); no network entry point. */
+  displayCommands: DisplayCommands;
   close: () => Promise<void>;
 }
 
@@ -216,6 +221,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const displayDiagnostics = createDisplayDiagnosticsStore({
     onLog: (reason) => app.log.warn({ diagnosticsReason: reason }, "display diagnostics rejected"),
   });
+  const displayCommands = createDisplayCommands(displayDiagnostics);
   const devDisplayIps =
     process.env.NODE_ENV === "development"
       ? [...(options.devDisplayIps ?? parseDevDisplayIps())]
@@ -300,6 +306,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // sockets get no subscription at all.
       let cleanupDelivery: (() => void) | undefined;
       let cleanupDiagnostics: (() => void) | undefined;
+      let cleanupCommands: (() => void) | undefined;
       if (kind === "display") {
         const id = sessionIds.get(socket.request);
         const canDeliver = (): boolean => {
@@ -324,6 +331,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
             },
           });
           cleanupDiagnostics = attachDisplayDiagnostics(socket, diagnosticsConnection);
+          // Restart handlers are bound to this socket's own key before
+          // the first state emission (MC-003H4); the transport re-checks
+          // the same G-D9 admission before every command emission.
+          cleanupCommands = attachDisplayCommands(
+            socket,
+            displayCommands,
+            diagnosticsConnection.key,
+            canDeliver,
+          );
           cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver, {
             onBeforeSend: (state) => diagnosticsConnection.noteSent(state),
             onSendFailed: (state) => diagnosticsConnection.noteSentFailed(state),
@@ -350,6 +366,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
 
       socket.on("disconnect", () => {
+        cleanupCommands?.();
         cleanupDelivery?.();
         cleanupDiagnostics?.();
         app.log.info(
@@ -359,6 +376,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
     });
   } catch (error) {
+    displayCommands.destroy();
     displayDiagnostics.destroy();
     displayStateService.destroy();
     throw error;
@@ -376,6 +394,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
       sessions.clear();
+      displayCommands.destroy();
       displayDiagnostics.destroy();
       displayStateService.destroy();
       io.removeAllListeners("connection");
@@ -387,5 +406,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     return closing;
   };
 
-  return { app, io, version, configurationManager, displayStateService, displayDiagnostics, close };
+  return {
+    app,
+    io,
+    version,
+    configurationManager,
+    displayStateService,
+    displayDiagnostics,
+    displayCommands,
+    close,
+  };
 }

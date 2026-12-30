@@ -31,6 +31,7 @@ import { builtinWidgetRegistry } from "@miroli/shared";
 import type {
   BuiltinWidgetRegistry,
   DisplayPage,
+  DisplayRestartRejectReason,
   DisplayRotation,
   DisplayWidget,
   WidgetManifest,
@@ -112,6 +113,18 @@ export interface WidgetPlacementLayer {
   getDiagnosticsSnapshot(): readonly WidgetDiagnostic[];
   /** Subscribe to further Runtime diagnostics changes; idempotent unsubscribe. */
   subscribeDiagnostics(listener: (change: WidgetDiagnosticsChange) => void): () => void;
+  /**
+   * Read-only restart eligibility of an instance in the currently placed
+   * page (MC-003H4): `null` when a manual restart may be requested, else
+   * the safe reason it may not. Never changes any state.
+   */
+  checkRestartInstance(instanceId: string): DisplayRestartRejectReason | null;
+  /**
+   * Addressed manual restart of a placed instance via the Runtime
+   * (MC-003H4). Returns true only when a new generation actually began
+   * loading; neighbours are never touched.
+   */
+  restartInstance(instanceId: string): boolean;
 }
 
 interface DesiredWidget {
@@ -193,6 +206,8 @@ export function createWidgetPlacementLayer(
   stage.append(canvas);
 
   const entries = new Map<string, PlacementEntry>();
+  /** Instances the last completed render actually handed to the Runtime. */
+  const placedIds = new Set<string>();
 
   function measure(): AvailableSize {
     return { width: container.clientWidth, height: container.clientHeight };
@@ -228,6 +243,7 @@ export function createWidgetPlacementLayer(
   }
 
   function releaseEntry(entry: PlacementEntry): void {
+    placedIds.delete(entry.id);
     if (entry.runtimeActive) {
       runtime.remove(entry.id);
       entry.runtimeActive = false;
@@ -268,6 +284,7 @@ export function createWidgetPlacementLayer(
     // host or timer is carried across pages. The same layer (and its
     // ResizeObserver) is kept; only the entries change.
     if (input.page.id !== appliedPageId) {
+      placedIds.clear();
       // An abort handler can queue a newer snapshot of the destination.
       // Finish the old page before its remaining UUIDs can be reconciled.
       for (const entry of [...entries.values()]) {
@@ -330,6 +347,7 @@ export function createWidgetPlacementLayer(
       if (!(inner.width > 0) || !(inner.height > 0)) {
         // No room for content: free the instance, restore it when a later
         // style/size leaves a positive inner size again.
+        placedIds.delete(instance.id);
         if (entry.runtimeActive) {
           runtime.remove(instance.id);
           entry.runtimeActive = false;
@@ -374,6 +392,7 @@ export function createWidgetPlacementLayer(
         host,
       });
       entry.runtimeActive = true;
+      placedIds.add(instance.id);
     }
   }
 
@@ -464,9 +483,37 @@ export function createWidgetPlacementLayer(
     }
   }
 
+  function checkRestartInstance(instanceId: string): DisplayRestartRejectReason | null {
+    if (destroyed || appliedPageId === undefined) return "instance-not-visible";
+    const entry = entries.get(instanceId);
+    if (entry === undefined || !entry.runtimeActive || !placedIds.has(instanceId)) {
+      return "instance-not-visible";
+    }
+    let state: string | undefined;
+    try {
+      state = runtime.getState(instanceId)?.state;
+    } catch {
+      return "instance-not-found";
+    }
+    if (state === undefined) return "instance-not-found";
+    return state === "active" || state === "error" ? null : "unsupported-state";
+  }
+
+  function restartInstance(instanceId: string): boolean {
+    // The Runtime re-checks authoritatively; this layer only proves the
+    // instance is the one currently placed (never a hidden/removed one).
+    if (checkRestartInstance(instanceId) !== null) return false;
+    try {
+      return runtime.restartInstance(instanceId) === true;
+    } catch {
+      return false;
+    }
+  }
+
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    placedIds.clear();
     try {
       resizeObserver?.disconnect();
     } catch {
@@ -487,5 +534,13 @@ export function createWidgetPlacementLayer(
     }
   }
 
-  return { apply, resize, destroy, getDiagnosticsSnapshot, subscribeDiagnostics };
+  return {
+    apply,
+    resize,
+    destroy,
+    getDiagnosticsSnapshot,
+    subscribeDiagnostics,
+    checkRestartInstance,
+    restartInstance,
+  };
 }

@@ -163,6 +163,14 @@ export interface WidgetRuntime {
   upsert(input: WidgetRuntimeInstanceInput): void;
   /** Remove the instance by UUID; safe to call repeatedly. */
   remove(instanceId: string): void;
+  /**
+   * Manual targeted restart (MC-003H4): started a fresh generation for an
+   * existing `active` (any health) or `error` (any remaining budget)
+   * record, free of charge and with the automatic-recovery budget reset.
+   * Returns true only when the new load actually started; every other
+   * state — and any refusal before the start — changes nothing.
+   */
+  restartInstance(instanceId: string): boolean;
   /** Current in-memory state, or `undefined` when not shown. */
   getState(instanceId: string): WidgetRuntimeInstanceState | undefined;
   /**
@@ -957,13 +965,14 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     syncDiagnostic(record);
   }
 
-  function startLoad(record: InstanceRecord): void {
+  /** Starts loading a prepared generation; false when no load began. */
+  function startLoad(record: InstanceRecord): boolean {
     const effective = record.effective;
-    if (effective === undefined) return;
+    if (effective === undefined) return false;
     const loader = getLoader(effective.type);
     if (loader === undefined) {
       markUnavailable(record, CODE_LOADER_UNAVAILABLE, effective);
-      return;
+      return false;
     }
     const generation = record.generation;
     record.state = "loading";
@@ -1003,15 +1012,16 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       },
     );
     syncDiagnostic(record);
+    return true;
   }
 
-  function startFresh(record: InstanceRecord, effective: EffectiveInput): void {
-    if (!teardownGeneration(record)) return;
+  function startFresh(record: InstanceRecord, effective: EffectiveInput): boolean {
+    if (!teardownGeneration(record)) return false;
     record.effective = effective;
     record.failedEffective = undefined;
     record.code = undefined;
     record.health = "ok";
-    startLoad(record);
+    return startLoad(record);
   }
 
   function upsertInstance(input: WidgetRuntimeInstanceInput, instanceId: string): void {
@@ -1235,6 +1245,38 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     }
   }
 
+  function restartInstance(instanceId: string): boolean {
+    if (destroyed) return false;
+    const record = records.get(instanceId);
+    if (record === undefined) return false;
+    // Every refusal above the start must leave generation, budget,
+    // diagnostics and recovery timers exactly as they were.
+    if (record.state !== "active" && record.state !== "error") return false;
+    const input = record.state === "active" ? record.effective : record.failedEffective;
+    if (input === undefined) return false;
+
+    // Manual restart is free and restores the full automatic budget:
+    // cancel the pending H1 wait (its callback is invalidated with the
+    // token), spend nothing, and restart stability accounting from the
+    // new generation rather than crediting the old run in teardown.
+    cancelRecovery(record);
+    record.autoAttemptsUsed = 0;
+    record.activeSince = undefined;
+    record.budgetType = input.type;
+    record.budgetSettings = input.settings;
+
+    let started = false;
+    try {
+      started = startFresh(record, input);
+    } catch {
+      started = false;
+    }
+    // A destroy/abort callback may have removed or replaced this record
+    // during teardown; startFresh already refused to resurrect it then.
+    if (records.get(instanceId) === record && !destroyed) syncDiagnostic(record);
+    return started;
+  }
+
   function getState(instanceId: string): WidgetRuntimeInstanceState | undefined {
     const record = records.get(instanceId);
     if (record === undefined) return undefined;
@@ -1282,5 +1324,13 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     records.clear();
   }
 
-  return { upsert, remove, getState, getDiagnosticsSnapshot, subscribeDiagnostics, destroy };
+  return {
+    upsert,
+    remove,
+    restartInstance,
+    getState,
+    getDiagnosticsSnapshot,
+    subscribeDiagnostics,
+    destroy,
+  };
 }

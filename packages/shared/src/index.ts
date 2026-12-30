@@ -5,6 +5,12 @@ import type {
   DisplayDiagnosticsResyncMessage,
   DisplayDiagnosticsSnapshotMessage,
 } from "./displayDiagnostics.js";
+import type {
+  DisplayRestartConfirmMessage,
+  DisplayRestartDecisionMessage,
+  DisplayRestartOfferMessage,
+  DisplayRestartResultMessage,
+} from "./displayRestart.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -82,6 +88,10 @@ export const SOCKET_EVENTS = {
   displayDiagnosticsChanged: "display:diagnostics:changed",
   displayDiagnosticsHeartbeat: "display:diagnostics:heartbeat",
   displayDiagnosticsResync: "display:diagnostics:resync",
+  displayRestartOffer: "display:restart:offer",
+  displayRestartConfirm: "display:restart:confirm",
+  displayRestartDecision: "display:restart:decision",
+  displayRestartResult: "display:restart:result",
 } as const;
 
 export interface ScreenTestRequestPayload {
@@ -99,12 +109,16 @@ export interface ClientToServerEvents {
   [SOCKET_EVENTS.displayDiagnosticsHeartbeat]: (
     payload: DisplayDiagnosticsHeartbeatMessage,
   ) => void;
+  [SOCKET_EVENTS.displayRestartConfirm]: (payload: DisplayRestartConfirmMessage) => void;
+  [SOCKET_EVENTS.displayRestartResult]: (payload: DisplayRestartResultMessage) => void;
 }
 
 export interface ServerToClientEvents {
   [SOCKET_EVENTS.screenTest]: (payload: ScreenTestPayload) => void;
   [SOCKET_EVENTS.displayState]: (payload: DisplayState) => void;
   [SOCKET_EVENTS.displayDiagnosticsResync]: (payload: DisplayDiagnosticsResyncMessage) => void;
+  [SOCKET_EVENTS.displayRestartOffer]: (payload: DisplayRestartOfferMessage) => void;
+  [SOCKET_EVENTS.displayRestartDecision]: (payload: DisplayRestartDecisionMessage) => void;
 }
 
 export interface SocketData {
@@ -113,6 +127,7 @@ export interface SocketData {
 
 export * from "./configuration.js";
 export * from "./displayDiagnostics.js";
+export * from "./displayRestart.js";
 export * from "./displayState.js";
 export * from "./widgets/diagnostics.js";
 export * from "./widgets/manifest.js";

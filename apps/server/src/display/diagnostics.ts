@@ -58,6 +58,23 @@ export type DisplayDiagnosticsNotification =
 
 export type DisplayDiagnosticsListener = (notification: DisplayDiagnosticsNotification) => void;
 
+/**
+ * Narrow internal read for a targeted restart (MC-003H4, H-D12/D13): the
+ * pair last actually sent to this connection (with `noteSentFailed`
+ * rollbacks already applied), its status, the H3 diagnostics status for
+ * that pair, the visible page's type for one instance and its current
+ * diagnostics record, if any. Frozen copies only — never sockets or the
+ * mutable collections behind them.
+ */
+export interface DisplayRestartTargetSnapshot {
+  readonly destroyed: boolean;
+  readonly pair: { readonly streamId: string; readonly displaySequence: number } | undefined;
+  readonly pairStatus: "ready" | "recovery" | undefined;
+  readonly status: DisplayDiagnosticsStatus;
+  readonly visibleType: string | undefined;
+  readonly record: DisplayWidgetDiagnostic | undefined;
+}
+
 export interface DisplayDiagnosticsConnection {
   readonly key: string;
   /** Install the pair just sent to this socket (idempotent for the same pair). */
@@ -67,6 +84,8 @@ export interface DisplayDiagnosticsConnection {
   handleSnapshot(...args: unknown[]): void;
   handleChanged(...args: unknown[]): void;
   handleHeartbeat(...args: unknown[]): void;
+  /** Internal restart-target read for one instance (MC-003H4); see the snapshot type. */
+  readRestartTarget(instanceId: string): DisplayRestartTargetSnapshot;
   /** Idempotent: cancel timers and remove the connection from the store. */
   destroy(): void;
 }
@@ -77,6 +96,11 @@ export interface DisplayDiagnosticsStore {
     canParticipate: () => boolean;
   }): DisplayDiagnosticsConnection;
   getSnapshot(): DisplayDiagnosticsSnapshot;
+  /** Restart-target read by connection key (MC-003H4); undefined when unknown. */
+  getRestartTarget(
+    connectionKey: string,
+    instanceId: string,
+  ): DisplayRestartTargetSnapshot | undefined;
   subscribe(listener: DisplayDiagnosticsListener): () => void;
   destroy(): void;
 }
@@ -292,6 +316,26 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
     }
     // Equal: extends validity only in ready; never restores it alone.
     if (this.#status === "ready") this.#schedule("validity", DIAGNOSTICS_VALIDITY_MS);
+  }
+
+  readRestartTarget(instanceId: string): DisplayRestartTargetSnapshot {
+    const id = typeof instanceId === "string" ? instanceId.toLowerCase() : "";
+    const record = this.#widgets.get(id);
+    return Object.freeze({
+      destroyed: this.#destroyed,
+      pair:
+        this.#pair === undefined
+          ? undefined
+          : Object.freeze({
+              streamId: this.#pair.streamId,
+              displaySequence: this.#pair.displaySequence,
+            }),
+      pairStatus: this.#pairStatus,
+      status: this.#status,
+      visibleType: this.#authority.get(id),
+      record:
+        record === undefined ? undefined : Object.freeze(cloneDisplayWidgetDiagnostic(record)),
+    });
   }
 
   destroy(): void {
@@ -577,6 +621,14 @@ class StoreImpl implements DisplayDiagnosticsStore {
         [...this.#connections.values()].map((connection) => connection.snapshot()),
       ),
     });
+  }
+
+  getRestartTarget(
+    connectionKey: string,
+    instanceId: string,
+  ): DisplayRestartTargetSnapshot | undefined {
+    const connection = this.#connections.get(connectionKey);
+    return connection?.readRestartTarget(instanceId);
   }
 
   subscribe(listener: DisplayDiagnosticsListener): () => void {
