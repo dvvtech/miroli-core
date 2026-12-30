@@ -60,6 +60,7 @@ export function mountDisplay(
   let destroyed = false;
   let hasShownPage = false;
   let screenTestTimer: unknown;
+  let screenTestGeneration = 0;
 
   const appRoot = doc.createElement("div");
   appRoot.className = "display-app";
@@ -122,11 +123,13 @@ export function mountDisplay(
     },
     onScreenTest: () => {
       if (destroyed) return;
+      const generation = ++screenTestGeneration;
       screenTest.hidden = false;
       if (screenTestTimer !== undefined) clearTimeoutFn(screenTestTimer);
       screenTestTimer = setTimeoutFn(() => {
+        if (destroyed || generation !== screenTestGeneration) return;
         screenTestTimer = undefined;
-        if (!destroyed) screenTest.hidden = true;
+        screenTest.hidden = true;
       }, SCREEN_TEST_VISIBLE_MS);
     },
   });

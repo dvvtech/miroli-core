@@ -806,6 +806,34 @@ describe("placement isolation (MC-003E-R1)", () => {
     s.layer.destroy();
   });
 
+  it("finishes releasing every old UUID when abort re-enters the new page", async () => {
+    const a = widget(),
+      b = widget();
+    const s = setup();
+    const showB = (color: string) =>
+      s.layer.apply({
+        page: { ...page([b], color), id: "page-2" },
+        locale: "ru-RU",
+        timeZone: "Europe/Moscow",
+        rotation: 0,
+        size: { width: 1920, height: 1080 },
+      });
+    applyPage(s.layer, [a, b]);
+    await flush();
+    const first = s.rec.contexts.find((c) => c.instanceId === a.id)!;
+    const second = s.rec.contexts.find((c) => c.instanceId === b.id)!;
+    const oldHost = s.runtimeHostOf(b.id);
+    first.signal.addEventListener("abort", () => showB("#445566"));
+    showB("#123456");
+    await flush();
+    expect(second.signal.aborted).toBe(true);
+    expect(s.rec.destroys).toBe(2);
+    expect(s.rec.contexts).toHaveLength(3);
+    expect(s.runtimeHostOf(b.id)).not.toBe(oldHost);
+    expect(s.canvas().style.backgroundColor).toBe("rgb(68, 85, 102)");
+    s.layer.destroy();
+  });
+
   it("keeps the most recent page applied synchronously during teardown", async () => {
     const a = widget(),
       b = widget(),

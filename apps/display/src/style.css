@@ -74,15 +74,27 @@ body {
 
 .display-screen-test {
   position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  z-index: 1;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: max-content;
+  max-width: 100%;
   margin: 0;
+  padding: 0.4em 0.8em;
+  border-radius: 0.35em;
+  background: #111;
+  color: #fff;
+  text-align: center;
   font-size: clamp(1.25rem, 4vw, 2.25rem);
   pointer-events: none;
 }
 
 .display-screen-test[hidden] {
   display: none;
+}
+
+/* Only the temporary prompt covers the splash. The working page keeps running. */
+.display-app:has(> .display-screen-test:not([hidden])) > .display-splash {
+  visibility: hidden;
 }

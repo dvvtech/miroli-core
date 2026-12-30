@@ -207,6 +207,10 @@ interface Rig {
   otherRec: Recorded;
   app: MountedDisplay;
   screenTestTimers: Map<number, () => void>;
+  resolveDeferred(value: {
+    definition: WidgetDefinition<{ label: string }>;
+    css: string | undefined;
+  }): void;
   runScreenTestTimers(): void;
   pageEl(): HTMLElement;
   setSize(width: number, height: number): void;
@@ -330,14 +334,8 @@ function makeRig(options: { realClock?: boolean; deferredLoader?: boolean } = {}
     },
     canvasEl: () => pageEl().lastElementChild?.firstElementChild as HTMLElement,
     outer: (id) => root.querySelector<HTMLElement>(`[data-instance-id="${id}"]`) ?? undefined,
-    // Exposed for the deferred-loader tests through closure below.
-    ...{
-      resolveDeferred: (v: {
-        definition: WidgetDefinition<{ label: string }>;
-        css: string | undefined;
-      }) => resolveDeferred?.(v),
-    },
-  } as Rig & { resolveDeferred: (v: never) => void } as unknown as Rig;
+    resolveDeferred: (value) => resolveDeferred?.(value),
+  };
 }
 
 let rig: Rig | undefined;
@@ -644,16 +642,30 @@ describe("working page (G5) — control sequence", () => {
     expect(rig.outer(W_CLOCK)).toBeDefined();
   });
 
+  it("mounts only the final A when a shared loader resolves after A → B → A", async () => {
+    rig = makeRig({ deferredLoader: true });
+    const socket = rig.sockets[0]!;
+    socket.serverConnect();
+    socket.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    rig.harness.runFrames();
+    await flush();
+    const oldHost = rig.outer(W_CLOCK);
+    socket.send(ready(STREAM_S, 2, PAGE_B, []));
+    rig.harness.runFrames();
+    socket.send(ready(STREAM_S, 3, PAGE_A, [displayWidget({ settings: { label: "Latest" } })]));
+    rig.harness.runFrames();
+    await flush();
+    expect(oldHost?.isConnected).toBe(false);
+    rig.resolveDeferred({ definition: recordingDefinition(rig.rec), css: undefined });
+    await flush();
+    expect(rig.rec.contexts).toHaveLength(1);
+    expect(rig.rec.contexts[0]?.container.textContent).toBe("Latest");
+    expect(rig.root.querySelectorAll("[data-instance-id]")).toHaveLength(1);
+  });
+
   it("late loader settlement after A→B and after destroy mounts nothing", async () => {
     rig = makeRig({ deferredLoader: true });
-    const resolveDeferred = (
-      rig as unknown as {
-        resolveDeferred: (v: {
-          definition: WidgetDefinition<{ label: string }>;
-          css: string | undefined;
-        }) => void;
-      }
-    ).resolveDeferred;
+    const resolveDeferred = rig.resolveDeferred;
     rig.sockets[0]!.serverConnect();
     rig.sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
     rig.harness.runFrames();
@@ -681,14 +693,7 @@ describe("working page (G5) — control sequence", () => {
 
     // Destroy while a load is pending in a second rig: late settle is inert.
     const rig2 = makeRig({ deferredLoader: true });
-    const resolve2 = (
-      rig2 as unknown as {
-        resolveDeferred: (v: {
-          definition: WidgetDefinition<{ label: string }>;
-          css: string | undefined;
-        }) => void;
-      }
-    ).resolveDeferred;
+    const resolve2 = rig2.resolveDeferred;
     rig2.sockets[0]!.serverConnect();
     rig2.sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
     rig2.harness.runFrames();
@@ -731,8 +736,30 @@ describe("working page (G5) — control sequence", () => {
     expect(host).toBeDefined();
     await vi.waitFor(() => {
       const shadow = host.firstElementChild?.shadowRoot;
-      expect(shadow?.textContent ?? "").toMatch(/\d/);
+      expect(shadow?.querySelector(".clock-second")?.textContent).toMatch(/^\d{2}$/);
     });
+  });
+
+  it("keeps the last screen test active across a page change and an expired callback", async () => {
+    rig = makeRig();
+    const socket = rig.sockets[0]!;
+    socket.serverConnect();
+    socket.sendScreenTest();
+    const expired = [...rig.screenTestTimers.values()][0]!;
+    socket.sendScreenTest();
+    expect(rig.screenTestTimers.size).toBe(1);
+    socket.send(ready(STREAM_S, 1, PAGE_B, []));
+    rig.harness.runFrames();
+    await flush();
+    const overlay = rig.root.querySelector<HTMLElement>(".display-screen-test")!;
+    expired();
+    expect(overlay.hidden).toBe(false);
+    rig.runScreenTestTimers();
+    expect(overlay.hidden).toBe(true);
+    expect(rig.root.querySelector<HTMLElement>(".display-splash")!.hidden).toBe(true);
+    socket.sendScreenTest();
+    rig.app.destroy();
+    expect(rig.screenTestTimers.size).toBe(0);
   });
 
   it("suppresses the context menu in the work area", async () => {

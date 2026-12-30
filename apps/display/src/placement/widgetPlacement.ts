@@ -259,12 +259,15 @@ export function createWidgetPlacementLayer(
     // host or timer is carried across pages. The same layer (and its
     // ResizeObserver) is kept; only the entries change.
     if (input.page.id !== appliedPageId) {
-      appliedPageId = input.page.id;
+      // An abort handler can queue a newer snapshot of the destination.
+      // Finish the old page before its remaining UUIDs can be reconciled.
       for (const entry of [...entries.values()]) {
         entries.delete(entry.id);
         releaseEntry(entry);
-        if (destroyed || pending) return;
+        if (destroyed) return;
       }
+      appliedPageId = input.page.id;
+      if (pending) return;
     }
     canvas.style.width = px(geometry.logicalWidth);
     canvas.style.height = px(geometry.logicalHeight);
