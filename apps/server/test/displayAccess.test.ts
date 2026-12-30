@@ -1,5 +1,6 @@
 import type { DisplayState } from "@miroli/shared";
 import { describe, expect, it, vi } from "vitest";
+import { matchesSocketSession } from "../src/display/access.js";
 import { parseDevDisplayIps } from "../src/config.js";
 import {
   attachDisplayDelivery,
@@ -16,6 +17,7 @@ const BACKEND_PORT = 49152;
 function facts(overrides: Partial<SocketTransportFacts> = {}): SocketTransportFacts {
   return {
     remoteAddress: "127.0.0.1",
+    localAddress: "127.0.0.1",
     host: `127.0.0.1:${BACKEND_PORT}`,
     origin: undefined,
     backendPort: BACKEND_PORT,
@@ -49,6 +51,9 @@ describe("normalizeIpAddress", () => {
     "127.0.0",
     "::ffff:999.1.1.1",
     "1.2.3.4.5",
+    "::::",
+    "1::2::3",
+    "99999:1",
   ])("rejects %j", (input) => {
     expect(normalizeIpAddress(input)).toBeUndefined();
   });
@@ -182,12 +187,46 @@ describe("evaluateSocketTransport", () => {
 
   describe("development display IPs", () => {
     const lan = "192.168.1.50";
+    const mirror = "192.168.1.10";
+    const direct = {
+      remoteAddress: lan,
+      localAddress: mirror,
+      host: `${mirror}:${BACKEND_PORT}`,
+      origin: `http://${mirror}:${BACKEND_PORT}`,
+      devDisplayIps: [lan],
+    };
+
+    it("validates the mirror address separately from the listed client", () => {
+      expect(evaluateSocketTransport(facts(direct))).toEqual({
+        allowed: true,
+        displayEligible: true,
+      });
+      const clientHost = `${lan}:${BACKEND_PORT}`;
+      for (const change of [
+        { host: clientHost, origin: `http://${clientHost}` },
+        { host: `localhost:${BACKEND_PORT}`, origin: `http://localhost:${BACKEND_PORT}` },
+        { origin: undefined },
+        { localAddress: undefined },
+      ]) {
+        expect(evaluateSocketTransport(facts({ ...direct, ...change })).allowed).toBe(false);
+      }
+    });
+
+    it("matches the destination on a dual-stack development listener", () => {
+      expect(
+        evaluateSocketTransport(
+          facts({ ...direct, localAddress: `::ffff:${mirror}`, remoteAddress: `::ffff:${lan}` }),
+        ).allowed,
+      ).toBe(true);
+    });
 
     it("admits an exact listed IP on a direct backend connection", () => {
       expect(
         evaluateSocketTransport(
           facts({
             remoteAddress: lan,
+            localAddress: lan,
+            origin: `http://${lan}:${BACKEND_PORT}`,
             host: `${lan}:${BACKEND_PORT}`,
             devDisplayIps: [lan],
           }),
@@ -200,6 +239,8 @@ describe("evaluateSocketTransport", () => {
         evaluateSocketTransport(
           facts({
             remoteAddress: lan,
+            localAddress: lan,
+            origin: `http://${lan}:${BACKEND_PORT}`,
             host: `${lan}:${BACKEND_PORT}`,
             devDisplayIps: [`::ffff:${lan}`],
           }),
@@ -241,6 +282,37 @@ describe("evaluateSocketTransport", () => {
   });
 });
 
+describe("transport continuity", () => {
+  it("binds subsequent polling and upgrade requests to the original endpoint pair", () => {
+    const opening = facts();
+    const upgrade = facts({
+      origin: `http://127.0.0.1:${BACKEND_PORT}`,
+      remoteAddress: "::ffff:127.0.0.1",
+    });
+    expect(matchesSocketSession(opening, upgrade)).toBe(true);
+    for (const changed of [
+      facts({ host: "127.0.0.1:5173" }),
+      facts({ host: "127.0.0.1:5174" }),
+      facts({ remoteAddress: "127.0.0.2" }),
+      facts({ localAddress: "127.0.0.2" }),
+    ]) {
+      expect(evaluateSocketTransport(changed).allowed).toBe(true);
+      expect(matchesSocketSession(opening, changed)).toBe(false);
+    }
+  });
+
+  it("rejects malformed hosts and origins including the default port case", () => {
+    for (const host of ["[localhost]", "[127.0.0.1]", "localhost:", "::1"]) {
+      expect(evaluateSocketTransport(facts({ backendPort: 80, host })).allowed).toBe(false);
+      expect(
+        evaluateSocketTransport(
+          facts({ backendPort: 80, host: "localhost", origin: "http://" + host }),
+        ).allowed,
+      ).toBe(false);
+    }
+  });
+});
+
 describe("resolveClientKind", () => {
   it("accepts exactly one known kind", () => {
     expect(resolveClientKind("display", "/socket.io/?kind=display&EIO=4")).toBe("display");
@@ -254,6 +326,8 @@ describe("resolveClientKind", () => {
   });
 
   it.each([
+    ["mixed scalar and array", "display", "/socket.io/?kind=display&kind[]=display"],
+    ["missing in the raw URL", "display", "/socket.io/?EIO=4"],
     ["duplicate same value", "display", "/socket.io/?kind=display&kind=display"],
     ["duplicate mixed values", "control-panel", "/socket.io/?kind=display&kind=control-panel"],
     ["array query value", ["display", "display"], "/socket.io/?kind=display&kind=display"],

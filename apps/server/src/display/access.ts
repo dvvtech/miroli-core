@@ -16,6 +16,7 @@
  * that list is ignored, and `HOST=0.0.0.0` alone grants nothing.
  */
 
+import { isIP } from "node:net";
 import { isClientKind, type ClientKind } from "@miroli/shared";
 
 /** Vite dev/preview ports from the workspace configs (5173 panel, 5174 display). */
@@ -26,6 +27,8 @@ const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(["127.0.0.1", "localhost
 
 export interface SocketTransportFacts {
   remoteAddress: unknown;
+  /** Destination interface of this connection, not the client or wildcard bind address. */
+  localAddress: unknown;
   host: unknown;
   origin: unknown;
   /** Actual listening port of this backend; undefined before listen/after close. */
@@ -42,43 +45,26 @@ export type SocketTransportDecision =
       reason: "remote-address" | "host" | "origin" | "port";
     };
 
-function isValidIpv4(value: string): boolean {
-  const parts = value.split(".");
-  if (parts.length !== 4) return false;
-  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
-}
-
-/**
- * Normalizes a socket remote address: trims/lowercases, unwraps
- * IPv4-mapped IPv6 (`::ffff:a.b.c.d` and `::ffff:xxxx:xxxx`) and maps the
- * long `::1` spelling to `::1`. Returns undefined for anything else.
- */
+/** Validate before canonicalizing. A scoped address is not a bare IP literal. */
 export function normalizeIpAddress(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
-  const ip = value.trim().toLowerCase();
-  if (ip === "") return undefined;
-  if (ip.startsWith("::ffff:")) {
-    const rest = ip.slice("::ffff:".length);
-    if (isValidIpv4(rest)) return rest;
-    const hex = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(rest);
-    if (hex?.[1] !== undefined && hex[2] !== undefined) {
-      const hi = Number.parseInt(hex[1], 16);
-      const lo = Number.parseInt(hex[2], 16);
-      return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
-    }
-    return undefined;
-  }
-  if (ip === "0:0:0:0:0:0:0:1") return "::1";
-  if (isValidIpv4(ip)) return ip;
-  // IPv6 literal: hex groups, colons and optionally one `::` compression.
-  if (/^[0-9a-f:]+$/.test(ip) && ip.includes(":")) return ip;
-  return undefined;
+  const ip = value.trim();
+  if (ip.includes("%")) return undefined;
+  const family = isIP(ip);
+  if (family === 4) return ip;
+  if (family !== 6) return undefined;
+  const canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1);
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical);
+  if (!mapped?.[1] || !mapped[2]) return canonical;
+  const hi = Number.parseInt(mapped[1], 16);
+  const lo = Number.parseInt(mapped[2], 16);
+  return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
 }
 
 /** True for 127.0.0.0/8 and ::1 (input is expected to be normalized). */
 export function isLoopbackIp(normalizedIp: string): boolean {
   if (normalizedIp === "::1") return true;
-  if (!isValidIpv4(normalizedIp)) return false;
+  if (isIP(normalizedIp) !== 4) return false;
   return normalizedIp.split(".", 1)[0] === "127";
 }
 
@@ -87,52 +73,18 @@ interface Authority {
   port: number;
 }
 
-function parsePort(text: string | undefined): number | undefined {
-  if (text === undefined || text === "") return 80;
-  if (!/^\d+$/.test(text)) return undefined;
-  const port = Number(text);
-  return port >= 1 && port <= 65535 ? port : undefined;
-}
-
-function isValidHostname(name: string): boolean {
-  if (name === "localhost") return true;
-  if (isValidIpv4(name)) return true;
-  return name.includes(":") && /^[0-9a-f:]+$/.test(name);
-}
-
-/**
- * Parses a single Host authority (`name`, `name:port`, `[v6]`, `[v6]:port`).
- * A missing port means the HTTP default port 80. Anything with whitespace,
- * separators, userinfo or multiple values is rejected.
- */
+/** Only localhost, canonical IPv4 or bracketed IPv6 with an optional HTTP port. */
 export function parseHostAuthority(value: unknown): Authority | undefined {
-  if (typeof value !== "string") return undefined;
-  const text = value.trim();
-  if (text === "" || /[\s,/?#@\\]/.test(text)) return undefined;
-  let hostname: string;
-  let portText: string | undefined;
-  if (text.startsWith("[")) {
-    const close = text.indexOf("]");
-    if (close < 0) return undefined;
-    hostname = text.slice(1, close).toLowerCase();
-    const rest = text.slice(close + 1);
-    if (rest !== "") {
-      if (!rest.startsWith(":")) return undefined;
-      portText = rest.slice(1);
-    }
-  } else {
-    if (text.includes("[") || text.includes("]")) return undefined;
-    const colon = text.lastIndexOf(":");
-    if (colon >= 0 && !text.slice(0, colon).includes(":")) {
-      hostname = text.slice(0, colon).toLowerCase();
-      portText = text.slice(colon + 1);
-    } else {
-      hostname = text.toLowerCase();
-    }
-  }
-  if (!isValidHostname(hostname)) return undefined;
-  const port = parsePort(portText);
-  return port === undefined ? undefined : { hostname, port };
+  if (typeof value !== "string" || value.trim() !== value) return undefined;
+  const match = /^(?:\[([0-9a-f:.]+)\]|(localhost|[0-9.]+))(?::([0-9]+))?$/i.exec(value);
+  if (!match) return undefined;
+  const [, v6, name, rawPort] = match;
+  const port = rawPort === undefined ? 80 : Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
+  if (v6 !== undefined && isIP(v6) !== 6) return undefined;
+  const hostname =
+    name?.toLowerCase() === "localhost" ? "localhost" : normalizeIpAddress(v6 ?? name);
+  return hostname === undefined ? undefined : { hostname, port };
 }
 
 /**
@@ -141,8 +93,8 @@ export function parseHostAuthority(value: unknown): Authority | undefined {
  * rejected. A missing port means the HTTP default port 80.
  */
 export function parseOriginAuthority(value: unknown): Authority | undefined {
-  if (typeof value !== "string") return undefined;
-  const match = /^http:\/\/([^\s/?#@\\,]+)$/i.exec(value.trim());
+  if (typeof value !== "string" || value.trim() !== value) return undefined;
+  const match = /^http:\/\/([^\s/?#@\\,]+)$/i.exec(value);
   if (!match?.[1]) return undefined;
   return parseHostAuthority(match[1]);
 }
@@ -170,7 +122,14 @@ export function evaluateSocketTransport(facts: SocketTransportFacts): SocketTran
 
   const host = parseHostAuthority(facts.host);
   if (host === undefined) return deny("host");
-  if (!LOOPBACK_HOSTNAMES.has(host.hostname) && host.hostname !== remote) return deny("host");
+  if (loopback) {
+    if (!LOOPBACK_HOSTNAMES.has(host.hostname)) return deny("host");
+  } else {
+    // The allow-list names the client. Host and Origin name the mirror.
+    const local = normalizeIpAddress(facts.localAddress);
+    if (!local || isLoopbackIp(local) || host.hostname !== local) return deny("host");
+    if (facts.origin === undefined) return deny("origin");
+  }
 
   const backendPort = facts.backendPort;
   if (backendPort === undefined || backendPort < 1) return deny("port");
@@ -191,6 +150,27 @@ export function evaluateSocketTransport(facts: SocketTransportFacts): SocketTran
 }
 
 /**
+ * Each request must first pass evaluateSocketTransport. A polling GET may
+ * have no Origin even if the matching POST or WebSocket upgrade has one.
+ * Bind the stable peer and validated authority, not the transient TCP port.
+ */
+export function matchesSocketSession(
+  initial: SocketTransportFacts,
+  current: SocketTransportFacts,
+): boolean {
+  const first = parseHostAuthority(initial.host);
+  const next = parseHostAuthority(current.host);
+  return (
+    first !== undefined &&
+    next !== undefined &&
+    first.hostname === next.hostname &&
+    first.port === next.port &&
+    normalizeIpAddress(initial.remoteAddress) === normalizeIpAddress(current.remoteAddress) &&
+    normalizeIpAddress(initial.localAddress) === normalizeIpAddress(current.localAddress)
+  );
+}
+
+/**
  * Resolves the client role from the handshake query. The role counts only
  * when `kind` occurs exactly once in the raw request URL and parses to a
  * single known value; duplicates, arrays, mixed or unknown values yield
@@ -198,15 +178,15 @@ export function evaluateSocketTransport(facts: SocketTransportFacts): SocketTran
  */
 export function resolveClientKind(queryKind: unknown, rawUrl: unknown): ClientKind | undefined {
   if (Array.isArray(queryKind)) return undefined;
-  let rawValues: string[] = [];
-  if (typeof rawUrl === "string" && rawUrl !== "") {
-    try {
-      rawValues = new URL(rawUrl, "http://internal.invalid").searchParams.getAll("kind");
-    } catch {
-      return undefined;
-    }
+  if (rawUrl === undefined) return isClientKind(queryKind) ? queryKind : undefined;
+  if (typeof rawUrl !== "string" || !rawUrl) return undefined;
+  try {
+    const params = new URL(rawUrl, "http://internal.invalid").searchParams;
+    const values = params.getAll("kind");
+    for (const key of params.keys()) if (key.startsWith("kind[")) return undefined;
+    if (values.length !== 1 || values[0] !== queryKind) return undefined;
+    return isClientKind(queryKind) ? queryKind : undefined;
+  } catch {
+    return undefined;
   }
-  if (rawValues.length > 1) return undefined;
-  const candidate = rawValues.length === 1 ? rawValues[0] : queryKind;
-  return isClientKind(candidate) ? candidate : undefined;
 }

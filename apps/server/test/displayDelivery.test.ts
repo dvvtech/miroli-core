@@ -38,6 +38,7 @@ afterEach(async () => {
   apps = [];
   for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 function pageA(): PageConfiguration {
@@ -606,6 +607,10 @@ describe("transports and origins", () => {
       kind: "display",
       transports: ["polling", "websocket"],
     });
+    await waitFor(
+      () => upgraded.socket.io.engine.transport.name === "websocket",
+      "upgrade completed",
+    );
     for (const tracked of [polling, websocket, upgraded]) {
       await waitFor(() => tracked.states.length === 1, "initial snapshot per transport");
     }
@@ -642,6 +647,31 @@ describe("transports and origins", () => {
       expect(tracked.states).toEqual([]);
       expect(socket.connected).toBe(false);
     }
+  });
+
+  it("keeps polling after a WebSocket upgrade with a foreign Origin is denied", async () => {
+    const { address, built } = await startApp({ config: baseConfig() });
+    const socket = clientIo(address, {
+      autoConnect: false,
+      reconnection: false,
+      transports: ["polling", "websocket"],
+      query: { kind: "display" },
+      transportOptions: { websocket: { extraHeaders: { Origin: "https://other.invalid" } } },
+    });
+    clients.push(socket);
+    const tracked = track(socket);
+    let refused = false;
+    socket.io.on("open", () => {
+      socket.io.engine.once("upgradeError", () => {
+        refused = true;
+      });
+    });
+    socket.connect();
+    await waitFor(() => refused && tracked.states.length === 1, "upgrade rejected, polling active");
+    expect(socket.io.engine.transport.name).toBe("polling");
+    expect(built.displayStateService.selectPage(PAGE_B)).toBe("changed");
+    await waitFor(() => tracked.states.length === 2, "update after refused upgrade");
+    expect(sequences(tracked)).toEqual([1, 2]);
   });
 
   it("serves a direct IPv6 loopback display", async (ctx) => {
@@ -698,6 +728,34 @@ describe("development test network addresses", () => {
     return undefined;
   }
 
+  it("ignores an injected development allow-list in production", async (ctx) => {
+    const lan = externalIpv4();
+    if (!lan) return ctx.skip();
+    vi.stubEnv("NODE_ENV", "production");
+    const app = await buildApp({
+      logger: false,
+      dataDir: await tempDataDir(),
+      devDisplayIps: [lan],
+    });
+    apps.push(app);
+    const address = await app.app.listen({ host: "0.0.0.0", port: 0 });
+    const origin = `http://${lan}:${new URL(address).port}`;
+    const socket = clientIo(origin, {
+      autoConnect: false,
+      reconnection: false,
+      timeout: 4000,
+      transports: ["websocket"],
+      query: { kind: "display" },
+      extraHeaders: { Origin: origin },
+    });
+    clients.push(socket);
+    const tracked = track(socket);
+    socket.connect();
+    await waitFor(() => tracked.connectErrors.length > 0 || socket.connected, "production policy");
+    expect(socket.connected).toBe(false);
+    expect(tracked.states).toEqual([]);
+  });
+
   it("denies a non-loopback address by default and admits an exact dev-listed one", async (ctx) => {
     const lan = externalIpv4();
     if (!lan) return ctx.skip();
@@ -726,11 +784,17 @@ describe("development test network addresses", () => {
 
     const dirB = await tempDataDir();
     await writeFile(join(dirB, PRIMARY_FILE_NAME), JSON.stringify(baseConfig()));
-    const builtB = await buildApp({ logger: false, dataDir: dirB, devDisplayIps: [lan] });
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("MIROLI_DEV_DISPLAY_IPS", lan);
+    const builtB = await buildApp({ logger: false, dataDir: dirB });
     apps.push(builtB);
     const addressB = await builtB.app.listen({ host: "0.0.0.0", port: 0 });
     const portB = Number(new URL(addressB).port);
-    const admitted = await connectTracked(`http://${lan}:${portB}`, { kind: "display" });
+    const origin = `http://${lan}:${portB}`;
+    const admitted = await connectTracked(origin, {
+      kind: "display",
+      extraHeaders: { Origin: origin },
+    });
     await waitFor(() => admitted.states.length === 1, "dev-listed snapshot");
     assertValidStates(admitted);
   });

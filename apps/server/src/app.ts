@@ -10,7 +10,8 @@ import {
   type SocketData,
 } from "@miroli/shared";
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from "fastify";
-import { Server } from "socket.io";
+import { Server, type Socket } from "socket.io";
+import { matchesSocketSession, type SocketTransportFacts } from "./display/access.js";
 import packageJson from "../package.json" with { type: "json" };
 import {
   ConfigurationManager,
@@ -41,7 +42,7 @@ export interface BuildAppOptions {
   /** Data directory for the internally created manager (tests). */
   dataDir?: string;
   /**
-   * Exact extra display IPs for the development test network; defaults to
+   * Only in development: override the test display IPs. Defaults to
    * `parseDevDisplayIps()` (empty outside `NODE_ENV=development`).
    */
   devDisplayIps?: readonly string[];
@@ -207,11 +208,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // can connect. If wiring the transport below fails, its subscription
   // on the manager is released again.
   const displayStateService = createDisplayStateService(configurationManager);
-  const devDisplayIps: readonly string[] = options.devDisplayIps ?? parseDevDisplayIps();
+  const devDisplayIps =
+    process.env.NODE_ENV === "development"
+      ? [...(options.devDisplayIps ?? parseDevDisplayIps())]
+      : [];
   const getBackendPort = (): number | undefined => {
     const address = app.server.address();
     return address !== null && typeof address === "object" ? address.port : undefined;
   };
+  const sessions = new Map<string, SocketTransportFacts>();
+  const transportFacts = (request: IncomingMessage): SocketTransportFacts => ({
+    remoteAddress: request.socket.remoteAddress,
+    localAddress: request.socket.localAddress,
+    host: request.headers.host,
+    origin: request.headers.origin,
+    backendPort: getBackendPort(),
+    devDisplayIps,
+  });
   let deliveryClosing = false;
 
   let io: Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
@@ -219,6 +232,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(
       app.server,
     );
+
+    // Keep Engine.IO's own generator. Bind its result to the original request
+    // without accessing any private socket fields or logging session IDs.
+    const sessionIds = new WeakMap<IncomingMessage, string>();
+    const generateId = io.engine.generateId.bind(io.engine);
+    io.engine.generateId = async (request) => {
+      const id = await generateId(request);
+      sessionIds.set(request, id);
+      return id;
+    };
 
     // Per-request transport policy (D9): Engine.IO middleware runs for
     // every HTTP request — initial handshake, each polling request and
@@ -229,17 +252,34 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     io.engine.use(
       (request: IncomingMessage, _response: ServerResponse, next: (err?: unknown) => void) => {
         if (deliveryClosing) return next(new Error("socket transport is closing"));
-        const decision = evaluateSocketTransport({
-          remoteAddress: request.socket?.remoteAddress,
-          host: request.headers.host,
-          origin: request.headers.origin,
-          backendPort: getBackendPort(),
-          devDisplayIps,
-        });
-        if (!decision.allowed) return next(new Error("socket transport forbidden"));
+        const facts = transportFacts(request);
+        const deny = () => next(new Error("socket transport forbidden"));
+        if (!evaluateSocketTransport(facts).allowed) return deny();
+        // Node may collapse repeated Host headers in request.headers.
+        const headers = request.headersDistinct;
+        if (headers.host?.length !== 1 || (headers.origin?.length ?? 0) > 1) return deny();
+        let ids: string[];
+        try {
+          ids = new URL(request.url ?? "", "http://internal.invalid").searchParams.getAll("sid");
+        } catch {
+          return deny();
+        }
+        if (ids.length > 0) {
+          const first = ids.length === 1 && ids[0] ? sessions.get(ids[0]) : undefined;
+          if (!first || !matchesSocketSession(first, facts)) return deny();
+        }
         next();
       },
     );
+
+    // Bind before the first Socket.IO packet, not only after namespace connect.
+    io.engine.on("connection", (connection: Socket["conn"]) => {
+      if (deliveryClosing) return;
+      const id = sessionIds.get(connection.request);
+      if (!id) return;
+      sessions.set(id, transportFacts(connection.request));
+      connection.once("close", () => sessions.delete(id));
+    });
 
     io.on("connection", (socket) => {
       const kind = resolveClientKind(socket.handshake.query.kind, socket.request.url);
@@ -252,19 +292,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // sockets get no subscription at all.
       let cleanupDelivery: (() => void) | undefined;
       if (kind === "display") {
-        const facts = {
-          remoteAddress: socket.handshake.address ?? socket.request.socket?.remoteAddress,
-          host: socket.request.headers.host,
-          origin: socket.request.headers.origin,
-        } as const;
-        const canDeliver = (): boolean =>
-          !deliveryClosing &&
-          socket.connected &&
-          evaluateSocketTransport({
-            ...facts,
-            backendPort: getBackendPort(),
-            devDisplayIps,
-          }).displayEligible;
+        const id = sessionIds.get(socket.request);
+        const canDeliver = (): boolean => {
+          const facts = id ? sessions.get(id) : undefined;
+          return (
+            !deliveryClosing &&
+            socket.connected &&
+            facts !== undefined &&
+            evaluateSocketTransport({ ...facts, backendPort: getBackendPort() }).displayEligible
+          );
+        };
         if (canDeliver()) {
           cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver);
         }
@@ -312,6 +349,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // manager subscription and every per-socket listener exactly once,
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
+      sessions.clear();
       displayStateService.destroy();
       io.removeAllListeners("connection");
       // A user-triggered retry in flight is awaited, never abandoned.
