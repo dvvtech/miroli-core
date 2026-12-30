@@ -1,0 +1,620 @@
+/**
+ * Display synchronisation client (MC-003G4).
+ *
+ * Receives full `DisplayState` snapshots from the local Backend over a
+ * single Socket.IO connection, validates them with the shared G1 parser,
+ * coalesces ready snapshots to the latest one per animation frame, and
+ * after any loss of synchronisation reconnects on its own (single retry
+ * owner, bounded exponential backoff, unlimited attempts). The last page
+ * actually handed to the consumer is never cleared by this module;
+ * Placement integration is a later step (G5) and the service layer G6.
+ *
+ * The module has no import side effects: creating a client registers
+ * socket handlers but does not connect; `start()` begins the first
+ * attempt and `stop()` releases every owned handler and timer.
+ */
+
+import { io, type Socket } from "socket.io-client";
+import {
+  SOCKET_EVENTS,
+  parseDisplayState,
+  type ClientToServerEvents,
+  type DisplayReadyState,
+  type DisplayState,
+  type ScreenTestPayload,
+  type ServerToClientEvents,
+} from "@miroli/shared";
+
+export type DisplaySyncStatus =
+  "connecting" | "synchronizing" | "ready" | "disconnected" | "recovery";
+
+export interface DisplaySyncSnapshot {
+  status: DisplaySyncStatus;
+  running: boolean;
+  connected: boolean;
+  /** True once a ready page has actually been handed to the consumer. */
+  hasShownPage: boolean;
+  /** Last valid snapshot accepted on the current stream, if any. */
+  lastAcceptedState: DisplayState | undefined;
+  /** Last ready page actually delivered to the consumer, if any. */
+  lastShownReadyState: DisplayReadyState | undefined;
+  /** Status of the last confirmed (validly accepted) configuration state. */
+  confirmedStatus: DisplayState["status"] | undefined;
+  /** Revision of the last accepted ready snapshot, if any. */
+  lastConfirmedRevision: number | undefined;
+  /** Monotonic timestamp of the current start phase. */
+  startedAt: number | undefined;
+  /** Monotonic timestamp of the last successful synchronisation. */
+  lastSynchronizedAt: number | undefined;
+  /**
+   * Monotonic timestamp of when synchronisation was lost, kept across
+   * reconnect attempts until the next valid snapshot. Undefined while
+   * synchronised or before the first synchronisation (use `startedAt`).
+   */
+  syncLostAt: number | undefined;
+  /** Monotonic timestamp of the last page delivery to the consumer. */
+  lastShownAt: number | undefined;
+}
+
+export const DISPLAY_CONNECT_TIMEOUT_MS = 10_000;
+export const DISPLAY_SNAPSHOT_TIMEOUT_MS = 10_000;
+export const DISPLAY_RETRY_INITIAL_DELAY_MS = 1_000;
+export const DISPLAY_RETRY_MAX_DELAY_MS = 5_000;
+
+/** Minimal socket surface the client needs; satisfied by socket.io-client. */
+export interface DisplaySyncSocketLike {
+  on(event: string, listener: (...args: unknown[]) => void): void;
+  off(event: string, listener: (...args: unknown[]) => void): void;
+  emit(event: string, payload?: unknown): void;
+  connect(): void;
+  disconnect(): void;
+  readonly connected: boolean;
+}
+
+export interface DisplaySyncSocketOptions {
+  url: string | undefined;
+  path: string;
+  query: { kind: "display" };
+  transports: string[];
+  autoConnect: false;
+  reconnection: false;
+}
+
+export interface DisplaySyncEnvironment {
+  now?: () => number;
+  setTimeout?: (callback: () => void, delayMs: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+  requestFrame?: (callback: () => void) => unknown;
+  cancelFrame?: (handle: unknown) => void;
+  isHidden?: () => boolean;
+  onVisibilityChange?: (callback: () => void) => () => void;
+}
+
+export interface DisplaySyncClientOptions {
+  /** Backend origin; defaults to the current page origin. Used only to choose the target — admission is the server's decision. */
+  url?: string;
+  createSocket?: (options: DisplaySyncSocketOptions) => DisplaySyncSocketLike;
+  environment?: DisplaySyncEnvironment;
+  /** Called with a fresh copy of each ready page actually delivered. */
+  onPage?: (page: DisplayReadyState) => void;
+  /** Called immediately whenever the synchronisation snapshot changes. */
+  onStateChange?: (snapshot: DisplaySyncSnapshot) => void;
+  /** Called for each `screen:test` event on the live connection. */
+  onScreenTest?: (payload: ScreenTestPayload) => void;
+}
+
+export interface DisplaySyncClient {
+  start(): void;
+  stop(): void;
+  close(): void;
+  getSnapshot(): DisplaySyncSnapshot;
+  subscribe(listener: (snapshot: DisplaySyncSnapshot) => void): () => void;
+  /**
+   * Sends `screen:test-request` over the current connection (including
+   * in `recovery`). Returns false without queueing when not connected.
+   */
+  requestScreenTest(requestedAt?: number): boolean;
+}
+
+type Listener = (snapshot: DisplaySyncSnapshot) => void;
+type SocketHandler = (...args: unknown[]) => void;
+
+interface GlobalLike {
+  location?: { origin?: string; hostname?: string };
+  document?: {
+    hidden?: boolean;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+  performance?: { now?: () => number };
+  requestAnimationFrame?: (callback: () => void) => unknown;
+  cancelAnimationFrame?: (handle: unknown) => void;
+  setTimeout?: (callback: () => void, delayMs: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+  Date?: typeof Date;
+}
+
+const globalLike = globalThis as unknown as GlobalLike;
+
+function cloneState<T>(value: T): T {
+  // Display states are validated plain JSON, so a JSON round-trip is a
+  // complete defensive copy that never shares references with callers.
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
+  const parts = host.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+}
+
+/**
+ * Transport choice by target host (the server still decides admission):
+ * loopback targets (including the Vite Display proxy) start with polling
+ * and upgrade to WebSocket; a direct network address starts with
+ * WebSocket, whose same-origin handshake always carries an Origin.
+ */
+export function selectTransportsForHostname(hostname: string): string[] {
+  return isLoopbackHostname(hostname) ? ["polling", "websocket"] : ["websocket"];
+}
+
+function hostnameOf(url: string | undefined): string {
+  const target = url ?? globalLike.location?.origin;
+  if (target !== undefined) {
+    try {
+      return new URL(target).hostname;
+    } catch {
+      /* fall through to the page hostname */
+    }
+  }
+  return globalLike.location?.hostname ?? "localhost";
+}
+
+function defaultCreateSocket(options: DisplaySyncSocketOptions): DisplaySyncSocketLike {
+  const socket: Socket<ServerToClientEvents, ClientToServerEvents> = io(options.url, {
+    path: options.path,
+    query: options.query,
+    transports: options.transports,
+    autoConnect: false,
+    reconnection: false,
+  });
+  return socket as unknown as DisplaySyncSocketLike;
+}
+
+class DisplaySyncClientImpl implements DisplaySyncClient {
+  readonly #socket: DisplaySyncSocketLike;
+  readonly #env: Required<DisplaySyncEnvironment>;
+  readonly #onPage: DisplaySyncClientOptions["onPage"];
+  readonly #onStateChange: DisplaySyncClientOptions["onStateChange"];
+  readonly #onScreenTest: DisplaySyncClientOptions["onScreenTest"];
+  readonly #listeners = new Set<Listener>();
+
+  #status: DisplaySyncStatus = "disconnected";
+  #running = false;
+  #handlersRegistered = false;
+  #visibilityUnsubscribe: (() => void) | undefined;
+  #generation = 0;
+  #attemptActive = false;
+  #transportConnected = false;
+  #established = false;
+  #currentStreamId: string | undefined;
+  #lastAcceptedSequence = 0;
+  #lastAcceptedState: DisplayState | undefined;
+  #lastShownReadyState: DisplayReadyState | undefined;
+  #pendingReady: DisplayReadyState | undefined;
+  #confirmedStatus: DisplayState["status"] | undefined;
+  #lastConfirmedRevision: number | undefined;
+  #startedAt: number | undefined;
+  #lastSynchronizedAt: number | undefined;
+  #syncLostAt: number | undefined;
+  #lastShownAt: number | undefined;
+  #failures = 0;
+  #connectTimer: unknown;
+  #snapshotTimer: unknown;
+  #retryTimer: unknown;
+  #frameHandle: unknown;
+  #frameScheduled = false;
+  #frameToken = 0;
+
+  readonly #handleConnect: SocketHandler = () => {
+    if (!this.#running || !this.#attemptActive || this.#transportConnected) return;
+    this.#transportConnected = true;
+    this.#clearConnectTimer();
+    this.#setStatus("synchronizing");
+    if (!this.#running || !this.#transportConnected) return;
+    const generation = this.#generation;
+    this.#snapshotTimer = this.#env.setTimeout(() => {
+      this.#snapshotTimer = undefined;
+      if (generation !== this.#generation || !this.#established) this.#failAttempt(generation);
+    }, DISPLAY_SNAPSHOT_TIMEOUT_MS);
+  };
+
+  readonly #handleDisconnect: SocketHandler = () => {
+    if (!this.#running || !this.#attemptActive) return;
+    this.#failAttempt(this.#generation);
+  };
+
+  readonly #handleConnectError: SocketHandler = () => {
+    if (!this.#running || !this.#attemptActive || this.#transportConnected) return;
+    this.#failAttempt(this.#generation);
+  };
+
+  readonly #handleDisplayState: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    if (args.length !== 1) return;
+    const parsed = parseDisplayState(args[0]);
+    if (!parsed.success) return;
+    const value = parsed.value;
+
+    if (!this.#established) {
+      this.#established = true;
+      this.#currentStreamId = value.streamId;
+      this.#lastAcceptedSequence = value.sequence;
+      this.#clearSnapshotTimer();
+      this.#lastSynchronizedAt = this.#env.now();
+      this.#syncLostAt = undefined;
+      this.#failures = 0;
+      this.#accept(value);
+      return;
+    }
+
+    if (value.streamId !== this.#currentStreamId) {
+      // A valid but foreign stream inside this connection: never show it,
+      // resynchronise through a deferred reconnect instead.
+      this.#failAttempt(this.#generation);
+      return;
+    }
+    if (value.sequence <= this.#lastAcceptedSequence) return;
+    this.#lastAcceptedSequence = value.sequence;
+    this.#accept(value);
+  };
+
+  readonly #handleScreenTest: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    const payload = args[0];
+    if (typeof payload !== "object" || payload === null) return;
+    const requestedAt = (payload as { requestedAt?: unknown }).requestedAt;
+    if (typeof requestedAt !== "number" || !Number.isFinite(requestedAt)) return;
+    try {
+      this.#onScreenTest?.({ requestedAt });
+    } catch {
+      /* A consumer failure must not disturb synchronisation. */
+    }
+  };
+
+  readonly #handleVisibility = (): void => {
+    if (!this.#running || this.#env.isHidden() || this.#pendingReady === undefined) return;
+    this.#scheduleFrame();
+  };
+
+  constructor(options: DisplaySyncClientOptions) {
+    this.#onPage = options.onPage;
+    this.#onStateChange = options.onStateChange;
+    this.#onScreenTest = options.onScreenTest;
+    const url = options.url;
+    const socketOptions: DisplaySyncSocketOptions = {
+      url,
+      path: "/socket.io",
+      query: { kind: "display" },
+      transports: selectTransportsForHostname(hostnameOf(url)),
+      autoConnect: false,
+      reconnection: false,
+    };
+    this.#socket = (options.createSocket ?? defaultCreateSocket)(socketOptions);
+    this.#env = {
+      now: options.environment?.now ?? (() => globalLike.performance?.now?.() ?? Date.now()),
+      setTimeout:
+        options.environment?.setTimeout ??
+        ((callback, delayMs) => globalLike.setTimeout?.(callback, delayMs)),
+      clearTimeout:
+        options.environment?.clearTimeout ?? ((handle) => globalLike.clearTimeout?.(handle)),
+      requestFrame:
+        options.environment?.requestFrame ??
+        ((callback) =>
+          typeof globalLike.requestAnimationFrame === "function"
+            ? globalLike.requestAnimationFrame(callback)
+            : globalLike.setTimeout?.(callback, 0)),
+      cancelFrame:
+        options.environment?.cancelFrame ??
+        ((handle) => {
+          if (typeof globalLike.cancelAnimationFrame === "function") {
+            globalLike.cancelAnimationFrame(handle);
+          } else {
+            globalLike.clearTimeout?.(handle);
+          }
+        }),
+      isHidden:
+        options.environment?.isHidden ??
+        (() =>
+          // A frame scheduled through the setTimeout fallback must be
+          // cancellable through the same default path; when no rAF
+          // exists there is also no hidden-tab frame pausing to model.
+          typeof globalLike.requestAnimationFrame === "function"
+            ? globalLike.document?.hidden === true
+            : false),
+      onVisibilityChange:
+        options.environment?.onVisibilityChange ??
+        ((callback) => {
+          const doc = globalLike.document;
+          if (typeof doc?.addEventListener !== "function") return () => undefined;
+          doc.addEventListener("visibilitychange", callback);
+          return () => doc.removeEventListener?.("visibilitychange", callback);
+        }),
+    };
+    this.#registerHandlers();
+  }
+
+  start(): void {
+    if (this.#running) return;
+    this.#running = true;
+    this.#registerHandlers();
+    this.#startedAt = this.#env.now();
+    this.#failures = 0;
+    this.#beginAttempt();
+  }
+
+  stop(): void {
+    if (!this.#running && !this.#handlersRegistered) return;
+    this.#running = false;
+    this.#generation += 1;
+    this.#attemptActive = false;
+    this.#transportConnected = false;
+    this.#established = false;
+    this.#clearConnectTimer();
+    this.#clearSnapshotTimer();
+    this.#clearRetryTimer();
+    this.#cancelPendingFrame();
+    this.#unregisterHandlers();
+    try {
+      this.#socket.disconnect();
+    } catch {
+      /* Closing an already broken socket must not throw. */
+    }
+    this.#status = "disconnected";
+  }
+
+  close(): void {
+    this.stop();
+  }
+
+  getSnapshot(): DisplaySyncSnapshot {
+    return this.#snapshot();
+  }
+
+  subscribe(listener: Listener): () => void {
+    this.#listeners.add(listener);
+    let subscribed = true;
+    return () => {
+      if (!subscribed) return;
+      subscribed = false;
+      this.#listeners.delete(listener);
+    };
+  }
+
+  requestScreenTest(requestedAt?: number): boolean {
+    if (!this.#running || !this.#transportConnected) return false;
+    const payload: ScreenTestPayload = {
+      requestedAt: requestedAt ?? globalLike.Date?.now() ?? Date.now(),
+    };
+    try {
+      this.#socket.emit(SOCKET_EVENTS.screenTestRequest, payload);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  #registerHandlers(): void {
+    if (this.#handlersRegistered) return;
+    this.#handlersRegistered = true;
+    this.#socket.on("connect", this.#handleConnect);
+    this.#socket.on("disconnect", this.#handleDisconnect);
+    this.#socket.on("connect_error", this.#handleConnectError);
+    this.#socket.on(SOCKET_EVENTS.displayState, this.#handleDisplayState);
+    this.#socket.on(SOCKET_EVENTS.screenTest, this.#handleScreenTest);
+    this.#visibilityUnsubscribe = this.#env.onVisibilityChange(this.#handleVisibility);
+  }
+
+  #unregisterHandlers(): void {
+    if (!this.#handlersRegistered) return;
+    this.#handlersRegistered = false;
+    this.#socket.off("connect", this.#handleConnect);
+    this.#socket.off("disconnect", this.#handleDisconnect);
+    this.#socket.off("connect_error", this.#handleConnectError);
+    this.#socket.off(SOCKET_EVENTS.displayState, this.#handleDisplayState);
+    this.#socket.off(SOCKET_EVENTS.screenTest, this.#handleScreenTest);
+    this.#visibilityUnsubscribe?.();
+    this.#visibilityUnsubscribe = undefined;
+  }
+
+  #beginAttempt(): void {
+    this.#generation += 1;
+    const generation = this.#generation;
+    this.#attemptActive = true;
+    this.#transportConnected = false;
+    this.#established = false;
+    this.#currentStreamId = undefined;
+    this.#lastAcceptedSequence = 0;
+    this.#clearRetryTimer();
+    this.#setStatus("connecting");
+    if (!this.#running || generation !== this.#generation) return;
+    // Arm the connect timeout before connecting so a synchronously
+    // delivered "connect" cancels it.
+    this.#connectTimer = this.#env.setTimeout(() => {
+      this.#connectTimer = undefined;
+      if (!this.#transportConnected) this.#failAttempt(generation);
+    }, DISPLAY_CONNECT_TIMEOUT_MS);
+    try {
+      this.#socket.connect();
+    } catch {
+      this.#failAttempt(generation);
+    }
+  }
+
+  #failAttempt(generation: number): void {
+    if (!this.#running || !this.#attemptActive || generation !== this.#generation) return;
+    this.#attemptActive = false;
+    this.#transportConnected = false;
+    this.#established = false;
+    this.#generation += 1;
+    this.#clearConnectTimer();
+    this.#clearSnapshotTimer();
+    this.#cancelPendingFrame();
+    if (this.#lastSynchronizedAt !== undefined && this.#syncLostAt === undefined) {
+      this.#syncLostAt = this.#env.now();
+    }
+    this.#setStatus("disconnected");
+    // A listener may have stopped/restarted the client during the
+    // notification; the stale failure must not touch the new attempt.
+    if (!this.#running || generation + 1 !== this.#generation) return;
+    // Any "disconnect" caused by this call is ignored: the attempt is
+    // already invalidated above, and only this method schedules a retry.
+    try {
+      this.#socket.disconnect();
+    } catch {
+      /* See stop(). */
+    }
+    if (!this.#running) return;
+    if (this.#retryTimer !== undefined) return;
+    const delay = Math.min(
+      DISPLAY_RETRY_INITIAL_DELAY_MS * 2 ** this.#failures,
+      DISPLAY_RETRY_MAX_DELAY_MS,
+    );
+    this.#failures += 1;
+    const retryGeneration = this.#generation;
+    this.#retryTimer = this.#env.setTimeout(() => {
+      this.#retryTimer = undefined;
+      if (this.#running && retryGeneration === this.#generation) this.#beginAttempt();
+    }, delay);
+  }
+
+  #accept(value: DisplayState): void {
+    this.#lastAcceptedState = cloneState(value);
+    this.#confirmedStatus = value.status;
+    if (value.status === "recovery") {
+      this.#cancelPendingFrame();
+      this.#setStatus("recovery");
+      return;
+    }
+    this.#lastConfirmedRevision = value.revision;
+    this.#pendingReady = cloneState(value);
+    if (!this.#env.isHidden()) this.#scheduleFrame();
+  }
+
+  #scheduleFrame(): void {
+    if (!this.#running || this.#frameScheduled || this.#pendingReady === undefined) return;
+    this.#frameScheduled = true;
+    this.#frameToken += 1;
+    const token = this.#frameToken;
+    const generation = this.#generation;
+    this.#frameHandle = this.#env.requestFrame(() => this.#deliverFrame(token, generation));
+  }
+
+  #deliverFrame(token: number, generation: number): void {
+    if (token !== this.#frameToken) return;
+    this.#frameHandle = undefined;
+    if (!this.#running || generation !== this.#generation || this.#pendingReady === undefined) {
+      this.#frameScheduled = false;
+      return;
+    }
+    if (this.#env.isHidden()) {
+      // Keep the freshest page for the visibility return; invalidate
+      // this callback so a forced repeat cannot deliver it early.
+      this.#frameScheduled = false;
+      this.#frameToken += 1;
+      return;
+    }
+    this.#frameScheduled = false;
+    this.#frameToken += 1;
+    const ready = this.#pendingReady;
+    this.#pendingReady = undefined;
+    this.#lastShownReadyState = cloneState(ready);
+    this.#lastShownAt = this.#env.now();
+    try {
+      this.#onPage?.(cloneState(ready));
+    } catch {
+      /* A consumer failure must not disturb synchronisation. */
+    }
+    // The consumer may have stopped (or restarted) the client; a stale
+    // delivery must then not resurrect the ready state.
+    if (!this.#running || generation !== this.#generation) return;
+    this.#status = "ready";
+    this.#notify();
+  }
+
+  #cancelPendingFrame(): void {
+    this.#frameToken += 1;
+    if (this.#frameScheduled && this.#frameHandle !== undefined) {
+      try {
+        this.#env.cancelFrame(this.#frameHandle);
+      } catch {
+        /* A broken scheduler must not break teardown. */
+      }
+    }
+    this.#frameHandle = undefined;
+    this.#frameScheduled = false;
+    this.#pendingReady = undefined;
+  }
+
+  #setStatus(status: DisplaySyncStatus): void {
+    if (this.#status === status) return;
+    this.#status = status;
+    this.#notify();
+  }
+
+  #notify(): void {
+    try {
+      this.#onStateChange?.(this.#snapshot());
+    } catch {
+      /* Isolate listeners from each other. */
+    }
+    for (const listener of [...this.#listeners]) {
+      if (!this.#listeners.has(listener)) continue;
+      try {
+        listener(this.#snapshot());
+      } catch {
+        /* Isolate listeners from each other. */
+      }
+    }
+  }
+
+  #snapshot(): DisplaySyncSnapshot {
+    return {
+      status: this.#status,
+      running: this.#running,
+      connected: this.#transportConnected,
+      hasShownPage: this.#lastShownReadyState !== undefined,
+      lastAcceptedState:
+        this.#lastAcceptedState === undefined ? undefined : cloneState(this.#lastAcceptedState),
+      lastShownReadyState:
+        this.#lastShownReadyState === undefined ? undefined : cloneState(this.#lastShownReadyState),
+      confirmedStatus: this.#confirmedStatus,
+      lastConfirmedRevision: this.#lastConfirmedRevision,
+      startedAt: this.#startedAt,
+      lastSynchronizedAt: this.#lastSynchronizedAt,
+      syncLostAt: this.#syncLostAt,
+      lastShownAt: this.#lastShownAt,
+    };
+  }
+
+  #clearConnectTimer(): void {
+    if (this.#connectTimer !== undefined) this.#env.clearTimeout(this.#connectTimer);
+    this.#connectTimer = undefined;
+  }
+
+  #clearSnapshotTimer(): void {
+    if (this.#snapshotTimer !== undefined) this.#env.clearTimeout(this.#snapshotTimer);
+    this.#snapshotTimer = undefined;
+  }
+
+  #clearRetryTimer(): void {
+    if (this.#retryTimer !== undefined) this.#env.clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
+  }
+}
+
+export function createDisplaySyncClient(options: DisplaySyncClientOptions = {}): DisplaySyncClient {
+  return new DisplaySyncClientImpl(options);
+}
