@@ -984,7 +984,9 @@ describe("Runtime isolation regressions (MC-003D-R1)", () => {
     vi.advanceTimersByTime(5);
     await flush();
     expect(runtime.getState(first.instanceId)?.code).toBe("widget-handler-failed");
-    expect(vi.getTimerCount()).toBe(0);
+    // MC-003H1: the generation's own timers are gone; the single pending
+    // timer is the Runtime-owned automatic-recovery wait (5s).
+    expect(vi.getTimerCount()).toBe(1);
     runtime.upsert({ ...first, type: "miroli.scaled" });
     await flush();
     pending.reject(new Error("stale timer"));
@@ -1037,6 +1039,840 @@ describe("Runtime isolation regressions (MC-003D-R1)", () => {
     expect(stale).not.toHaveBeenCalled();
     expect(current).toHaveBeenCalledTimes(1);
     expect(runtime.getState(first.instanceId)?.state).toBe("active");
+    runtime.destroy();
+  });
+});
+
+describe("automatic recovery (MC-003H1)", () => {
+  /** Loader that always rejects; `calls` counts actual loader invocations. */
+  function rejectingRuntime(calls: { n: number }) {
+    return createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => () => {
+        calls.n += 1;
+        return Promise.reject(new Error("load boom"));
+      },
+    });
+  }
+
+  it("retries at 5s/30s/120s boundaries, four starts total, then stays in error", async () => {
+    vi.useFakeTimers();
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(calls.n).toBe(1);
+    expect(runtime.getState("instance-1")).toMatchObject({
+      state: "error",
+      code: "widget-load-failed",
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Identical upsert neither accelerates nor duplicates the pending retry.
+    runtime.upsert(input({ host }));
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(calls.n).toBe(1);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(2);
+
+    vi.advanceTimersByTime(29_999);
+    await flush();
+    expect(calls.n).toBe(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(3);
+
+    vi.advanceTimersByTime(119_999);
+    await flush();
+    expect(calls.n).toBe(3);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(4);
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    expect(vi.getTimerCount()).toBe(0);
+
+    // No fifth start: neither huge time travel nor an identical upsert.
+    vi.advanceTimersByTime(100_000_000);
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(calls.n).toBe(4);
+    runtime.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("does not burst missed attempts when the event loop is delayed", async () => {
+    vi.useFakeTimers();
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    runtime.upsert(input({}));
+    await flush();
+    expect(calls.n).toBe(1);
+    // One huge jump fires only the single pending 5s attempt; the next wait
+    // is measured from that attempt's failure, not caught up in a burst.
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(calls.n).toBe(2);
+    vi.advanceTimersByTime(29_999);
+    await flush();
+    expect(calls.n).toBe(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(3);
+    runtime.destroy();
+  });
+
+  it("runs no parallel retry while loading is pending; the delay counts from the rejection", async () => {
+    vi.useFakeTimers();
+    const events = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+    };
+    const gates: Deferred<LoadedWidget>[] = [];
+    let calls = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => () => {
+        calls += 1;
+        const gate = deferred<LoadedWidget>();
+        gates.push(gate);
+        return gate.promise;
+      },
+    });
+    runtime.upsert(input({}));
+    expect(runtime.getState("instance-1")?.state).toBe("loading");
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(calls).toBe(1); // still the same pending load, nothing parallel
+    expect(vi.getTimerCount()).toBe(0);
+
+    (gates[0] as Deferred<LoadedWidget>).reject(new Error("late load failure"));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    vi.advanceTimersByTime(4_999);
+    expect(calls).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(calls).toBe(2);
+    (gates[1] as Deferred<LoadedWidget>).resolve(loaded(recordingDefinition(events)));
+    await flush();
+    expect(runtime.getState("instance-1")).toMatchObject({ state: "active" });
+    expect(runtime.getState("instance-1")?.code).toBeUndefined();
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(calls).toBe(2);
+    runtime.destroy();
+  });
+
+  it("recovers from a partially throwing mount with fresh signal and DOM; neighbour untouched", async () => {
+    vi.useFakeTimers();
+    const bad = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+      throwOnMount: true,
+    };
+    const good = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+    };
+    let failingLoads = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () => {
+        failingLoads += 1;
+        return loaded(failingLoads === 1 ? recordingDefinition(bad) : recordingDefinition(good));
+      },
+    });
+    const host = document.createElement("div");
+    const neighbourHost = document.createElement("div");
+    document.body.append(host, neighbourHost);
+    runtime.upsert(input({ host }));
+    runtime.upsert(
+      input({ instanceId: "neighbour", host: neighbourHost, settings: { label: "B" } }),
+    );
+    await flush();
+    // Neighbour loaded second (succeeds), failing instance is in error with clean host.
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    expect(runtime.getState("neighbour")?.state).toBe("active");
+    expect(host.childNodes).toHaveLength(0);
+    const failedCtx = bad.contexts[0] as unknown as Ctx;
+    expect(failedCtx.signal.aborted).toBe(true);
+    const neighbourCtx = good.contexts[0] as unknown as Ctx;
+
+    vi.advanceTimersByTime(5_000);
+    await flush();
+    expect(runtime.getState("instance-1")).toMatchObject({ state: "active" });
+    expect(runtime.getState("instance-1")?.code).toBeUndefined();
+    const recoveredCtx = good.contexts[1] as unknown as Ctx;
+    expect(recoveredCtx).toBeDefined();
+    expect(recoveredCtx.signal).not.toBe(failedCtx.signal);
+    expect(recoveredCtx.signal.aborted).toBe(false);
+    expect(recoveredCtx.container).not.toBe(failedCtx.container);
+    expect(host.childNodes).toHaveLength(1);
+    // Neighbour kept its generation, DOM and signal throughout.
+    expect(runtime.getState("neighbour")?.state).toBe("active");
+    expect(neighbourCtx.signal.aborted).toBe(false);
+    expect(neighbourHost.contains((neighbourCtx.container.getRootNode() as ShadowRoot).host)).toBe(
+      true,
+    );
+    runtime.destroy();
+    expect(good.destroys).toBe(2); // recovered + neighbour, once each
+  });
+
+  it("recovers from throwing update, resize and managed handler with one destroy per generation", async () => {
+    vi.useFakeTimers();
+    const frames = installFrames();
+    let throwUpdate = true;
+    let throwResize = false;
+    let throwHandler = false;
+    const generations: { updates: number; destroys: number }[] = [];
+    const contexts: Ctx[] = [];
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            contexts.push(ctx);
+            const gen = { updates: 0, destroys: 0 };
+            generations.push(gen);
+            if (throwHandler) {
+              ctx.timers.setTimeout(() => {
+                throw new Error("handler boom");
+              }, 10);
+            }
+            return {
+              update() {
+                gen.updates += 1;
+                if (throwUpdate) throw new Error("update boom");
+              },
+              resize() {
+                if (throwResize) throw new Error("resize boom");
+              },
+              destroy() {
+                gen.destroys += 1;
+              },
+            };
+          },
+        }),
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+
+    // update failure -> one destroy, retry after 5s into a fresh generation.
+    runtime.upsert(input({ host, settings: { label: "Boom" } }));
+    expect(runtime.getState("instance-1")).toMatchObject({
+      state: "error",
+      code: "widget-update-failed",
+    });
+    expect((generations[0] as (typeof generations)[number]).destroys).toBe(1);
+    throwUpdate = false;
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(contexts).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    expect(contexts).toHaveLength(2);
+    expect((contexts[1] as Ctx).signal).not.toBe((contexts[0] as Ctx).signal);
+
+    // resize failure -> retry after 5s.
+    throwResize = true;
+    runtime.upsert(input({ host, settings: { label: "Boom" }, size: { width: 500, height: 200 } }));
+    frames.runFrames();
+    expect(runtime.getState("instance-1")).toMatchObject({
+      state: "error",
+      code: "widget-resize-failed",
+    });
+    expect((generations[1] as (typeof generations)[number]).destroys).toBe(1);
+    throwResize = false;
+    // One automatic attempt was already spent reaching this generation, so
+    // the resize failure's wait is the second delay (30s), not 5s.
+    vi.advanceTimersByTime(29_999);
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+
+    // managed handler failure -> retry after 5s.
+    throwHandler = true;
+    runtime.upsert(input({ host, settings: { label: "Boom" }, size: { width: 600, height: 200 } }));
+    frames.runFrames();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    throwHandler = false;
+    // Re-mount via remove/show so the handler-throwing generation loads.
+    const host2 = document.createElement("div");
+    runtime.remove("instance-1");
+    throwHandler = true;
+    runtime.upsert(input({ host: host2, settings: { label: "Boom" } }));
+    await flush();
+    throwHandler = false;
+    vi.advanceTimersByTime(10);
+    await flush();
+    expect(runtime.getState("instance-1")).toMatchObject({
+      state: "error",
+      code: "widget-handler-failed",
+    });
+    vi.advanceTimersByTime(5_000);
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    // Each failed generation was destroyed exactly once.
+    for (const gen of generations.slice(0, -1)) expect(gen.destroys).toBe(1);
+    runtime.destroy();
+  });
+
+  it("a throwing destroy neither blocks cleanup nor duplicates the scheduled retry", async () => {
+    vi.useFakeTimers();
+    let mounts = 0;
+    let destroys = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            mounts += 1;
+            ctx.container.textContent = "x";
+            return {
+              update() {
+                throw new Error("update boom");
+              },
+              destroy() {
+                destroys += 1;
+                throw new Error("destroy boom");
+              },
+            };
+          },
+        }),
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    runtime.upsert(input({ host, settings: { label: "Next" } }));
+    expect(runtime.getState("instance-1")).toMatchObject({ state: "error" });
+    expect(destroys).toBe(1);
+    expect(host.childNodes).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(1); // exactly one recovery wait
+    vi.advanceTimersByTime(5_000);
+    await flush();
+    expect(mounts).toBe(2); // not doubled by the destroy failure
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    runtime.destroy();
+    expect(destroys).toBe(2);
+  });
+
+  /** Sets up: mount gen1, spend one auto attempt via resize failure, mount gen2. */
+  async function stableSetup() {
+    vi.useFakeTimers();
+    const frames = installFrames();
+    let resizeBoom = false;
+    const contexts: Ctx[] = [];
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            contexts.push(ctx);
+            return {
+              resize() {
+                if (resizeBoom) throw new Error("resize boom");
+              },
+            };
+          },
+        }),
+    });
+    const host = document.createElement("div");
+    const triggerResizeFailure = (width: number) => {
+      resizeBoom = true;
+      runtime.upsert(input({ host, size: { width, height: 200 } }));
+      frames.runFrames();
+      resizeBoom = false;
+      expect(runtime.getState("instance-1")?.state).toBe("error");
+    };
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    vi.advanceTimersByTime(1_000);
+    triggerResizeFailure(500);
+    vi.advanceTimersByTime(5_000);
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    expect(contexts).toHaveLength(2); // one auto attempt spent
+    return { runtime, contexts, triggerResizeFailure };
+  }
+
+  it("599999ms of active time does not restore the budget; short generations do not sum", async () => {
+    const { runtime, contexts, triggerResizeFailure } = await stableSetup();
+    vi.advanceTimersByTime(599_999);
+    triggerResizeFailure(600);
+    // Budget still has the first attempt spent: next wait is 30s, not 5s.
+    vi.advanceTimersByTime(29_999);
+    await flush();
+    expect(contexts).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(contexts).toHaveLength(3);
+
+    // Another 400s generation: 400k + (previous ~600k) must not sum into a reset.
+    vi.advanceTimersByTime(400_000);
+    triggerResizeFailure(700);
+    vi.advanceTimersByTime(119_999);
+    await flush();
+    expect(contexts).toHaveLength(3);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(contexts).toHaveLength(4);
+    runtime.destroy();
+  });
+
+  it("exactly 600000ms of continuous active time restores the full budget", async () => {
+    const { runtime, contexts, triggerResizeFailure } = await stableSetup();
+    vi.advanceTimersByTime(600_000);
+    triggerResizeFailure(600);
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(contexts).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(contexts).toHaveLength(3);
+    runtime.destroy();
+  });
+
+  it("changed own settings reset the budget immediately, even after exhaustion", async () => {
+    vi.useFakeTimers();
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    for (const wait of [5_000, 30_000, 120_000]) {
+      vi.advanceTimersByTime(wait);
+      await flush();
+    }
+    expect(calls.n).toBe(4);
+    // Equivalent resolved settings (explicit defaults) do not reset anything.
+    runtime.upsert(input({ host, settings: { label: "One", showSeconds: false, opacity: 1 } }));
+    await flush();
+    expect(calls.n).toBe(4);
+    runtime.upsert(input({ host, settings: { label: "One", unknownFuture: 1 } as never }));
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(calls.n).toBe(4);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // A real settings change starts at once and re-arms the 5s first delay.
+    runtime.upsert(input({ host, settings: { label: "Two" } }));
+    await flush();
+    expect(calls.n).toBe(5);
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(calls.n).toBe(5);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(6);
+    runtime.destroy();
+  });
+
+  it("a failing update on new settings uses the freshly reset budget", async () => {
+    vi.useFakeTimers();
+    const frames = installFrames();
+    let resizeBoom = false;
+    let updateBoom = false;
+    const contexts: Ctx[] = [];
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            contexts.push(ctx);
+            return {
+              update() {
+                if (updateBoom) throw new Error("update boom");
+              },
+              resize() {
+                if (resizeBoom) throw new Error("resize boom");
+              },
+            };
+          },
+        }),
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    // Spend one attempt via a size-only failure (no budget reset).
+    resizeBoom = true;
+    runtime.upsert(input({ host, size: { width: 500, height: 200 } }));
+    frames.runFrames();
+    resizeBoom = false;
+    vi.advanceTimersByTime(5_000);
+    await flush();
+    expect(contexts).toHaveLength(2); // autoAttemptsUsed = 1
+
+    // New settings: update throws. Reset happens before the call, so the
+    // next wait is 5s (first delay), not 30s.
+    updateBoom = true;
+    runtime.upsert(input({ host, settings: { label: "New" }, size: { width: 500, height: 200 } }));
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    updateBoom = false;
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(contexts).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(contexts).toHaveLength(3);
+    runtime.destroy();
+  });
+
+  it("size/locale-only changes start immediately without spending or resetting the budget", async () => {
+    vi.useFakeTimers();
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(calls.n).toBe(1);
+    vi.advanceTimersByTime(5_000); // auto attempt 1 starts and fails
+    await flush();
+    expect(calls.n).toBe(2);
+    // Locale-only change: immediate start (not an automatic attempt); the
+    // next scheduled wait stays 30s because one attempt remains spent.
+    runtime.upsert(input({ host, locale: "en-US" }));
+    await flush();
+    expect(calls.n).toBe(3);
+    vi.advanceTimersByTime(29_999);
+    await flush();
+    expect(calls.n).toBe(3);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(4);
+    // Size-only change after that is likewise immediate and uncounted; the
+    // following wait is the third delay, 120s.
+    runtime.upsert(input({ host, locale: "en-US", size: { width: 999, height: 200 } }));
+    await flush();
+    expect(calls.n).toBe(5);
+    vi.advanceTimersByTime(119_999);
+    await flush();
+    expect(calls.n).toBe(5);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(6);
+    runtime.destroy();
+  });
+
+  it("a settings change during loading resets the budget at once", async () => {
+    vi.useFakeTimers();
+    const gates: Deferred<LoadedWidget>[] = [];
+    let calls = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => () => {
+        calls += 1;
+        if (calls === 1) return Promise.reject(new Error("first load fails"));
+        const gate = deferred<LoadedWidget>();
+        gates.push(gate);
+        return gate.promise;
+      },
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    vi.advanceTimersByTime(5_000); // auto attempt 1 starts loading (spent)
+    expect(calls).toBe(2);
+    expect(runtime.getState("instance-1")?.state).toBe("loading");
+    // New settings while loading: latest input wins and budget resets.
+    runtime.upsert(input({ host, settings: { label: "DuringLoad" } }));
+    (gates[0] as Deferred<LoadedWidget>).reject(new Error("second load fails"));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    // Reset budget => first delay 5s again (loader call 1 rejects too).
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(calls).toBe(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls).toBe(3);
+    runtime.destroy();
+  });
+
+  it("unavailable branches and health signals never schedule automatic starts", async () => {
+    vi.useFakeTimers();
+    const events = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+    };
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: (type) =>
+        type === "miroli.clock" ? async () => loaded(recordingDefinition(events)) : undefined,
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ instanceId: "unknown", type: "miroli.nope", host }));
+    runtime.upsert(input({ instanceId: "no-loader", type: "miroli.scaled", host }));
+    runtime.upsert(input({ instanceId: "version", settingsVersion: 99, host }));
+    runtime.upsert(input({ instanceId: "invalid", settings: { opacity: 42 }, host }));
+    for (const id of ["unknown", "no-loader", "version", "invalid"]) {
+      expect(runtime.getState(id)?.state).toBe("unavailable");
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(events.contexts).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Health alone never restarts a running instance.
+    runtime.upsert(input({ host }));
+    await flush();
+    const ctx = events.contexts[0] as unknown as Ctx;
+    ctx.health.setWarning("data-stale");
+    expect(runtime.getState("instance-1")).toMatchObject({ state: "active", health: "warning" });
+    ctx.health.setError("service-unavailable");
+    expect(runtime.getState("instance-1")).toMatchObject({ state: "active", health: "error" });
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(events.contexts).toHaveLength(1);
+    expect(events.destroys).toBe(0);
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    runtime.destroy();
+  });
+
+  it("error -> unavailable cancels the wait; a corrected input restarts normally", async () => {
+    vi.useFakeTimers();
+    const events = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+    };
+    let loads = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => () => {
+        loads += 1;
+        return loads === 1
+          ? Promise.reject(new Error("first fails"))
+          : Promise.resolve(loaded(recordingDefinition(events)));
+      },
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    expect(vi.getTimerCount()).toBe(1);
+    runtime.upsert(input({ host, settings: { opacity: 42 } }));
+    expect(runtime.getState("instance-1")?.state).toBe("unavailable");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(loads).toBe(1);
+    runtime.upsert(input({ host }));
+    await flush();
+    expect(loads).toBe(2);
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    runtime.destroy();
+  });
+
+  it("remove, destroy and replacement cancel the wait; re-show starts a fresh record", async () => {
+    vi.useFakeTimers();
+    // remove during the wait, then show the same UUID again.
+    const a = { n: 0 };
+    const ra = rejectingRuntime(a);
+    const hostA = document.createElement("div");
+    ra.upsert(input({ host: hostA }));
+    await flush();
+    ra.remove("instance-1");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(a.n).toBe(1);
+    expect(ra.getState("instance-1")).toBeUndefined();
+    expect(hostA.childNodes).toHaveLength(0);
+    ra.upsert(input({ host: hostA }));
+    await flush();
+    expect(a.n).toBe(2); // fresh record, immediate first start
+    expect(ra.getState("instance-1")?.state).toBe("error");
+    ra.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // destroy() during the wait leaves no timers behind.
+    const b = { n: 0 };
+    const rb = rejectingRuntime(b);
+    rb.upsert(input({}));
+    await flush();
+    rb.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(b.n).toBe(1);
+    rb.upsert(input({}));
+    await flush();
+    expect(b.n).toBe(1);
+
+    // Replacement by changed settings cancels the old wait (no double fire),
+    // and a type change does not inherit the old type's timer.
+    const c = { n: 0 };
+    const rc = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: (type) => () => {
+        c.n += 1;
+        return type === "miroli.clock"
+          ? Promise.reject(new Error("clock fails"))
+          : Promise.resolve(
+              loaded({
+                mount() {
+                  return {};
+                },
+              }),
+            );
+      },
+    });
+    const hostC = document.createElement("div");
+    rc.upsert(input({ host: hostC }));
+    await flush();
+    expect(c.n).toBe(1);
+    rc.upsert(input({ host: hostC, type: "miroli.scaled" }));
+    await flush();
+    expect(c.n).toBe(2);
+    expect(rc.getState("instance-1")?.state).toBe("active");
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(c.n).toBe(2);
+    rc.destroy();
+  });
+
+  it("a stale timer callback invoked manually cannot start an instance or cancel the newer wait", async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    const stale = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 5_000)?.[0] as
+      TimerHandler | undefined;
+    expect(typeof stale).toBe("function");
+
+    // Size change replaces the wait immediately (new start, new wait).
+    runtime.upsert(input({ host, size: { width: 999, height: 200 } }));
+    await flush();
+    expect(calls.n).toBe(2);
+    (stale as () => void)(); // forced invocation after clearTimeout
+    await flush();
+    expect(calls.n).toBe(2);
+    expect(runtime.getState("instance-1")?.state).toBe("error");
+    // The newer wait is intact and fires exactly once at its deadline.
+    vi.advanceTimersByTime(4_999);
+    await flush();
+    expect(calls.n).toBe(2);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(calls.n).toBe(3);
+    setTimeoutSpy.mockRestore();
+    runtime.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("a late loader settlement after removal during a retry does not resurrect the instance", async () => {
+    vi.useFakeTimers();
+    const events = {
+      contexts: [] as Ctx[],
+      updates: [] as Ctx[],
+      resizes: [] as WidgetSize[],
+      destroys: 0,
+    };
+    const gate = deferred<LoadedWidget>();
+    let loads = 0;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => () => {
+        loads += 1;
+        return loads === 1 ? Promise.reject(new Error("first fails")) : gate.promise;
+      },
+    });
+    const host = document.createElement("div");
+    runtime.upsert(input({ host }));
+    await flush();
+    vi.advanceTimersByTime(5_000);
+    expect(runtime.getState("instance-1")?.state).toBe("loading");
+    runtime.remove("instance-1");
+    gate.resolve(loaded(recordingDefinition(events)));
+    await flush();
+    expect(events.contexts).toHaveLength(0);
+    expect(host.childNodes).toHaveLength(0);
+    expect(runtime.getState("instance-1")).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    runtime.destroy();
+  });
+
+  it("re-entrant upsert from destroy during failure teardown wins over the scheduled retry", async () => {
+    vi.useFakeTimers();
+    const labels: string[] = [];
+    let replaced = false;
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () =>
+        loaded({
+          mount(ctx) {
+            labels.push(ctx.settings.label);
+            return {
+              update() {
+                throw new Error("update boom");
+              },
+              destroy() {
+                if (!replaced) {
+                  replaced = true;
+                  runtime.upsert(input({ settings: { label: "Replacement" } }));
+                }
+              },
+            };
+          },
+        }),
+    });
+    runtime.upsert(input({ settings: { label: "First" } }));
+    await flush();
+    runtime.upsert(input({ settings: { label: "Second" } }));
+    await flush();
+    expect(labels).toEqual(["First", "Replacement"]);
+    expect(runtime.getState("instance-1")?.state).toBe("active");
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(labels).toEqual(["First", "Replacement"]); // no stray retry fired
+    runtime.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("100 fail/remove cycles leave no timers, frames or DOM behind", async () => {
+    vi.useFakeTimers();
+    const frames = installFrames();
+    const calls = { n: 0 };
+    const runtime = rejectingRuntime(calls);
+    const host = document.createElement("div");
+    document.body.append(host);
+    for (let i = 0; i < 100; i += 1) {
+      runtime.upsert(input({ host }));
+      await flush();
+      expect(runtime.getState("instance-1")?.state).toBe("error");
+      runtime.remove("instance-1");
+      expect(runtime.getState("instance-1")).toBeUndefined();
+    }
+    expect(calls.n).toBe(100);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(calls.n).toBe(100);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(frames.pending()).toBe(0);
+    expect(host.childNodes).toHaveLength(0);
     runtime.destroy();
   });
 });

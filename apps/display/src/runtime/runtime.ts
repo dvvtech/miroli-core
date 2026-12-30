@@ -22,9 +22,20 @@
  *   while neighbours keep working. Diagnostics are safe codes only — never
  *   settings values, exception text or external data.
  *
- * Retries after failures and health delivery over Socket.IO belong to
- * MC-003H; this stage only guarantees that re-upserting an identical input
- * after a failure does not implicitly retry the widget.
+ * Automatic local recovery (MC-003H1, D8): a lifecycle failure
+ * (loader/mount/update/resize/handler) tears the instance into `error` and
+ * schedules at most three automatic restarts after 5s, 30s and 120s. The
+ * primary start is free and an attempt is only spent when a scheduled retry
+ * actually starts. The budget resets after 10 minutes of continuous
+ * `active` time (measured monotonically), on a change of the instance's own
+ * resolved settings, or on a type change; size/host/locale/timeZone changes
+ * alone do not reset it. Re-upserting an identical input never accelerates,
+ * delays or duplicates a pending retry, and `unavailable` instances are
+ * never auto-retried. The pending retry is owned by the Runtime record (not
+ * by the failed generation's context timers), survives that generation's
+ * teardown, and is cancelled by removal, hiding, page change, type/input
+ * replacement, `unavailable`, or Runtime shutdown. Health delivery over
+ * Socket.IO and manual restarts belong to later MC-003H stages.
  *
  * Example:
  *
@@ -120,6 +131,11 @@ const CODE_RESIZE_FAILED = "widget-resize-failed";
 const CODE_HANDLER_FAILED = "widget-handler-failed";
 const CODE_DESTROY_FAILED = "widget-destroy-failed";
 
+/** Automatic recovery delays (H1/D8): at most three automatic restarts. */
+const RECOVERY_DELAYS_MS: readonly number[] = [5_000, 30_000, 120_000];
+/** Continuous `active` time that restores a full recovery budget. */
+const STABILITY_RESET_MS = 600_000;
+
 const NOOP_LOGGER: WidgetLogger = {
   debug() {},
   info() {},
@@ -172,6 +188,17 @@ interface InstanceRecord {
   lastNotifiedSize: WidgetSize | undefined;
   frameId: FrameId | undefined;
   pendingResizeSize: WidgetSize | undefined;
+  /** Monotonic start of the current continuous `active` period, if any. */
+  activeSince: number | undefined;
+  /** Automatic restarts actually started within the current budget. */
+  autoAttemptsUsed: number;
+  /** Last resolved own settings/type the budget is accounted against. */
+  budgetType: string | undefined;
+  budgetSettings: SettingsSnapshot | undefined;
+  /** The single pending automatic-recovery wait for this record, if any. */
+  retryTimer: TimeoutId | undefined;
+  retryToken: { readonly generation: number } | undefined;
+  retryEffective: EffectiveInput | undefined;
 }
 
 function cloneSize(size: WidgetSize): WidgetSize {
@@ -234,6 +261,77 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
 
   function isCurrentGeneration(record: InstanceRecord, generation: number): boolean {
     return !destroyed && records.get(record.id) === record && record.generation === generation;
+  }
+
+  /** Monotonic clock for stability measurement; system-clock jumps must not count. */
+  function monotonicNow(): number {
+    try {
+      const perf = globalThis.performance;
+      if (perf !== undefined && typeof perf.now === "function") return perf.now();
+    } catch {
+      // Fall through to the wall clock only if performance is unavailable.
+    }
+    return Date.now();
+  }
+
+  /**
+   * Cancel the pending automatic recovery, if any. When a token is given,
+   * only that exact wait may be cancelled: a stale callback (even invoked
+   * manually after `clearTimeout`) can neither remove a newer timer nor
+   * start an instance. Cancelling never spends budget.
+   */
+  function cancelRecovery(record: InstanceRecord, token?: { readonly generation: number }): void {
+    if (token !== undefined && record.retryToken !== token) return;
+    if (record.retryTimer !== undefined) {
+      try {
+        globalThis.clearTimeout(record.retryTimer);
+      } catch {
+        // Best-effort; the token check in the callback is authoritative.
+      }
+    }
+    record.retryTimer = undefined;
+    record.retryToken = undefined;
+    record.retryEffective = undefined;
+  }
+
+  /**
+   * Schedule the single pending automatic restart for an instance in
+   * `error`, if budget remains. The wait is owned by the record — not by
+   * the failed generation's `context.timers` — so it survives that
+   * generation's teardown while staying cancellable on replacement/removal.
+   * The snapshot is independent of the caller and of the failed generation.
+   */
+  function scheduleRecovery(record: InstanceRecord): void {
+    if (destroyed || records.get(record.id) !== record) return;
+    if (record.state !== "error" || record.failedEffective === undefined) return;
+    if (record.retryToken !== undefined) return; // one pending wait at most
+    if (record.autoAttemptsUsed >= RECOVERY_DELAYS_MS.length) return;
+    const delay = RECOVERY_DELAYS_MS[record.autoAttemptsUsed] as number;
+    const failed = record.failedEffective;
+    const snapshot: EffectiveInput = {
+      type: failed.type,
+      settingsVersion: failed.settingsVersion,
+      settings: Object.freeze({ ...failed.settings }),
+      locale: failed.locale,
+      timeZone: failed.timeZone,
+      size: cloneSize(failed.size),
+      host: failed.host,
+    };
+    const token = { generation: record.generation };
+    record.retryToken = token;
+    record.retryEffective = snapshot;
+    record.retryTimer = globalThis.setTimeout(() => {
+      if (record.retryToken !== token) return; // stale wait: never touch the newer one
+      record.retryTimer = undefined;
+      record.retryToken = undefined;
+      record.retryEffective = undefined;
+      if (destroyed || records.get(record.id) !== record) return;
+      if (record.state !== "error" || record.generation !== token.generation) return;
+      // The attempt is spent only now, at its actual start. A late timer
+      // fires once; the next wait is measured from that attempt's failure.
+      record.autoAttemptsUsed += 1;
+      startFresh(record, snapshot);
+    }, delay);
   }
 
   // A void callback can still be an async function in TypeScript. Observe its
@@ -386,6 +484,10 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.wrapper = undefined;
     record.container = undefined;
     record.lastNotifiedSize = undefined;
+    record.activeSince = undefined;
+    // Any pending recovery belongs to the previous wait/input, not to this
+    // generation; a failure handler schedules a fresh one after teardown.
+    cancelRecovery(record);
     cancelFrame(record);
 
     if (scope !== undefined) {
@@ -425,10 +527,25 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     return isCurrentGeneration(record, generation);
   }
 
-  /** Transition a record to `error`: teardown plus a safe code, no details. */
+  /**
+   * Transition a record to `error`: teardown plus a safe code, no details.
+   * Afterwards schedule the next automatic restart if budget remains. A
+   * `destroy` failure during teardown only logs; it neither starts nor
+   * duplicates this wait (the state/generation guards keep failures of one
+   * generation single-shot).
+   */
   function failInstance(record: InstanceRecord, generation: number, code: string): void {
     if (!isCurrentGeneration(record, generation)) return;
     if (record.state === "error" || record.state === "unavailable") return;
+    // Stability is measured at the failure, before cleanup, on the
+    // monotonic clock. Loading/waiting/gaps never counted: `activeSince`
+    // only spans the current generation's continuous `active` period.
+    if (
+      record.activeSince !== undefined &&
+      monotonicNow() - record.activeSince >= STABILITY_RESET_MS
+    ) {
+      record.autoAttemptsUsed = 0;
+    }
     const failed = record.effective;
     if (!teardownGeneration(record)) return;
     record.failedEffective = failed;
@@ -436,6 +553,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.code = code;
     record.health = "error";
     logError(code);
+    scheduleRecovery(record);
   }
 
   function markUnavailable(
@@ -531,6 +649,9 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     }
     record.controller = controller;
     record.state = "active";
+    // Successful mount ends any recovery wait; stability runs from here.
+    // In-place update/resize keep this generation (and its start) intact.
+    record.activeSince = monotonicNow();
     record.code = undefined;
     record.failedEffective = undefined;
 
@@ -621,6 +742,13 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         lastNotifiedSize: undefined,
         frameId: undefined,
         pendingResizeSize: undefined,
+        activeSince: undefined,
+        autoAttemptsUsed: 0,
+        budgetType: undefined,
+        budgetSettings: undefined,
+        retryTimer: undefined,
+        retryToken: undefined,
+        retryEffective: undefined,
       };
       records.set(record.id, record);
     }
@@ -676,7 +804,26 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
 
     const previous = record.effective;
 
-    // --- Identical input after a failure: never implicitly retry. -------
+    // --- Recovery budget accounting (Own resolved settings only). -------
+    // A change of the instance's own `resolveSettings` result — or of its
+    // type — resets the budget immediately, whatever happens next (loading,
+    // update, or a failing update on the new settings). Equivalent results
+    // (explicit default vs implicit, unknown keys, new references) and
+    // size/host/locale/timeZone-only changes never reset it. This compares
+    // settings alone, deliberately not `sameContent`/`sameEffective`.
+    if (
+      record.budgetType !== effective.type ||
+      record.budgetSettings === undefined ||
+      !sameSettings(record.budgetSettings, effective.settings)
+    ) {
+      record.autoAttemptsUsed = 0;
+    }
+    record.budgetType = effective.type;
+    record.budgetSettings = effective.settings;
+
+    // --- Identical input after a failure: no immediate retry. -----------
+    // It also neither accelerates, delays nor duplicates a pending
+    // automatic restart, and after budget exhaustion it starts nothing.
     if (
       (record.state === "error" || record.state === "unavailable") &&
       record.failedEffective !== undefined &&

@@ -197,6 +197,7 @@ function applyPage(
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
 });
@@ -853,5 +854,94 @@ describe("placement isolation (MC-003E-R1)", () => {
       c.id,
     ]);
     s.layer.destroy();
+  });
+});
+
+describe("automatic recovery through placement (MC-003H1)", () => {
+  function failingSetup(badId: string) {
+    const attempts: string[] = [];
+    const goodContexts: Ctx[] = [];
+    const def: WidgetDefinition<Settings> = {
+      mount(ctx) {
+        attempts.push(ctx.instanceId);
+        ctx.container.textContent = ctx.settings.label;
+        if (ctx.instanceId === badId) throw new Error("mount boom");
+        goodContexts.push(ctx);
+        return {
+          destroy() {},
+        };
+      },
+    };
+    const s = setup({ loaderFor: () => async () => ({ definition: def }) });
+    return { s, attempts, goodContexts };
+  }
+
+  it("a repeated snapshot does not shift the deadline; hiding cancels; the neighbour stays", async () => {
+    vi.useFakeTimers();
+    const bad = widget({ settings: { label: "Bad" } });
+    const good = widget({ settings: { label: "Good" } });
+    const { s, attempts, goodContexts } = failingSetup(bad.id);
+
+    applyPage(s.layer, [bad, good]);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id]);
+    expect(s.runtimeHostOf(bad.id).childNodes).toHaveLength(0); // failed mount cleaned up
+    expect(s.runtimeHostOf(good.id).childNodes).toHaveLength(1);
+    const goodCtx = goodContexts[0] as unknown as Ctx;
+
+    // Repeat the identical snapshot at t=2000: the 5s deadline from the
+    // first failure (t=0) must not move.
+    vi.advanceTimersByTime(2_000);
+    applyPage(s.layer, [bad, good]);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id]);
+    vi.advanceTimersByTime(2_999);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id]);
+    vi.advanceTimersByTime(1);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id, bad.id]);
+
+    // Hiding the failing instance cancels its pending retry for good; the
+    // neighbour stays visible on the same page throughout.
+    applyPage(s.layer, [good]);
+    await flush();
+    expect(s.outer(bad.id)).toBeUndefined();
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id, bad.id]);
+    expect(goodContexts).toHaveLength(1); // neighbour never restarted
+    expect(goodCtx.signal.aborted).toBe(false);
+    expect(s.runtimeHostOf(good.id).childNodes).toHaveLength(1);
+    s.layer.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("changing the page cancels the pending retry of the previous page", async () => {
+    vi.useFakeTimers();
+    const bad = widget({ settings: { label: "Bad" } });
+    const good = widget({ settings: { label: "Good" } });
+    const { s, attempts, goodContexts } = failingSetup(bad.id);
+
+    applyPage(s.layer, [bad, good]);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id]);
+
+    // New page id with only the neighbour (same UUID): placement releases
+    // the whole previous page, including the failing instance's wait.
+    s.layer.apply({
+      page: { ...page([good]), id: "page-2" },
+      locale: "ru-RU",
+      timeZone: "Europe/Moscow",
+      rotation: 0,
+      size: { width: 1920, height: 1080 },
+    });
+    await flush();
+    expect(goodContexts).toHaveLength(2);
+    vi.advanceTimersByTime(100_000_000);
+    await flush();
+    expect(attempts).toEqual([bad.id, good.id, good.id]); // bad never retried
+    s.layer.destroy();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
