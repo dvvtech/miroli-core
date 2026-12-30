@@ -37,6 +37,15 @@
  * replacement, `unavailable`, or Runtime shutdown. Health delivery over
  * Socket.IO and manual restarts belong to later MC-003H stages.
  *
+ * Local diagnostics (MC-003H2, D2/D5): `getDiagnosticsSnapshot()` returns a
+ * frozen eight-field record per shown instance (unknown types keep the type
+ * from the input) and `subscribeDiagnostics(listener)` delivers coalesced
+ * `queueMicrotask` packages (`upserted`/`removed` per UUID) after each
+ * synchronous operation. Health causes are normalized against the shared
+ * health dictionary and stored apart from runtime failure codes; `getState`
+ * keeps its previous shape. Diagnostics are in-memory only and never gate
+ * lifecycle: a broken listener cannot disturb widgets or other listeners.
+ *
  * Example:
  *
  * ```ts
@@ -56,7 +65,14 @@
  * runtime.destroy(); // Display shutdown
  * ```
  */
-import { builtinWidgetRegistry, resolveSettings, type BuiltinWidgetRegistry } from "@miroli/shared";
+import {
+  builtinWidgetRegistry,
+  isWidgetHealthDiagnosticCode,
+  resolveSettings,
+  type BuiltinWidgetRegistry,
+  type WidgetHealthDiagnosticCode,
+  type WidgetRuntimeDiagnosticCode,
+} from "@miroli/shared";
 import { getBuiltinWidgetLoader, type BuiltinWidgetLoader } from "../generated/widgetLoaders";
 import type {
   DeepReadonly,
@@ -83,6 +99,39 @@ export interface WidgetRuntimeInstanceState {
   readonly health: WidgetHealthState;
   /** Safe diagnostic code for `unavailable`/`error` states; no details. */
   readonly code?: string;
+}
+
+/** Publishable lifecycle states of a {@link WidgetDiagnostic} (MC-003H2). */
+export type WidgetDiagnosticState = "loading" | "active" | "error" | "unavailable";
+
+/**
+ * One local diagnostic record (MC-003H2, D2/D5): exactly eight fields, absent
+ * values explicitly `null`. Built separately from `getState`; the runtime
+ * failure code and the widget health cause live in the same `code` field here
+ * but never mix — an `error`/`unavailable` record carries the runtime code,
+ * an `active` record with `warning`/`error` health carries the health code.
+ */
+export interface WidgetDiagnostic {
+  readonly instanceId: string;
+  readonly type: string;
+  readonly state: WidgetDiagnosticState;
+  readonly health: WidgetHealthState | null;
+  readonly code: WidgetRuntimeDiagnosticCode | WidgetHealthDiagnosticCode | null;
+  /** Number (1–3) of the pending automatic restart, or `null`. */
+  readonly retryAttempt: number | null;
+  /** Planned start of the pending restart (UTC ISO 8601), or `null`. */
+  readonly retryAt: string | null;
+  /** UTC ISO 8601 time of the last meaningful change of this record. */
+  readonly stateChangedAt: string;
+}
+
+/**
+ * One coalesced diagnostics delivery (MC-003H2, D4): per UUID at most one
+ * upserted record xor one removal, never both, never empty.
+ */
+export interface WidgetDiagnosticsChange {
+  readonly upserted: readonly WidgetDiagnostic[];
+  readonly removed: readonly string[];
 }
 
 /** One visible widget instance, fully selected by the caller. */
@@ -116,20 +165,33 @@ export interface WidgetRuntime {
   remove(instanceId: string): void;
   /** Current in-memory state, or `undefined` when not shown. */
   getState(instanceId: string): WidgetRuntimeInstanceState | undefined;
+  /**
+   * Synchronous current diagnostics snapshot of every shown instance
+   * (MC-003H2): one frozen record per UUID in `loading`/`active`/`error`/
+   * `unavailable`; empty after `destroy()`. Reading it changes nothing.
+   */
+  getDiagnosticsSnapshot(): readonly WidgetDiagnostic[];
+  /**
+   * Subscribe to further diagnostics changes (MC-003H2). Delivery is
+   * coalesced into one microtask package per batch; subscribing implies no
+   * initial package — take {@link getDiagnosticsSnapshot} first. The
+   * returned unsubscribe is idempotent and effective until actual delivery.
+   */
+  subscribeDiagnostics(listener: (change: WidgetDiagnosticsChange) => void): () => void;
   /** Tear down every instance; the Runtime cannot be reused afterwards. */
   destroy(): void;
 }
 
-const CODE_TYPE_UNAVAILABLE = "widget-type-unavailable";
-const CODE_LOADER_UNAVAILABLE = "widget-loader-unavailable";
-const CODE_VERSION_MISMATCH = "widget-settings-version-mismatch";
-const CODE_SETTINGS_INVALID = "widget-settings-invalid";
-const CODE_LOAD_FAILED = "widget-load-failed";
-const CODE_MOUNT_FAILED = "widget-mount-failed";
-const CODE_UPDATE_FAILED = "widget-update-failed";
-const CODE_RESIZE_FAILED = "widget-resize-failed";
-const CODE_HANDLER_FAILED = "widget-handler-failed";
-const CODE_DESTROY_FAILED = "widget-destroy-failed";
+const CODE_TYPE_UNAVAILABLE: WidgetRuntimeDiagnosticCode = "widget-type-unavailable";
+const CODE_LOADER_UNAVAILABLE: WidgetRuntimeDiagnosticCode = "widget-loader-unavailable";
+const CODE_VERSION_MISMATCH: WidgetRuntimeDiagnosticCode = "widget-settings-version-mismatch";
+const CODE_SETTINGS_INVALID: WidgetRuntimeDiagnosticCode = "widget-settings-invalid";
+const CODE_LOAD_FAILED: WidgetRuntimeDiagnosticCode = "widget-load-failed";
+const CODE_MOUNT_FAILED: WidgetRuntimeDiagnosticCode = "widget-mount-failed";
+const CODE_UPDATE_FAILED: WidgetRuntimeDiagnosticCode = "widget-update-failed";
+const CODE_RESIZE_FAILED: WidgetRuntimeDiagnosticCode = "widget-resize-failed";
+const CODE_HANDLER_FAILED: WidgetRuntimeDiagnosticCode = "widget-handler-failed";
+const CODE_DESTROY_FAILED: WidgetRuntimeDiagnosticCode = "widget-destroy-failed";
 
 /** Automatic recovery delays (H1/D8): at most three automatic restarts. */
 const RECOVERY_DELAYS_MS: readonly number[] = [5_000, 30_000, 120_000];
@@ -199,6 +261,16 @@ interface InstanceRecord {
   retryTimer: TimeoutId | undefined;
   retryToken: { readonly generation: number } | undefined;
   retryEffective: EffectiveInput | undefined;
+  /** Type exactly as given to the latest `upsert`, even without `effective`. */
+  diagType: string;
+  /** Normalized health cause, kept apart from the runtime failure `code`. */
+  healthCode: WidgetHealthDiagnosticCode | null;
+  /** Pending restart number (1–3) backing the H1 wait, or `null`. */
+  retryAttempt: number | null;
+  /** Planned start of the pending restart (UTC ISO 8601), or `null`. */
+  retryAt: string | null;
+  /** Last published diagnostic projection; `null` while not publishable. */
+  diag: WidgetDiagnostic | null;
 }
 
 function cloneSize(size: WidgetSize): WidgetSize {
@@ -252,6 +324,199 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
   const records = new Map<string, InstanceRecord>();
   let destroyed = false;
 
+  // --- Local diagnostics (MC-003H2, D2/D4/D5). ---------------------------
+  // Each subscriber owns the projection it has already been told about;
+  // a delivery is the diff of the changed UUIDs against that baseline, so
+  // subscribe+snapshot in one stack, coalescing and fictitious removals are
+  // handled by construction. Delivery runs in a single queued microtask.
+  interface DiagnosticsListenerEntry {
+    readonly listener: (change: WidgetDiagnosticsChange) => void;
+    known: Map<string, WidgetDiagnostic>;
+  }
+  const diagnosticsListeners = new Set<DiagnosticsListenerEntry>();
+  const diagnosticsDirty = new Set<string>();
+  let diagnosticsDeliveryScheduled = false;
+  let diagnosticsDeliveryToken = 0;
+
+  function normalizeHealthCode(
+    level: "warning" | "error",
+    raw: unknown,
+  ): WidgetHealthDiagnosticCode {
+    // Exact dictionary match only; the rejected value is never kept or logged.
+    if (isWidgetHealthDiagnosticCode(raw)) return raw;
+    return level === "warning" ? "widget-warning" : "widget-error";
+  }
+
+  interface DiagnosticCore {
+    readonly type: string;
+    readonly state: WidgetDiagnosticState;
+    readonly health: WidgetHealthState | null;
+    readonly code: WidgetRuntimeDiagnosticCode | WidgetHealthDiagnosticCode | null;
+    readonly retryAttempt: number | null;
+    readonly retryAt: string | null;
+  }
+
+  function diagnosticCore(record: InstanceRecord): DiagnosticCore | null {
+    switch (record.state) {
+      case "loading":
+        return {
+          type: record.diagType,
+          state: "loading",
+          health: null,
+          code: null,
+          retryAttempt: null,
+          retryAt: null,
+        };
+      case "active": {
+        const health = record.health;
+        return {
+          type: record.diagType,
+          state: "active",
+          health,
+          code:
+            health === "ok"
+              ? null
+              : isWidgetHealthDiagnosticCode(record.healthCode)
+                ? record.healthCode
+                : health === "warning"
+                  ? "widget-warning"
+                  : "widget-error",
+          retryAttempt: null,
+          retryAt: null,
+        };
+      }
+      case "error":
+        return {
+          type: record.diagType,
+          state: "error",
+          health: null,
+          code: (record.code as WidgetRuntimeDiagnosticCode | undefined) ?? CODE_LOAD_FAILED,
+          retryAttempt: record.retryAttempt,
+          retryAt: record.retryAt,
+        };
+      case "unavailable":
+        return {
+          type: record.diagType,
+          state: "unavailable",
+          health: null,
+          code: (record.code as WidgetRuntimeDiagnosticCode | undefined) ?? CODE_TYPE_UNAVAILABLE,
+          retryAttempt: null,
+          retryAt: null,
+        };
+      default:
+        // idle/mounting/destroying are never published.
+        return null;
+    }
+  }
+
+  /**
+   * Re-project one record. A semantically identical projection keeps its
+   * object (and `stateChangedAt`); a meaningful change is stamped once with
+   * the current system time. Returns the current record or `null`.
+   */
+  function refreshDiagnostic(record: InstanceRecord): WidgetDiagnostic | null {
+    if (destroyed || records.get(record.id) !== record) return null;
+    const core = diagnosticCore(record);
+    if (core === null) {
+      record.diag = null;
+      return null;
+    }
+    const previous = record.diag;
+    if (
+      previous !== null &&
+      previous.type === core.type &&
+      previous.state === core.state &&
+      previous.health === core.health &&
+      previous.code === core.code &&
+      previous.retryAttempt === core.retryAttempt &&
+      previous.retryAt === core.retryAt
+    ) {
+      return previous;
+    }
+    const diagnostic: WidgetDiagnostic = Object.freeze({
+      instanceId: record.id,
+      type: core.type,
+      state: core.state,
+      health: core.health,
+      code: core.code,
+      retryAttempt: core.retryAttempt,
+      retryAt: core.retryAt,
+      stateChangedAt: new Date().toISOString(),
+    });
+    record.diag = diagnostic;
+    return diagnostic;
+  }
+
+  /** Publish a changed projection into the pending batch (no-op if same). */
+  function syncDiagnostic(record: InstanceRecord): void {
+    const previous = record.diag;
+    const current = refreshDiagnostic(record);
+    if (current !== previous) {
+      diagnosticsDirty.add(record.id);
+      scheduleDiagnosticsDelivery();
+    }
+  }
+
+  function currentDiagnosticsSnapshot(): Map<string, WidgetDiagnostic> {
+    const snapshot = new Map<string, WidgetDiagnostic>();
+    if (destroyed) return snapshot;
+    for (const record of records.values()) {
+      const diagnostic = refreshDiagnostic(record);
+      if (diagnostic !== null) snapshot.set(record.id, diagnostic);
+    }
+    return snapshot;
+  }
+
+  function scheduleDiagnosticsDelivery(): void {
+    if (destroyed || diagnosticsDeliveryScheduled) return;
+    diagnosticsDeliveryScheduled = true;
+    const token = diagnosticsDeliveryToken;
+    queueMicrotask(() => {
+      diagnosticsDeliveryScheduled = false;
+      if (destroyed || token !== diagnosticsDeliveryToken) return;
+      deliverDiagnostics();
+    });
+  }
+
+  function deliverDiagnostics(): void {
+    if (destroyed || diagnosticsDirty.size === 0) return;
+    const changedIds = [...diagnosticsDirty];
+    diagnosticsDirty.clear();
+    const snapshot = currentDiagnosticsSnapshot();
+    for (const entry of [...diagnosticsListeners]) {
+      if (!diagnosticsListeners.has(entry)) continue; // unsubscribed mid-delivery
+      const upserted: WidgetDiagnostic[] = [];
+      const removed: string[] = [];
+      for (const id of changedIds) {
+        const current = snapshot.get(id);
+        const known = entry.known.get(id);
+        if (current !== undefined) {
+          if (current !== known) upserted.push(current);
+        } else if (known !== undefined) {
+          removed.push(id);
+        }
+      }
+      if (upserted.length === 0 && removed.length === 0) continue;
+      // Update the baseline before invoking: listener re-entry then diffs
+      // against exactly what this package announced.
+      for (const diagnostic of upserted) entry.known.set(diagnostic.instanceId, diagnostic);
+      for (const id of removed) entry.known.delete(id);
+      const change: WidgetDiagnosticsChange = Object.freeze({
+        upserted: Object.freeze(upserted),
+        removed: Object.freeze(removed),
+      });
+      try {
+        const result: unknown = entry.listener(change);
+        if (result !== undefined) void Promise.resolve(result).catch(() => {});
+      } catch {
+        // One listener must never break the Runtime or other listeners.
+      }
+      if (destroyed) return;
+    }
+    // Changes made from inside listeners arrive as a separate package.
+    if (diagnosticsDirty.size > 0) scheduleDiagnosticsDelivery();
+  }
+
   function logError(code: string): void {
     invoke(
       () => rootLogger.error(code),
@@ -292,6 +557,8 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.retryTimer = undefined;
     record.retryToken = undefined;
     record.retryEffective = undefined;
+    record.retryAttempt = null;
+    record.retryAt = null;
   }
 
   /**
@@ -320,6 +587,11 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     const token = { generation: record.generation };
     record.retryToken = token;
     record.retryEffective = snapshot;
+    // The pending attempt number and its planned start are fixed once, from
+    // the same delay the H1 timer uses — never recomputed on read, and the
+    // spent attempt is only counted when this wait actually starts.
+    record.retryAttempt = record.autoAttemptsUsed + 1;
+    record.retryAt = new Date(Date.now() + delay).toISOString();
     record.retryTimer = globalThis.setTimeout(() => {
       if (record.retryToken !== token) return; // stale wait: never touch the newer one
       record.retryTimer = undefined;
@@ -331,6 +603,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       // fires once; the next wait is measured from that attempt's failure.
       record.autoAttemptsUsed += 1;
       startFresh(record, snapshot);
+      syncDiagnostic(record);
     }, delay);
   }
 
@@ -419,15 +692,21 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
       setOk() {
         if (!isCurrent()) return;
         record.health = "ok";
+        record.healthCode = null;
+        syncDiagnostic(record);
       },
-      setWarning() {
+      setWarning(code: string) {
         if (!isCurrent()) return;
         record.health = "warning";
+        record.healthCode = normalizeHealthCode("warning", code);
+        syncDiagnostic(record);
       },
-      setError() {
+      setError(code: string) {
         if (!isCurrent()) return;
         // Health alone never restarts or tears down the instance.
         record.health = "error";
+        record.healthCode = normalizeHealthCode("error", code);
+        syncDiagnostic(record);
       },
     };
     return scope;
@@ -551,8 +830,11 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.state = "error";
     record.code = code;
     record.health = "error";
+    record.healthCode = null;
     logError(code);
+    // Failure and its scheduled retry publish as one coherent change.
     scheduleRecovery(record);
+    syncDiagnostic(record);
   }
 
   function markUnavailable(
@@ -566,7 +848,9 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.state = "unavailable";
     record.code = code;
     record.health = "ok";
+    record.healthCode = null;
     logError(code);
+    syncDiagnostic(record);
   }
 
   function scheduleResize(record: InstanceRecord): void {
@@ -663,6 +947,9 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         () => failInstance(record, generation, CODE_RESIZE_FAILED),
       );
     }
+    // Health set during mount is captured by this first active projection;
+    // a failed initial resize has already published its `error` instead.
+    syncDiagnostic(record);
   }
 
   function startLoad(record: InstanceRecord): void {
@@ -677,6 +964,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.state = "loading";
     record.code = undefined;
     record.health = "ok";
+    record.healthCode = null;
 
     let pending: Promise<{ definition: WidgetDefinition<never>; css: string | undefined }>;
     try {
@@ -709,6 +997,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         failInstance(record, generation, CODE_LOAD_FAILED);
       },
     );
+    syncDiagnostic(record);
   }
 
   function startFresh(record: InstanceRecord, effective: EffectiveInput): void {
@@ -720,7 +1009,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     startLoad(record);
   }
 
-  function upsert(input: WidgetRuntimeInstanceInput): void {
+  function upsertInstance(input: WidgetRuntimeInstanceInput): void {
     if (destroyed) return;
 
     let record = records.get(input.instanceId);
@@ -748,9 +1037,17 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
         retryTimer: undefined,
         retryToken: undefined,
         retryEffective: undefined,
+        diagType: "",
+        healthCode: null,
+        retryAttempt: null,
+        retryAt: null,
+        diag: null,
       };
       records.set(record.id, record);
     }
+    // The input type is the diagnostic type even when validation fails
+    // before an `effective` input could be built (unknown type included).
+    record.diagType = typeof input.type === "string" ? input.type : "";
 
     // --- Synchronous snapshot before any asynchronous pause. -------------
     let type: string;
@@ -894,13 +1191,32 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     startFresh(record, effective);
   }
 
+  function upsert(input: WidgetRuntimeInstanceInput): void {
+    if (destroyed || input === null || typeof input !== "object") return;
+    if (typeof input.instanceId !== "string") return;
+    try {
+      upsertInstance(input);
+    } finally {
+      // One boundary sync per operation: intermediate states never publish
+      // half-filled records, and re-entrant calls settle on the latest one.
+      const record = records.get(input.instanceId);
+      if (record !== undefined) syncDiagnostic(record);
+    }
+  }
+
   function remove(instanceId: string): void {
     const record = records.get(instanceId);
     if (record === undefined) return;
+    const wasPublished = record.diag !== null;
     records.delete(instanceId);
     record.state = "destroying";
     teardownGeneration(record);
     record.state = "idle";
+    record.diag = null;
+    if (wasPublished) {
+      diagnosticsDirty.add(instanceId);
+      scheduleDiagnosticsDelivery();
+    }
   }
 
   function getState(instanceId: string): WidgetRuntimeInstanceState | undefined {
@@ -914,15 +1230,41 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     });
   }
 
+  function getDiagnosticsSnapshot(): readonly WidgetDiagnostic[] {
+    return Object.freeze([...currentDiagnosticsSnapshot().values()]);
+  }
+
+  function subscribeDiagnostics(listener: (change: WidgetDiagnosticsChange) => void): () => void {
+    if (destroyed || typeof listener !== "function") return () => {};
+    // Baseline silently: the subscriber reads the snapshot itself, and only
+    // changes after this moment are delivered as new.
+    const entry: DiagnosticsListenerEntry = {
+      listener,
+      known: currentDiagnosticsSnapshot(),
+    };
+    diagnosticsListeners.add(entry);
+    let subscribed = true;
+    return () => {
+      if (!subscribed) return;
+      subscribed = false;
+      diagnosticsListeners.delete(entry);
+    };
+  }
+
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    diagnosticsDeliveryToken += 1; // logically cancel the pending delivery
+    diagnosticsDeliveryScheduled = false;
+    diagnosticsDirty.clear();
+    diagnosticsListeners.clear();
     for (const record of [...records.values()]) {
       record.state = "destroying";
       teardownGeneration(record);
+      record.diag = null;
     }
     records.clear();
   }
 
-  return { upsert, remove, getState, destroy };
+  return { upsert, remove, getState, getDiagnosticsSnapshot, subscribeDiagnostics, destroy };
 }

@@ -10,5 +10,6 @@
  * the generated registry and without any client widget code.
  */
 export * from "../../packages/shared/src/configuration.js";
+export * from "../../packages/shared/src/widgets/diagnostics.js";
 export * from "../../packages/shared/src/widgets/manifest.js";
 export * from "../../packages/shared/src/widgets/settings.js";
