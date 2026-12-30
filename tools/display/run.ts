@@ -75,6 +75,7 @@ interface Rect {
 interface ClockSnap {
   id: string;
   outer: Rect;
+  parts: Record<string, Rect | null>;
   root: Rect | null;
   time: Rect | null;
   meta: Rect | null;
@@ -144,6 +145,20 @@ function pageSnapshot(fontFamilies: string[]): PageSnap {
     return {
       id: outer.getAttribute("data-instance-id") ?? "",
       outer: rect(outer) as Rect,
+      parts: Object.fromEntries(
+        [
+          "body",
+          "time",
+          "hour",
+          "minute",
+          "seconds",
+          "second",
+          "city",
+          "date",
+          "weekday",
+          "meta",
+        ].map((key) => [key, rect(shadow?.querySelector(".clock-" + key))]),
+      ),
       root: rect(clockRoot),
       time: rect(shadow?.querySelector(".clock-time") ?? null),
       meta: rect(shadow?.querySelector(".clock-meta") ?? null),
@@ -178,9 +193,18 @@ function pageSnapshot(fontFamilies: string[]): PageSnap {
   const app = document.querySelector(".display-app");
   const fonts: Record<string, boolean> = {};
   for (const family of fontFamilies) {
-    fonts[family] =
-      typeof document.fonts?.check === "function" &&
-      document.fonts.check(`300 16px "${family}"`, "МоскваAaBb0123:");
+    // check() also succeeds for unknown families. Require registered loaded subsets.
+    const faces = Array.from(document.fonts).filter(
+      (face) => face.family.replaceAll('"', "") === family && face.status === "loaded",
+    );
+    const covers = (code: number) =>
+      faces.some((face) =>
+        face.unicodeRange.split(",").some((interval) => {
+          const [a, b = a] = interval.trim().slice(2).split("-");
+          return code >= parseInt(a!, 16) && code <= parseInt(b!, 16);
+        }),
+      );
+    fonts[family] = covers(0x30) && (family === "Miroli Digital 7Seg" || covers(0x41c));
   }
   return {
     clocks,
@@ -293,7 +317,7 @@ function partsInTime(
   zone: string,
   t0: number,
   t1: number,
-): { hour: string; minute: string; second: string }[] {
+): { hour: string; minute: string; second: string; weekday: string; date: string }[] {
   const fmt = (t: number) => {
     const d = new Date(t);
     const hour = new Intl.DateTimeFormat("en-GB", {
@@ -314,15 +338,12 @@ function partsInTime(
       second: pad(second),
     };
   };
-  // The rendered text can lag the reading instant by up to one timer tick
-  // (the widget repaints on its own boundary timer), so accept the-by-one
-  // second neighbourhood of the observation window as the tick boundary.
-  const seen = new Map<string, { hour: string; minute: string; second: string }>();
-  for (const t of [t0 - 1200, t0, t1, t1 + 1200]) {
-    const f = fmt(t);
-    seen.set(`${f.hour}:${f.minute}:${f.second}`, f);
+  // Sample complete tuples. A boundary tick may still be pending in the renderer.
+  const result = [];
+  for (let t = Math.floor(t0 / 1000) * 1000 - 1000; t <= t1; t += 1000) {
+    result.push({ ...fmt(t), ...ruStrings(zone, t) });
   }
-  return [...seen.values()];
+  return result;
 }
 function ruStrings(zone: string, t: number): { weekday: string; date: string } {
   const d = new Date(t);
@@ -358,9 +379,13 @@ function attachTracker(page: Page, origin: string): Tracker {
   };
   page.on("request", (req) => {
     const url = req.url();
-    if (!url.startsWith(origin) && !url.startsWith("data:") && !url.startsWith("blob:")) {
+    if (new URL(url).origin !== origin && !url.startsWith("data:") && !url.startsWith("blob:")) {
       t.external.push(url);
     }
+  });
+  page.on("websocket", (ws) => {
+    const url = new URL(ws.url());
+    if (url.protocol !== "ws:" || url.host !== new URL(origin).host) t.external.push(url.origin);
   });
   page.on("response", (res) => {
     if (res.status() >= 400) t.failed.push(`${res.status()} ${res.url()}`);
@@ -472,6 +497,7 @@ async function waitSnap(
   pred: (s: PageSnap) => boolean,
   timeoutMs = 15_000,
   fonts: string[] = [],
+  unavailableId?: string,
 ): Promise<{ snap: PageSnap; t0: number; t1: number }> {
   const deadline = Date.now() + timeoutMs;
   let last: PageSnap | undefined;
@@ -479,7 +505,13 @@ async function waitSnap(
     const iterT0 = Date.now();
     last = await snapshot(page, fonts);
     const iterT1 = Date.now();
-    if (pred(last)) return { snap: last, t0: iterT0, t1: iterT1 };
+    if (
+      last.clocks.every(
+        (c) => c.id === unavailableId || (c.root !== null && /^\d{2}$/.test(c.hour)),
+      ) &&
+      pred(last)
+    )
+      return { snap: last, t0: iterT0, t1: iterT1 };
     await sleep(120);
   }
   throw new Error(`timeout waiting for ${label}; last=${JSON.stringify(last)?.slice(0, 900)}`);
@@ -523,6 +555,8 @@ interface CaseResult {
   page: string;
   pass: boolean;
   maxDeviationPx?: number;
+  measured?: PageSnap;
+  expected?: { canvas: Rect; widgets: Rect[] };
   detail?: string;
 }
 interface ScenarioResult {
@@ -658,18 +692,41 @@ async function main(): Promise<number> {
               ]),
             ].filter(Boolean);
             const label = `${vp.width}x${vp.height} rot${rotation} ${pageNames[pi]}`;
+            let measured: PageSnap | undefined;
+            const canvas = logicalCanvas(vp.width, vp.height, rotation);
+            const targets = demo.pages[pi]!.widgets.map((w) =>
+              expectedBox(vp.width, vp.height, rotation, w.layouts[canvas.orientation]!),
+            );
+            const goal = {
+              canvas: { x: 0, y: 0, width: vp.width, height: vp.height },
+              widgets: targets,
+            };
             try {
-              const { snap, t0, t1 } = await waitSnap(
+              await waitSnap(
                 page,
                 label,
                 (s) =>
                   s.clocks.length === expected.length &&
                   s.clocks.every((c) => c.root !== null && /\d/.test(c.hour)) &&
-                  expected.every(() => Object.values(s.fonts).every(Boolean)),
+                  Object.values(s.fonts).every(Boolean),
                 15_000,
                 fontsNeeded,
               );
-              const canvas = logicalCanvas(vp.width, vp.height, rotation);
+              await page.evaluate(async () => {
+                await document.fonts.ready;
+                await new Promise<void>((resolve) =>
+                  requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+                );
+              });
+              const t0 = Date.now();
+              const snap = await snapshot(page, fontsNeeded);
+              const t1 = Date.now();
+              measured = snap;
+              assert(
+                snap.clocks.length === expected.length && Object.values(snap.fonts).every(Boolean),
+                label + ": unstable render",
+              );
+
               const expectedCanvas = expectedBox(vp.width, vp.height, rotation, {
                 x: 0,
                 y: 0,
@@ -694,8 +751,25 @@ async function main(): Promise<number> {
                   `${label}: clock ${wi} bounds dev ${dev.toFixed(2)}px exp=${JSON.stringify(expBox)} act=${JSON.stringify(clock!.outer)}`,
                 );
                 // Visible parts stay inside the outer box, clocks never overlap.
-                for (const part of [clock!.root, clock!.time, clock!.meta]) {
-                  if (!part || part.width === 0) continue;
+                assert(
+                  clock.root && deviation(clock.root, expBox) <= TOL,
+                  label + ": inner bounds",
+                );
+                for (const [key, part] of Object.entries(clock.parts)) {
+                  if (
+                    (key === "city" && !exp.showCity) ||
+                    (key.startsWith("second") && !exp.showSeconds)
+                  ) {
+                    assert(
+                      !part || (part.width === 0 && part.height === 0),
+                      label + ": hidden " + key + " occupies space",
+                    );
+                    continue;
+                  }
+                  assert(
+                    part && part.width > 0 && part.height > 0,
+                    label + ": missing visible " + key,
+                  );
                   assert(
                     part.x >= clock!.outer.x - TOL &&
                       part.y >= clock!.outer.y - TOL &&
@@ -706,18 +780,17 @@ async function main(): Promise<number> {
                 }
                 const fits = partsInTime(exp.zone, t0, t1);
                 assert(
-                  fits.some((f) => f.hour === clock!.hour && f.minute === clock!.minute),
-                  `${label}: clock ${wi} time ${clock!.hour}:${clock!.minute} not in ${exp.zone} (${JSON.stringify(fits)})`,
+                  fits.some(
+                    (f) =>
+                      f.hour === clock.hour &&
+                      f.minute === clock.minute &&
+                      (!exp.showSeconds || f.second === clock.second) &&
+                      f.weekday === clock.weekday.toLowerCase() &&
+                      f.date === clock.date.toLowerCase(),
+                  ),
+                  label + ": inconsistent time/date for " + exp.zone + " " + JSON.stringify(clock),
                 );
-                if (exp.showSeconds) {
-                  assert(!clock!.secondsHidden, `${label}: clock ${wi} seconds hidden`);
-                  assert(
-                    fits.some((f) => f.second === clock!.second),
-                    `${label}: clock ${wi} second ${clock!.second} mismatch vs ${JSON.stringify(fits)} window ${t0}-${t1}`,
-                  );
-                } else {
-                  assert(clock!.secondsHidden, `${label}: clock ${wi} seconds should be hidden`);
-                }
+                assert(clock.secondsHidden === !exp.showSeconds, label + ": seconds visibility");
                 if (exp.showCity) {
                   assert(
                     !clock!.cityHidden && clock!.city === exp.cityName,
@@ -731,16 +804,7 @@ async function main(): Promise<number> {
                 }
                 assert(!clock!.dateHidden && clock!.date !== "", `${label}: date missing`);
                 assert(!clock!.weekdayHidden && clock!.weekday !== "", `${label}: weekday missing`);
-                const ru = [ruStrings(exp.zone, t0), ruStrings(exp.zone, t1)];
-                assert(
-                  ru.some(
-                    (r) =>
-                      r.weekday === clock!.weekday.toLowerCase() &&
-                      r.date === clock!.date.toLowerCase(),
-                  ),
-                  `${label}: clock ${wi} ru date ${clock!.weekday} ${clock!.date} vs ${JSON.stringify(ru)}`,
-                );
-                if (pi === 2) {
+                {
                   assert(
                     clock!.appearance === exp.appearance,
                     `${label}: appearance ${clock!.appearance}`,
@@ -765,10 +829,7 @@ async function main(): Promise<number> {
                 }
               }
               assert(snap.prePageHidden, `${label}: pre-page visible in ready state`);
-              assert(
-                !snap.disconnected.hidden === false || snap.disconnected.hidden,
-                `${label}: disconnected icon`,
-              );
+              assert(snap.disconnected.hidden, `${label}: disconnected icon`);
               assert(snap.warning.hidden && snap.screenTestHidden, `${label}: service artefacts`);
               assert(
                 snap.scrollWidth <= snap.innerWidth + 1 &&
@@ -783,6 +844,8 @@ async function main(): Promise<number> {
                 rotation,
                 page: pageNames[pi]!,
                 pass: true,
+                measured: snap,
+                expected: goal,
                 maxDeviationPx: Number(maxDev.toFixed(3)),
               });
             } catch (err) {
@@ -792,6 +855,8 @@ async function main(): Promise<number> {
                 rotation,
                 page: pageNames[pi]!,
                 pass: false,
+                expected: goal,
+                measured: measured ?? (await snapshot(page, fontsNeeded)),
                 detail,
               });
               await page
@@ -821,7 +886,7 @@ async function main(): Promise<number> {
     }
 
     /* --------------------------- 5.2 scenarios ----------------------------- */
-    await scenario("5.2 cold start + second display + hidden-tab catch-up", async () => {
+    await scenario("5.2 cold start + second display + visible update", async () => {
       const dir = await freshDataDir(tempDirs);
       const backend = await trackBackend(dir);
       const ctx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
@@ -844,44 +909,15 @@ async function main(): Promise<number> {
       await waitSnap(p2, "second display current page", (s) => s.clocks.length === 3);
       assert(await stashAlive(p1), "first display clock recreated when second connected");
 
-      // Hidden/frozen tab catch-up via CDP lifecycle freeze when available.
-      let method = "bringToFront";
-      const cdp = await p2
-        .context()
-        .newCDPSession(p2)
-        .catch(() => null);
-      if (cdp) {
-        try {
-          await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
-          await sleep(300);
-          const frozenState = await p2.evaluate(() => document.visibilityState);
-          if (frozenState === "hidden") {
-            method = "cdp-frozen";
-            backend.built.displayStateService.selectPage(pageIds[2]!);
-            await sleep(1200);
-            const still = await snapshot(p2);
-            assert(still.clocks.length === 3, "frozen tab applied page early");
-            await cdp.send("Page.setWebLifecycleState", { state: "active" });
-            await p2.bringToFront();
-            await waitSnap(p2, "catch-up after unfrozen", (s) => s.clocks.length === 4);
-          } else {
-            method = "bringToFront (CDP freeze did not hide the page in headless shell)";
-            await cdp.send("Page.setWebLifecycleState", { state: "active" }).catch(() => undefined);
-          }
-        } catch {
-          method = "bringToFront (cdp freeze unavailable)";
-        }
-      }
-      if (method !== "cdp-frozen") {
-        await p2.bringToFront();
-        backend.built.displayStateService.selectPage(pageIds[2]!);
-        await waitSnap(p2, "catch-up after bringToFront", (s) => s.clocks.length === 4);
-      }
+      // Headless bringToFront does not prove a hidden transition. G4/G6 cover visibility.
+      await p2.bringToFront();
+      backend.built.displayStateService.selectPage(pageIds[2]!);
+      await waitSnap(p2, "second display update", (s) => s.clocks.length === 4);
       assertTrackerClean(t1, "5.2 second-display p1");
       assertTrackerClean(t2, "5.2 second-display p2");
       await ctx.close();
       await stopBackend(backend);
-      return `second display got current page, first DOM preserved, hidden catch-up via ${method}`;
+      return `second display got current page, first DOM preserved, second display updated (visibility covered separately by deterministic tests)`;
     });
 
     await scenario(
@@ -948,7 +984,14 @@ async function main(): Promise<number> {
         });
         await waitSnap(page, "one clock updated", (s) => {
           const c0 = s.clocks.find((c) => c.id === world0);
-          return c0 !== undefined && !c0.secondsHidden && c0.city === "Токио";
+          return (
+            c0 !== undefined &&
+            !c0.secondsHidden &&
+            c0.city === "Токио" &&
+            c0.hourColor === "rgb(255, 0, 0)" &&
+            c0.hour === s.clocks[2]?.hour &&
+            c0.minute === s.clocks[2]?.minute
+          );
         });
         assert(await stashAlive(page), "settings update recreated the instance");
 
@@ -995,6 +1038,11 @@ async function main(): Promise<number> {
         const c0After = afterStyle.snap.clocks.find((c) => c.id === world0)!;
         const expOuter = expectedBox(1920, 1080, 0, { x: 60, y: 300, width: 560, height: 300 });
         assert(deviation(c0After.outer, expOuter) <= TOL, "layout bounds after move");
+        assert(
+          c0After.root &&
+            deviation(c0After.root, { x: 74, y: 314, width: 532, height: 272 }) <= TOL,
+          "border/padding inner bounds",
+        );
         assert(await stashAlive(page), "style/layout change recreated instance");
         const opacity = await page.evaluate((id) => {
           const el = document.querySelector(`[data-instance-id="${id}"]`) as HTMLElement | null;
@@ -1091,6 +1139,7 @@ async function main(): Promise<number> {
         const backend = await trackBackend(dir);
         const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
         const page = await ctx.newPage();
+        const tracker = attachTracker(page, backend.origin);
         await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
         backend.built.displayStateService.selectPage(pageIds[1]!);
         await waitSnap(page, "world", (s) => s.clocks.length === 3);
@@ -1111,6 +1160,8 @@ async function main(): Promise<number> {
               );
             },
             10_000,
+            [],
+            badId,
           );
           assert(await stashAlive(page), `${label}: neighbour recreated`);
           const snap = await snapshot(page);
@@ -1118,6 +1169,24 @@ async function main(): Promise<number> {
             snap.warning.hidden && snap.disconnected.hidden,
             `${label}: general indicator raised`,
           );
+          const prev = snap.clocks.find((c) => c.id === goodId)!.second;
+          await waitSnap(
+            page,
+            label + " neighbour ticking",
+            (s) =>
+              s.clocks.some((c) => c.id === goodId && c.second !== prev) &&
+              !s.clocks.some((c) => c.id === badId && c.root),
+            5000,
+            [],
+            badId,
+          );
+          await saveConfig(backend, "repair " + label, (c) => {
+            c.pages[1]!.widgets[0] = structuredClone(widgetOf(demo, 1, 0));
+          });
+          await waitSnap(page, label + " repaired", (s) =>
+            s.clocks.some((c) => c.id === badId && !!c.root),
+          );
+          assert(await stashAlive(page), label + ": repair recreated neighbour");
         };
         await breakAndCheck("unknown type", (c) => {
           widgetOf(c, 1, 0).type = "miroli.unknown";
@@ -1132,14 +1201,7 @@ async function main(): Promise<number> {
           w.settingsVersion = 1;
           w.settings = { ...w.settings, showSeconds: "yes" };
         });
-        await saveConfig(backend, "repair", (c) => {
-          widgetOf(c, 1, 0).settings = { ...widgetOf(c, 1, 0).settings, showSeconds: true };
-        });
-        await waitSnap(page, "repaired", (s) => {
-          const bad = s.clocks.find((c) => c.id === badId);
-          return bad !== undefined && bad.root !== null;
-        });
-        assert(await stashAlive(page), "repair recreated neighbour");
+        assertTrackerClean(tracker, "5.2 isolation");
         await ctx.close();
         await stopBackend(backend);
         return "unknown/future/invalid isolated to one instance; repair restored only it";
@@ -1151,6 +1213,7 @@ async function main(): Promise<number> {
       const backend = await trackBackend(dir);
       const ctx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
       const page = await ctx.newPage();
+      const tracker = attachTracker(page, backend.origin);
       await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
       await waitSnap(page, "main", (s) => s.clocks.length === 1);
       const emptyId = "10000000-0000-4000-8000-0000000000ee";
@@ -1175,6 +1238,7 @@ async function main(): Promise<number> {
         "back to main",
       );
       await waitSnap(page, "main back", (s) => s.clocks.length === 1);
+      assertTrackerClean(tracker, "5.2 empty");
       await ctx.close();
       await stopBackend(backend);
       return "empty page = background only, return works";
@@ -1270,7 +1334,9 @@ async function main(): Promise<number> {
         for (const sock of backend.built.io.sockets.sockets.values()) {
           if (sock.data.clientKind === "display") sock.disconnect(true);
         }
-        await sleep(1500);
+        const reconnectDeadline = Date.now() + 10000;
+        while (!backend.built.io.sockets.sockets.size && Date.now() < reconnectDeadline)
+          await sleep(50);
         assert(await stashAlive(page), "forced disconnect recreated clocks");
         const reconnected = await waitSnap(
           page,
@@ -1350,7 +1416,7 @@ async function main(): Promise<number> {
         );
         const streamAfter = backend.built.displayStateService.getSnapshot();
         assert(
-          streamAfter.streamId !== streamBefore && streamAfter.sequence >= 1,
+          streamAfter.streamId !== streamBefore && streamAfter.sequence === 1,
           "stream not renewed",
         );
         assert(await stashAlive(page), "restart recreated clocks (same document)");
@@ -1429,6 +1495,7 @@ async function main(): Promise<number> {
 
         // Real control panel screen-test over recovery (also resets no state).
         const panel = await ctx.newPage();
+        const panelTracker = attachTracker(panel, backend.origin);
         await panel.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
         const seqBeforeTest = backend.built.displayStateService.getSnapshot().sequence;
         const btn = panel.getByRole("button", { name: "Проверить экран" });
@@ -1461,7 +1528,27 @@ async function main(): Promise<number> {
           "warning lost priority after long disconnect",
         );
         backend = await trackBackend(dir, port);
-        await waitSnap(page, "back in recovery", (s) => !s.warning.hidden, 20_000);
+        // The warning survives a disconnect. Prove BOTH displays receive events on
+        // the new server before retry, then require those very sockets to survive.
+        const displays = () =>
+          [...backend.built.io.sockets.sockets.values()].filter(
+            (s) => s.data.clientKind === "display" && s.connected,
+          );
+        const deadline = Date.now() + 20000;
+        while (displays().length !== 2 && Date.now() < deadline) await sleep(100);
+        const connected = displays();
+        assert(connected.length === 2, "both displays must reconnect before retry");
+        const recovery = backend.built.displayStateService.getSnapshot();
+        assert(
+          recovery.status === "recovery" && recovery.sequence === 1,
+          "expected fresh recovery stream",
+        );
+        await btn.click({ timeout: 15000 });
+        for (const tab of [page, page2])
+          await waitSnap(tab, "post-reconnect test", (s) => !s.screenTestHidden, 5000);
+        for (const tab of [page, page2])
+          await waitSnap(tab, "confirmation expired", (s) => s.screenTestHidden, 6000);
+        assert(await stashAlive(page), "recovery replaced clock");
 
         // Retry: fix fixture files, prove no auto-ready, then POST retry.
         await writeFile(join(dir, "miroli.json"), await readFile(DEMO_PATH, "utf8"), "utf8");
@@ -1469,6 +1556,11 @@ async function main(): Promise<number> {
         await sleep(1800);
         const stillRec = await snapshot(page);
         assert(!stillRec.warning.hidden, "display auto-readied before retry");
+        assert(
+          connected.every((s) => s.connected) &&
+            backend.built.displayStateService.getSnapshot().sequence === recovery.sequence,
+          "disconnected or changed before retry",
+        );
         const streamRec = backend.built.displayStateService.getSnapshot().streamId;
         const retryRes = await fetch(`${backend.origin}/api/v1/configuration/retry`, {
           method: "POST",
@@ -1493,6 +1585,15 @@ async function main(): Promise<number> {
         );
         await waitSnap(page2, "fresh tab ready after retry", (s) => s.clocks.length === 1, 15_000);
 
+        const restored = backend.built.displayStateService.getSnapshot();
+        assert(
+          restored.status === "ready" &&
+            restored.sequence === recovery.sequence + 1 &&
+            connected.every((s) => s.connected) &&
+            displays().length === 2,
+          "retry must update both existing sockets once",
+        );
+        assert(await stashAlive(page), "retry remounted clock");
         // Screen test over the working page via the real panel button, with extension.
         await panel.bringToFront();
         await btn.click();
@@ -1519,7 +1620,7 @@ async function main(): Promise<number> {
         );
         const classified = assertTrackerCleanExceptStoppedSocket(tracker, "5.3 long rig");
         assertTrackerCleanExceptStoppedSocket(tracker2, "5.3 fresh tab");
-        void classified;
+        assertTrackerCleanExceptStoppedSocket(panelTracker, "5.3 panel");
         await ctx.close();
         await stopBackend(backend);
         return `forced disconnect/reconnect, stop ${greyAt}ms grey icon rot90 bounds ok, restarts kept DOM, recovery+retry same stream, panel screen-test ok, ${classified} expected stopped-socket errors classified`;
@@ -1630,12 +1731,14 @@ async function main(): Promise<number> {
       demoSha256Before: demoBefore,
       demoSha256After: demoAfter,
       demoIntact,
+      tolerancePx: TOL,
       matrix: { total: cases.length, passed: cases.length - failedCases.length, cases },
       scenarios,
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
         cases.length === 72 &&
+        scenarios.length === 7 &&
         demoIntact,
     };
     await writeFile(join(reportDir, "report.json"), JSON.stringify(report, null, 2), "utf8");
