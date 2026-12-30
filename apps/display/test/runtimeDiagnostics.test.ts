@@ -1295,3 +1295,68 @@ describe("placement-level diagnostics (MC-003H2, D1)", () => {
     expect(runtime?.getDiagnosticsSnapshot()).toEqual([]);
   });
 });
+
+describe("diagnostic publication boundaries", () => {
+  it("reading a snapshot from the logger cannot consume a pending change", async () => {
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      logger: {
+        debug() {},
+        info() {},
+        warn() {},
+        error() {
+          runtime.getDiagnosticsSnapshot();
+        },
+      },
+    });
+    const view = consumer(runtime);
+    runtime.upsert(input({ type: "unknown.widget" }));
+    await flush();
+    expect(runtime.getDiagnosticsSnapshot()[0]?.state).toBe("unavailable");
+    view.expectInSync();
+    runtime.destroy();
+  });
+
+  it("removal during mount still reaches a consumer that observed loading", async () => {
+    const gate = deferred<void>();
+    const definition = plainDefinition({ contexts: [], destroys: 0 }, (ctx) => {
+      runtime.getDiagnosticsSnapshot();
+      runtime.remove(ctx.instanceId);
+    });
+    const runtime = createWidgetRuntime({
+      registry: makeRegistry(),
+      getLoader: () => async () => {
+        await gate.promise;
+        return { definition, css: undefined };
+      },
+    });
+    runtime.upsert(input());
+    const view = consumer(runtime);
+    await flush();
+    expect(view.map.get("instance-1")?.state).toBe("loading");
+    gate.resolve();
+    await flush();
+    expect(runtime.getDiagnosticsSnapshot()).toEqual([]);
+    view.expectInSync();
+    runtime.destroy();
+  });
+
+  it("contains a throwing type getter and reads the type only once", () => {
+    const runtime = okRuntime({ contexts: [], destroys: 0 });
+    const bad = input();
+    Object.defineProperty(bad, "type", {
+      get() {
+        throw new Error("private");
+      },
+    });
+    expect(() => runtime.upsert(bad)).not.toThrow();
+    expect(runtime.getDiagnosticsSnapshot()[0]?.state).toBe("unavailable");
+    const next = input();
+    const readType = vi.fn(() => "unknown.widget");
+    Object.defineProperty(next, "type", { get: readType });
+    runtime.upsert(next);
+    expect(readType).toHaveBeenCalledTimes(1);
+    expect(runtime.getDiagnosticsSnapshot()[0]?.type).toBe("unknown.widget");
+    runtime.destroy();
+  });
+});

@@ -449,6 +449,7 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
 
   /** Publish a changed projection into the pending batch (no-op if same). */
   function syncDiagnostic(record: InstanceRecord): void {
+    if (destroyed || records.get(record.id) !== record) return;
     const previous = record.diag;
     const current = refreshDiagnostic(record);
     if (current !== previous) {
@@ -461,7 +462,11 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     const snapshot = new Map<string, WidgetDiagnostic>();
     if (destroyed) return snapshot;
     for (const record of records.values()) {
-      const diagnostic = refreshDiagnostic(record);
+      // Reading must not commit a change before syncDiagnostic marks it dirty,
+      // or erase a previously announced loading record during mount.
+      if (record.state === "idle" || record.state === "mounting" || record.state === "destroying")
+        continue;
+      const diagnostic = record.diag;
       if (diagnostic !== null) snapshot.set(record.id, diagnostic);
     }
     return snapshot;
@@ -831,10 +836,10 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.code = code;
     record.health = "error";
     record.healthCode = null;
-    logError(code);
     // Failure and its scheduled retry publish as one coherent change.
     scheduleRecovery(record);
     syncDiagnostic(record);
+    logError(code);
   }
 
   function markUnavailable(
@@ -849,8 +854,8 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     record.code = code;
     record.health = "ok";
     record.healthCode = null;
-    logError(code);
     syncDiagnostic(record);
+    logError(code);
   }
 
   function scheduleResize(record: InstanceRecord): void {
@@ -1009,13 +1014,13 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     startLoad(record);
   }
 
-  function upsertInstance(input: WidgetRuntimeInstanceInput): void {
+  function upsertInstance(input: WidgetRuntimeInstanceInput, instanceId: string): void {
     if (destroyed) return;
 
-    let record = records.get(input.instanceId);
+    let record = records.get(instanceId);
     if (record === undefined) {
       record = {
-        id: input.instanceId,
+        id: instanceId,
         state: "idle",
         health: "ok",
         code: undefined,
@@ -1047,13 +1052,18 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
     }
     // The input type is the diagnostic type even when validation fails
     // before an `effective` input could be built (unknown type included).
-    record.diagType = typeof input.type === "string" ? input.type : "";
+    record.diagType = "";
 
     // --- Synchronous snapshot before any asynchronous pause. -------------
     let type: string;
     let effective: EffectiveInput;
     try {
       type = input.type;
+      if (typeof type !== "string") {
+        markUnavailable(record, CODE_TYPE_UNAVAILABLE, undefined);
+        return;
+      }
+      record.diagType = type;
       const entry = registry.get(type);
       if (entry === undefined) {
         markUnavailable(record, CODE_TYPE_UNAVAILABLE, undefined);
@@ -1193,13 +1203,19 @@ export function createWidgetRuntime(dependencies: WidgetRuntimeDependencies = {}
 
   function upsert(input: WidgetRuntimeInstanceInput): void {
     if (destroyed || input === null || typeof input !== "object") return;
-    if (typeof input.instanceId !== "string") return;
+    let instanceId: string;
     try {
-      upsertInstance(input);
+      instanceId = input.instanceId;
+    } catch {
+      return;
+    }
+    if (typeof instanceId !== "string") return;
+    try {
+      upsertInstance(input, instanceId);
     } finally {
       // One boundary sync per operation: intermediate states never publish
       // half-filled records, and re-entrant calls settle on the latest one.
-      const record = records.get(input.instanceId);
+      const record = records.get(instanceId);
       if (record !== undefined) syncDiagnostic(record);
     }
   }
