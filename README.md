@@ -126,18 +126,18 @@ npm start
 
 ## Команды
 
-| Команда                | Что делает                                                 |
-| ---------------------- | ---------------------------------------------------------- |
-| `npm run config:init`  | явная первая инициализация конфигурации (нужен build)      |
-| `npm run dev`          | все три приложения в dev-режиме                            |
-| `npm run build`        | shared → display → control-panel → server                  |
-| `npm start`            | production-процесс (нужен предварительный build)           |
-| `npm test`             | Vitest: health, конфиг, жизненный цикл, Socket.IO, статика |
+| Команда                 | Что делает                                                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run config:init`   | явная первая инициализация конфигурации (нужен build)                                                                                    |
+| `npm run dev`           | все три приложения в dev-режиме                                                                                                          |
+| `npm run build`         | shared → display → control-panel → server                                                                                                |
+| `npm start`             | production-процесс (нужен предварительный build)                                                                                         |
+| `npm test`              | Vitest: health, конфиг, жизненный цикл, Socket.IO, статика                                                                               |
 | `npm run test:chromium` | Отдельный (не входит в `npm test` и CI) Chromium-стенд G7 поверх собранного Backend; нужна предварительная установка браузера Playwright |
-| `npm run lint`         | ESLint по всему репозиторию                                |
-| `npm run typecheck`    | TypeScript + `vue-tsc` для Vue SFC                         |
-| `npm run format`       | Prettier, форматирование                                   |
-| `npm run format:check` | проверка форматирования                                    |
+| `npm run lint`          | ESLint по всему репозиторию                                                                                                              |
+| `npm run typecheck`     | TypeScript + `vue-tsc` для Vue SFC                                                                                                       |
+| `npm run format`        | Prettier, форматирование                                                                                                                 |
+| `npm run format:check`  | проверка форматирования                                                                                                                  |
 
 Интеграционные тесты используют динамические свободные порты (порт 0)
 и не оставляют запущенных серверов после завершения.

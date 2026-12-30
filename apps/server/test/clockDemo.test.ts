@@ -7,7 +7,11 @@ import { fileURLToPath } from "node:url";
 import { builtinWidgetRegistry, resolveSettings, type MiroliConfiguration } from "@miroli/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp, type BuiltApp } from "../src/app.js";
-import { parseConfiguration, PRIMARY_FILE_NAME, BACKUP_FILE_NAME } from "../src/configuration/index.js";
+import {
+  parseConfiguration,
+  PRIMARY_FILE_NAME,
+  BACKUP_FILE_NAME,
+} from "../src/configuration/index.js";
 
 const DEMO_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -67,7 +71,11 @@ describe("clock demo configuration (MC-003G7)", () => {
     expect(config.revision).toBe(1);
     expect(config.device).toEqual({ name: "Miroli", language: "ru-RU", timeZone: "Europe/Moscow" });
     expect(config.display.rotation).toBe(0);
-    expect(config.pages.map((p) => p.name)).toEqual(["Основная", "Мировое время", "Оформление часов"]);
+    expect(config.pages.map((p) => p.name)).toEqual([
+      "Основная",
+      "Мировое время",
+      "Оформление часов",
+    ]);
     expect(config.activePageId).toBe(config.pages[0]!.id);
     for (const page of config.pages) expect(page.background.color).toBe("#000000");
 
@@ -136,7 +144,9 @@ describe("clock demo configuration (MC-003G7)", () => {
     }
 
     const styling = config.pages[2]!.widgets;
-    expect(styling.map((w) => [w.settings.appearance, w.settings.timeFont, w.settings.dateFont])).toEqual([
+    expect(
+      styling.map((w) => [w.settings.appearance, w.settings.timeFont, w.settings.dateFont]),
+    ).toEqual([
       ["classic", "inter", "inter"],
       ["horizontal", "roboto", "roboto"],
       ["extended", "montserrat", "montserrat"],
@@ -181,7 +191,10 @@ describe("clock demo configuration (MC-003G7)", () => {
             const a = rects[i]!;
             const b = rects[j]!;
             const overlap =
-              a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+              a.x < b.x + b.width &&
+              b.x < a.x + a.width &&
+              a.y < b.y + b.height &&
+              b.y < a.y + a.height;
             expect(overlap, `${page.name}/${orientation}`).toBe(false);
           }
         }
@@ -232,7 +245,9 @@ describe("clock demo configuration (MC-003G7)", () => {
     expect(built.displayStateService.selectPage(first.page.id)).toBe("unchanged");
     expect(built.displayStateService.getSnapshot().sequence).toBe(1);
 
-    expect(built.displayStateService.selectPage("10000000-0000-4000-8000-000000000002")).toBe("changed");
+    expect(built.displayStateService.selectPage("10000000-0000-4000-8000-000000000002")).toBe(
+      "changed",
+    );
     const second = built.displayStateService.getSnapshot();
     expect(second.status).toBe("ready");
     if (second.status === "ready") {
@@ -240,7 +255,9 @@ describe("clock demo configuration (MC-003G7)", () => {
       expect(second.revision).toBe(1);
     }
 
-    expect(built.displayStateService.selectPage("10000000-0000-4000-8000-000000000003")).toBe("changed");
+    expect(built.displayStateService.selectPage("10000000-0000-4000-8000-000000000003")).toBe(
+      "changed",
+    );
     const third = built.displayStateService.getSnapshot();
     if (third.status === "ready") expect(third.page.widgets).toHaveLength(4);
 
