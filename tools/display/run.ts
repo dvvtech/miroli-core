@@ -378,6 +378,29 @@ function attachTracker(page: Page, origin: string): Tracker {
   });
   return t;
 }
+function assertTrackerCleanExceptStoppedSocket(t: Tracker, label: string): number {
+  // Intentionally stopped backend: the client's own polling retries fail
+  // with ERR_CONNECTION_REFUSED. Those exact socket.io failures are the
+  // expected disconnect evidence — classify and count them, keep every
+  // other failed request / console error as a failure.
+  const isExpected = (entry: string): boolean =>
+    entry.includes("/socket.io/") && entry.includes("ERR_CONNECTION_REFUSED");
+  const expectedFailed = t.failed.filter(isExpected);
+  const expectedConsole = t.consoleErrors.filter((e) => e.includes("ERR_CONNECTION_REFUSED"));
+  const unexpectedFailed = t.failed.filter((e) => !isExpected(e));
+  const unexpectedConsole = t.consoleErrors.filter((e) => !expectedConsole.includes(e));
+  assert(t.external.length === 0, `${label}: external requests ${JSON.stringify(t.external)}`);
+  assert(
+    unexpectedFailed.length === 0,
+    `${label}: failed requests ${JSON.stringify(unexpectedFailed)}`,
+  );
+  assert(t.pageErrors.length === 0, `${label}: pageerrors ${JSON.stringify(t.pageErrors)}`);
+  assert(
+    unexpectedConsole.length === 0,
+    `${label}: console errors ${JSON.stringify(unexpectedConsole)}`,
+  );
+  return expectedFailed.length + expectedConsole.length;
+}
 function assertTrackerClean(t: Tracker, label: string): void {
   assert(t.external.length === 0, `${label}: external requests ${JSON.stringify(t.external)}`);
   assert(t.failed.length === 0, `${label}: failed requests ${JSON.stringify(t.failed)}`);
@@ -1494,11 +1517,12 @@ async function main(): Promise<number> {
           (s) => s.screenTestHidden && s.clocks.length === 3,
           6_000,
         );
-        assertTrackerClean(tracker, "5.3 long rig");
-        assertTrackerClean(tracker2, "5.3 fresh tab");
+        const classified = assertTrackerCleanExceptStoppedSocket(tracker, "5.3 long rig");
+        assertTrackerCleanExceptStoppedSocket(tracker2, "5.3 fresh tab");
+        void classified;
         await ctx.close();
         await stopBackend(backend);
-        return `forced disconnect/reconnect, stop ${greyAt}ms grey icon rot90 bounds ok, restarts kept DOM, recovery+retry same stream, panel screen-test ok`;
+        return `forced disconnect/reconnect, stop ${greyAt}ms grey icon rot90 bounds ok, restarts kept DOM, recovery+retry same stream, panel screen-test ok, ${classified} expected stopped-socket errors classified`;
       },
     );
 
