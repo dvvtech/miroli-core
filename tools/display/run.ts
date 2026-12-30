@@ -27,6 +27,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import type { MiroliConfiguration } from "@miroli/shared";
 import type { BuiltApp } from "../../apps/server/dist/app.js";
 import { pathToFileURL } from "node:url";
+import { runH5Group, type H5Rig } from "./h5.js";
 
 type BuildAppFn = (options: {
   logger?: boolean;
@@ -618,6 +619,7 @@ async function main(): Promise<number> {
 
   const cases: CaseResult[] = [];
   const scenarios: ScenarioResult[] = [];
+  const h5Scenarios: ScenarioResult[] = [];
   const tempDirs: string[] = [];
   const backends = new Set<Backend>();
   let browser: Browser | undefined;
@@ -646,6 +648,22 @@ async function main(): Promise<number> {
         detail: err instanceof Error ? err.message : String(err),
       });
       console.log(`FAIL ${name}: ${scenarios[scenarios.length - 1]!.detail}`);
+    }
+  }
+  async function h5Scenario(name: string, fn: () => Promise<string>): Promise<void> {
+    const started = Date.now();
+    try {
+      const detail = await fn();
+      h5Scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      h5Scenarios.push({
+        name,
+        pass: false,
+        durationMs: Date.now() - started,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      console.log(`FAIL ${name}: ${h5Scenarios[h5Scenarios.length - 1]!.detail}`);
     }
   }
 
@@ -1699,6 +1717,29 @@ async function main(): Promise<number> {
       }
       return "node apps/server/dist/index.js (the npm start entry) served health/status/display";
     });
+
+    /* --------------------------- H5 scenarios ------------------------------ */
+    {
+      const rig: H5Rig = {
+        browser: browser!,
+        repoRoot: REPO_ROOT,
+        tempDirs,
+        pageIds,
+        worldWidgetIds: expectedWidgets[1]!.map((w) => w.id),
+        scenario: h5Scenario,
+        freshDataDir: () => freshDataDir(tempDirs),
+        trackBackend,
+        stopBackend,
+        attachTracker,
+        assertTrackerClean,
+        assert,
+        sleep,
+        snapshot: (page) => snapshot(page),
+        waitSnap: (page, label, pred, timeoutMs) =>
+          waitSnap(page, label, pred as (s: PageSnap) => boolean, timeoutMs),
+      };
+      await runH5Group(rig);
+    }
   } catch (err) {
     exitCode = 1;
     console.error(`FATAL: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
@@ -1724,6 +1765,12 @@ async function main(): Promise<number> {
     }
     const failedCases = cases.filter((c) => !c.pass);
     const failedScenarios = scenarios.filter((s) => !s.pass);
+    const failedH5 = h5Scenarios.filter((s) => !s.pass);
+    const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
+    const h5Exact =
+      h5Scenarios.length === 6 &&
+      new Set(h5Ids).size === 6 &&
+      ["H5-01", "H5-02", "H5-03", "H5-04", "H5-05", "H5-06"].every((id) => h5Ids.includes(id));
     const report = {
       tool: "tools/display/run.ts via npm run test:chromium",
       node: process.version,
@@ -1734,18 +1781,31 @@ async function main(): Promise<number> {
       tolerancePx: TOL,
       matrix: { total: cases.length, passed: cases.length - failedCases.length, cases },
       scenarios,
+      h5: {
+        total: h5Scenarios.length,
+        passed: h5Scenarios.length - failedH5.length,
+        exactSet: h5Exact,
+        scenarios: h5Scenarios,
+      },
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
+        failedH5.length === 0 &&
+        h5Exact &&
         cases.length === 72 &&
         scenarios.length === 7 &&
         demoIntact,
     };
     await writeFile(join(reportDir, "report.json"), JSON.stringify(report, null, 2), "utf8");
     const summary = [
-      `G7 Chromium report (outside git): ${reportDir}`,
+      `G7+H5 Chromium report (outside git): ${reportDir}`,
       `matrix: ${report.matrix.passed}/72 passed`,
+      `G7 scenarios: ${scenarios.length - failedScenarios.length}/7 passed`,
       ...scenarios.map(
+        (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
+      ),
+      `H5 scenarios: ${report.h5.passed}/6 passed (exact set: ${h5Exact})`,
+      ...h5Scenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
       `demo intact: ${demoIntact}`,
