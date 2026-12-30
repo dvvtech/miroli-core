@@ -53,6 +53,8 @@ interface Gate {
 
 const instances = new Map<string, InstanceRecord>();
 const recoveryDelays: number[] = [];
+let offers = 0;
+let resyncs = 0;
 let loadCalls = 0;
 let loadGate: Gate | null = null;
 let accelerateMode: "off" | "step" | "full" = "off";
@@ -145,6 +147,12 @@ function createSocket(options: DisplaySyncSocketOptions): DisplaySyncSocketLike 
     autoConnect: false,
     reconnection: false,
   });
+  socket.on(SOCKET_EVENTS.displayRestartOffer, () => {
+    offers++;
+  });
+  socket.on(SOCKET_EVENTS.displayDiagnosticsResync, () => {
+    resyncs++;
+  });
   const originalEmit = socket.emit.bind(socket) as (event: string, payload?: unknown) => Socket;
   const wrapped = ((event: string, payload?: unknown): Socket => {
     const body = payload as { diagnosticsSequence?: unknown } | undefined;
@@ -186,6 +194,8 @@ const control = {
   ready: true,
   state() {
     return {
+      offers,
+      resyncs,
       loadCalls,
       recoveryDelays: [...recoveryDelays],
       droppedChangedSequences: [...droppedChangedSequences],

@@ -46,6 +46,8 @@ interface H5Instance {
   gens: H5Gen[];
 }
 interface H5State {
+  offers: number;
+  resyncs: number;
   loadCalls: number;
   recoveryDelays: number[];
   droppedChangedSequences: number[];
@@ -351,10 +353,11 @@ async function h501(rig: H5Rig): Promise<string> {
   const ctx = await rig.browser.newContext({ viewport: { width: 1280, height: 720 } });
   try {
     backend.built.displayStateService.selectPage(rig.pageIds[1]!);
-    const stop = backend.built.displayDiagnostics.subscribe(() => undefined);
+    const trackers: H5Tracker[] = [];
     try {
       const openStock = async () => {
         const page = await ctx.newPage();
+        trackers.push(rig.attachTracker(page, backend.origin));
         await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
         await rig.waitSnap(page, "stock world clocks", (s) => s.clocks.length === 3);
         return page;
@@ -419,10 +422,6 @@ async function h501(rig: H5Rig): Promise<string> {
       await pageA.evaluate(() => {
         (window as unknown as Record<string, unknown>).__h5doc = "doc-A-token";
       });
-      const secondsBefore = (await rig.snapshot(pageA)).clocks.find(
-        (c) => c.id === targetId,
-      )!.second;
-
       const outcome = await restartCurrent(backend, keyA, targetId);
       rig.assert(outcome.status === "started", `H5-01: restart -> ${JSON.stringify(outcome)}`);
 
@@ -444,14 +443,18 @@ async function h501(rig: H5Rig): Promise<string> {
       );
       rig.assert(docOk, "H5-01: document A reloaded");
       // The new clock instance ticks (world page shows seconds).
-      rig.assert(secondsBefore !== "", "H5-01: target seconds not shown before restart");
+      const seconds = async () =>
+        (await rig.snapshot(pageA)).clocks.find((c) => c.id === targetId)?.second;
+      const first = await seconds();
+      rig.assert(!!first, "H5-01: no seconds on replacement clock");
       await waitFor(
         rig,
-        "H5-01 target seconds advance",
-        async () =>
-          (await rig.snapshot(pageA)).clocks.find((c) => c.id === targetId)?.second !==
-          secondsBefore,
-        5_000,
+        "H5-01 replacement clock ticks",
+        async () => {
+          const next = await seconds();
+          return !!next && next !== first;
+        },
+        5000,
       );
       await waitDiag(
         rig,
@@ -459,6 +462,8 @@ async function h501(rig: H5Rig): Promise<string> {
         "H5-01 both displays active after restart",
         (conns) =>
           conns.length === 2 &&
+          conns.some((c) => c.key === keyA) &&
+          conns.some((c) => c.key === keyB) &&
           conns.every(
             (c) =>
               c.status === "ready" &&
@@ -467,7 +472,7 @@ async function h501(rig: H5Rig): Promise<string> {
       );
       return "stock build: targeted restart replaced only the A target node; neighbour and B preserved, no reload, seconds advance, both diagnostics active";
     } finally {
-      stop();
+      for (const tracker of trackers) rig.assertTrackerClean(tracker, "H5-01");
     }
   } finally {
     await ctx.close().catch(() => undefined);
@@ -542,7 +547,6 @@ async function h502(rig: H5Rig, bundle: H5Bundle): Promise<string> {
 
     // Phase A: one controlled mount failure, real 5 s automatic retry.
     await ctlCall(page, "setFail", targetId, 1);
-    const restartAt = performance.now();
     const outcome = await restartCurrent(backend, key, targetId);
     rig.assert(outcome.status === "started", `H5-02A restart -> ${JSON.stringify(outcome)}`);
     await waitDiag(
@@ -587,7 +591,7 @@ async function h502(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       instOf(st, targetId).mounts === 2 && instOf(st, targetId).mountAttempts === 3,
       `H5-02A unexpected target counters ${JSON.stringify(instOf(st, targetId))}`,
     );
-    rig.assert(Date.now() - restartAt > 0, "unreachable");
+    collector.records.length = 0;
     rig.assert(
       st.recoveryDelays.includes(5_000),
       "H5-02A product 5000ms recovery delay was not recorded",
@@ -681,17 +685,23 @@ async function h503(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       "H5-03: mount completed while load was held",
     );
     // Loading-state restart must not create another generation either.
+    await waitDiag(
+      rig,
+      backend,
+      "H5-03 held load visible on Backend",
+      () => diagRecord(backend, key, targetId)?.state === "loading",
+    );
     const loadingOutcome = await backend.built.displayCommands.restartWidget(
       currentTarget(backend, key, targetId),
     );
     rig.assert(
-      loadingOutcome.status === "busy" ||
-        (loadingOutcome.status === "rejected" && loadingOutcome.reason === "unsupported-state"),
+      loadingOutcome.status === "rejected" && loadingOutcome.reason === "unsupported-state",
       `H5-03 restart while loading -> ${JSON.stringify(loadingOutcome)}`,
     );
-    st = await h5State(page);
     rig.assert((await h5State(page)).loadCalls === st0.loadCalls + 1, "H5-03: extra load started");
 
+    // A scheduled timeout keeps its original delay. Disable acceleration BEFORE failure.
+    await ctlCall(page, "setAccelerate", "off");
     await ctlCall(page, "releaseLoad", false);
     await waitDiag(
       rig,
@@ -713,14 +723,22 @@ async function h503(rig: H5Rig, bundle: H5Bundle): Promise<string> {
     const errRec = diagRecord(backend, key, targetId)!;
     const delay = retryDelayMs(errRec);
     rig.assert(delay >= 4_000 && delay <= 6_500, `H5-03 new-cycle delay ${delay}ms`);
-    const retryAtMs = Date.parse(errRec.retryAt!);
+    const observedErrorAt = performance.now();
 
     // Manual restart while the automatic retry is pending (respecting the
     // real 3 s command interval), then let the old deadline pass.
-    await ctlCall(page, "setAccelerate", "off");
     const waitRate = 3_100 - (performance.now() - firstCommandAt);
     if (waitRate > 0) await rig.sleep(waitRate);
     const mountsBeforeSuccess = instOf(await h5State(page), targetId).mountAttempts;
+    const pending = diagRecord(backend, key, targetId);
+    rig.assert(
+      mountsBeforeSuccess === attemptsBefore + 4 &&
+        pending?.state === "error" &&
+        pending.retryAttempt === 1 &&
+        pending.retryAt === errRec.retryAt &&
+        Date.now() < Date.parse(errRec.retryAt!),
+      "H5-03: first retry was not pending immediately before the manual restart",
+    );
     const outcome2 = await restartCurrent(backend, key, targetId);
     rig.assert(
       outcome2.status === "started",
@@ -743,7 +761,7 @@ async function h503(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       instOf(st, targetId).mountAttempts === mountsBeforeSuccess + 1,
       "H5-03: success mount count mismatch",
     );
-    const untilOldDeadline = retryAtMs + 1_200 - Date.now();
+    const untilOldDeadline = 6200 - (performance.now() - observedErrorAt);
     if (untilOldDeadline > 0) await rig.sleep(untilOldDeadline);
     st = await h5State(page);
     rig.assert(
@@ -768,6 +786,7 @@ async function h504(rig: H5Rig, bundle: H5Bundle): Promise<string> {
   try {
     opened = await openTestPage(rig, backend, bundle);
     const { page, key } = opened;
+    const baseline = await h5State(page);
     await ctlCall(page, "armDropNextChanged");
     const ok1 = await ctlCall<boolean>(page, "setHealth", targetId, "warning", "data-stale");
     rig.assert(ok1, "H5-04: widget health API unavailable (warning)");
@@ -788,7 +807,12 @@ async function h504(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       (conns) => conns.find((c) => c.key === key)?.status === "unknown",
       15_000,
     );
-    const stHeld = await h5State(page);
+    const stHeld = await waitH5(
+      rig,
+      page,
+      "H5-04 resync response intercepted",
+      (s) => s.heldSnapshots === 1,
+    );
     rig.assert(stHeld.heldSnapshots === 1, "H5-04: resync snapshot is not being held");
     rig.assert(
       stHeld.seenChangedSequences.includes(droppedSeq + 1),
@@ -824,6 +848,15 @@ async function h504(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       },
       15_000,
     );
+    const recovered = await h5State(page);
+    const original = instOf(baseline, targetId);
+    rig.assert(
+      recovered.loadCalls === baseline.loadCalls &&
+        instOf(recovered, targetId).mountAttempts === original.mountAttempts &&
+        recovered.offers === baseline.offers &&
+        recovered.resyncs === baseline.resyncs + 1,
+      "H5-04: unexpected restart, offer or resync count during recovery",
+    );
     const outcome = await restartCurrent(backend, key, targetId);
     rig.assert(
       outcome.status === "started",
@@ -837,9 +870,15 @@ async function h504(rig: H5Rig, bundle: H5Bundle): Promise<string> {
         const rec = conns
           .find((c) => c.key === key)
           ?.widgets.find((w) => w.instanceId === targetId);
-        return rec?.state === "active";
+        return rec?.state === "active" && rec.health === "ok";
       },
       10_000,
+    );
+    const restarted = await h5State(page);
+    rig.assert(
+      instOf(restarted, targetId).mounts === original.mounts + 1 &&
+        restarted.offers === baseline.offers + 1,
+      "H5-04: missing or repeated post-resync restart",
     );
     rig.assertTrackerClean(opened.tracker, "H5-04");
     return `dropped diagnostics seq ${droppedSeq}, next seq ${droppedSeq + 1} delivered and exposed the gap; addressed resync restored ready + error/data-unavailable, restart while unknown rejected diagnostics-not-ready with no side effects, restart works again after resync`;
@@ -876,20 +915,23 @@ async function h505(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       "H5-05 main page applied and old pair stale",
       async () => {
         const target = backend.built.displayCommands.getTarget(key, targetId);
-        return target?.pair?.displaySequence !== pairBefore.displaySequence;
+        return (
+          target?.status === "ready" &&
+          target.pair !== undefined &&
+          target.pair.displaySequence !== pairBefore.displaySequence &&
+          !instOf(await h5State(page), targetId).hasHealth
+        );
       },
       10_000,
     );
-    await ctlCall(page, "releaseConfirms");
-    const outcome1 = await Promise.race([
-      p1,
-      rig.sleep(12_000).then(() => {
-        throw new Error("H5-05: page-switch command never settled");
-      }),
-    ]);
     rig.assert(
-      outcome1.status !== "started",
-      `H5-05: stale command started after page switch: ${JSON.stringify(outcome1)}`,
+      (await ctlCall<number>(page, "releaseConfirms")) === 1,
+      "H5-05: missing held confirm",
+    );
+    const outcome1 = await p1;
+    rig.assert(
+      outcome1.status === "rejected" && outcome1.reason === "stale-state",
+      `H5-05: unexpected result after page switch: ${JSON.stringify(outcome1)}`,
     );
     let st = await h5State(page);
     rig.assert(
@@ -932,12 +974,7 @@ async function h505(rig: H5Rig, bundle: H5Bundle): Promise<string> {
     for (const sock of backend.built.io.sockets.sockets.values()) {
       if (sock.data.clientKind === "display") sock.disconnect(true);
     }
-    const outcome2 = await Promise.race([
-      p2,
-      rig.sleep(12_000).then(() => {
-        throw new Error("H5-05: disconnect command never settled");
-      }),
-    ]);
+    const outcome2 = await p2;
     rig.assert(
       outcome2.status === "disconnected",
       `H5-05 torn-down command -> ${JSON.stringify(outcome2)}`,
@@ -1025,7 +1062,6 @@ async function h506(rig: H5Rig, bundle: H5Bundle): Promise<string> {
     for (let i = 1; i <= 3; i++) {
       const waitRate = 3_100 - (performance.now() - lastCommandAt);
       if (i > 1 && waitRate > 0) await rig.sleep(waitRate);
-      const before = instOf(await h5State(page), targetId);
       const outcome = await restartCurrent(backend, key, targetId);
       lastCommandAt = performance.now();
       rig.assert(outcome.status === "started", `H5-06 restart ${i} -> ${JSON.stringify(outcome)}`);
@@ -1075,11 +1111,20 @@ async function h506(rig: H5Rig, bundle: H5Bundle): Promise<string> {
         `H5-06 restart ${i}: DOM accumulation ${JSON.stringify(dom)}`,
       );
       // Old generation timers are dead: its tick counter must not move.
-      const oldTicks = before.gens[before.gens.length - 1]!.ticks;
-      await rig.sleep(650);
-      const st2 = await h5State(page);
-      const oldGen = instOf(st2, targetId).gens[before.gens.length - 1]!;
-      rig.assert(oldGen.ticks === oldTicks, `H5-06 restart ${i}: stale generation timer fired`);
+      // Compare only after teardown: a tick before delivery is legitimate.
+      const st2 = await waitH5(
+        rig,
+        page,
+        "H5-06 live generation ticks",
+        (s) => instOf(s, targetId).gens[i]!.ticks >= rec.gens[i]!.ticks + 2,
+        5000,
+      );
+      rig.assert(
+        rec.gens
+          .slice(0, i)
+          .every((gen, index) => instOf(st2, targetId).gens[index]!.ticks === gen.ticks),
+        `H5-06 restart ${i}: stale generation timer fired`,
+      );
       rig.assert(
         instOf(st2, neighbourId).mounts === 1 &&
           instOf(st2, neighbourId).destroys === 0 &&
@@ -1099,6 +1144,7 @@ async function h506(rig: H5Rig, bundle: H5Bundle): Promise<string> {
       },
       10_000,
     );
+    rig.assertTrackerClean(opened.tracker, "H5-06");
     await opened.ctx.close();
     opened = undefined;
     await waitDiag(

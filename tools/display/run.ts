@@ -652,8 +652,13 @@ async function main(): Promise<number> {
   }
   async function h5Scenario(name: string, fn: () => Promise<string>): Promise<void> {
     const started = Date.now();
+    const timeout = new Error(name + ": scenario deadline exceeded");
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const detail = await fn();
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeout), 90_000);
+      });
+      const detail = await Promise.race([fn(), deadline]);
       h5Scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
       console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
     } catch (err) {
@@ -664,6 +669,10 @@ async function main(): Promise<number> {
         detail: err instanceof Error ? err.message : String(err),
       });
       console.log(`FAIL ${name}: ${h5Scenarios[h5Scenarios.length - 1]!.detail}`);
+      // Stop the group on a stuck operation. Outer finally owns all backends and the browser.
+      if (err === timeout) throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
