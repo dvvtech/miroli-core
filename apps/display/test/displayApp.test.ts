@@ -101,7 +101,12 @@ type Handler = (...args: unknown[]) => void;
 
 class FakeSocket implements DisplaySyncSocketLike {
   readonly listeners = new Map<string, Set<Handler>>();
+  readonly emitted: { event: string; payload: unknown }[] = [];
   disconnectCalls = 0;
+
+  emit(event: string, payload?: unknown): void {
+    this.emitted.push({ event, payload });
+  }
 
   on(event: string, listener: Handler): void {
     const set = this.listeners.get(event) ?? new Set<Handler>();

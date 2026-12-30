@@ -24,6 +24,12 @@ import {
   type ScreenTestPayload,
   type ServerToClientEvents,
 } from "@miroli/shared";
+import {
+  DisplayDiagnosticsPublisher,
+  type DisplayDiagnosticsSource,
+} from "./diagnosticsPublisher.js";
+
+export type { DisplayDiagnosticsSource } from "./diagnosticsPublisher.js";
 
 export type DisplaySyncStatus =
   "connecting" | "synchronizing" | "ready" | "disconnected" | "recovery";
@@ -65,6 +71,7 @@ export const DISPLAY_RETRY_MAX_DELAY_MS = 5_000;
 export interface DisplaySyncSocketLike {
   on(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
+  emit(event: string, payload?: unknown): void;
   connect(): void;
   disconnect(): void;
 }
@@ -99,6 +106,11 @@ export interface DisplaySyncClientOptions {
   onStateChange?: (snapshot: DisplaySyncSnapshot) => void;
   /** Called for each `screen:test` event on the live connection. */
   onScreenTest?: (payload: ScreenTestPayload) => void;
+  /**
+   * Local diagnostics source (MC-003H3): when present, the client
+   * publishes the applied page's diagnostics on its own socket.
+   */
+  diagnosticsSource?: DisplayDiagnosticsSource;
 }
 
 export interface DisplaySyncClient {
@@ -183,6 +195,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   readonly #onPage: DisplaySyncClientOptions["onPage"];
   readonly #onStateChange: DisplaySyncClientOptions["onStateChange"];
   readonly #onScreenTest: DisplaySyncClientOptions["onScreenTest"];
+  readonly #diagnostics: DisplayDiagnosticsPublisher | undefined;
+  #currentSocket: DisplaySyncSocketLike | undefined;
   readonly #listeners = new Set<Listener>();
 
   #status: DisplaySyncStatus = "disconnected";
@@ -279,6 +293,15 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     }
   };
 
+  readonly #handleDiagnosticsResync: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    try {
+      this.#diagnostics?.handleResync(this.#generation, ...args);
+    } catch {
+      /* Diagnostics handling never disturbs synchronisation. */
+    }
+  };
+
   readonly #handleVisibility = (): void => {
     if (!this.#running || this.#env.isHidden() || this.#pendingReady === undefined) return;
     this.#scheduleFrame();
@@ -339,6 +362,28 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
           return () => doc.removeEventListener?.("visibilitychange", callback);
         }),
     };
+    this.#diagnostics =
+      options.diagnosticsSource === undefined
+        ? undefined
+        : new DisplayDiagnosticsPublisher(options.diagnosticsSource, this.#env, {
+            emit: (event: string, payload: unknown) => this.#emitDiagnostics(event, payload),
+          });
+  }
+
+  /**
+   * Emits diagnostics only on the live socket of the current attempt.
+   * The disconnected socket's own buffering is never used for them.
+   */
+  #emitDiagnostics(event: string, payload: unknown): boolean {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return false;
+    const socket = this.#currentSocket;
+    if (socket === undefined) return false;
+    try {
+      socket.emit(event, payload);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   start(): void {
@@ -352,6 +397,12 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   stop(): void {
     if (!this.#running) return;
     this.#running = false;
+    try {
+      this.#diagnostics?.endAttempt();
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    this.#currentSocket = undefined;
     this.#generation += 1;
     this.#attemptActive = false;
     this.#transportConnected = false;
@@ -411,6 +462,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     bind("connect_error", this.#handleConnectError);
     bind(SOCKET_EVENTS.displayState, this.#handleDisplayState);
     bind(SOCKET_EVENTS.screenTest, this.#handleScreenTest);
+    // Installed with the other handlers before connect (H-D7).
+    bind(SOCKET_EVENTS.displayDiagnosticsResync, this.#handleDiagnosticsResync);
   }
 
   #beginAttempt(): void {
@@ -419,6 +472,11 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#attemptActive = true;
     this.#transportConnected = false;
     this.#established = false;
+    try {
+      this.#diagnostics?.beginAttempt(generation);
+    } catch {
+      /* A publisher failure never blocks the attempt itself. */
+    }
     this.#currentStreamId = undefined;
     this.#lastAcceptedSequence = 0;
     this.#clearRetryTimer();
@@ -433,6 +491,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     }, DISPLAY_CONNECT_TIMEOUT_MS);
     try {
       const socket = this.#createSocket();
+      this.#currentSocket = socket;
       this.#bindSocket(socket, generation);
       socket.connect();
     } catch {
@@ -442,6 +501,12 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
 
   #failAttempt(generation: number): void {
     if (!this.#running || !this.#attemptActive || generation !== this.#generation) return;
+    try {
+      this.#diagnostics?.endAttempt(generation);
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    this.#currentSocket = undefined;
     this.#attemptActive = false;
     this.#transportConnected = false;
     this.#established = false;
@@ -474,6 +539,18 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     // The parser already owns an independent copy. Clone only on outward delivery.
     this.#lastAcceptedState = value;
     this.#confirmedStatus = value.status;
+    // Publication of any previous pair stops as soon as a new state is
+    // accepted, even before its frame is applied (H-D7).
+    try {
+      this.#diagnostics?.onStateAccepted(
+        this.#generation,
+        value.streamId,
+        value.sequence,
+        value.status,
+      );
+    } catch {
+      /* Diagnostics never disturb page synchronisation. */
+    }
     if (value.status === "recovery") {
       this.#cancelPendingFrame();
       this.#status = "recovery";
@@ -518,10 +595,33 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#pendingReady = undefined;
     this.#lastShownReadyState = ready;
     this.#lastShownAt = this.#env.now();
+    let consumerFailed = false;
     try {
       this.#onPage?.(cloneState(ready));
     } catch {
+      consumerFailed = true;
       /* A consumer failure must not disturb synchronisation. */
+    }
+    // Diagnostics start only after the consumer actually applied this
+    // page without throwing — and only if no newer state superseded it
+    // during the call (a nested recovery wins).
+    if (!consumerFailed && this.#diagnostics !== undefined) {
+      const accepted = this.#lastAcceptedState;
+      if (
+        this.#running &&
+        generation === this.#generation &&
+        this.#confirmedStatus === "ready" &&
+        accepted !== undefined &&
+        accepted.status === "ready" &&
+        accepted.streamId === ready.streamId &&
+        accepted.sequence === ready.sequence
+      ) {
+        try {
+          this.#diagnostics.pageApplied(generation, ready);
+        } catch {
+          /* Diagnostics activation is isolated from synchronisation. */
+        }
+      }
     }
     // A nested recovery, including within this same generation, wins.
     if (!this.#running || generation !== this.#generation || this.#confirmedStatus !== "ready")

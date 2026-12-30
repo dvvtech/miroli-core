@@ -20,4 +20,22 @@ export {
   type SocketTransportDecision,
   type SocketTransportFacts,
 } from "./access.js";
-export { attachDisplayDelivery } from "./delivery.js";
+export { attachDisplayDelivery, type DisplayDeliveryHooks } from "./delivery.js";
+export {
+  createDisplayDiagnosticsStore,
+  DIAGNOSTICS_FIRST_SNAPSHOT_MS,
+  DIAGNOSTICS_HEARTBEAT_IDLE_MS,
+  DIAGNOSTICS_RESYNC_PAUSE_FIRST_MS,
+  DIAGNOSTICS_RESYNC_PAUSE_LATER_MS,
+  DIAGNOSTICS_RESYNC_WINDOW_MS,
+  DIAGNOSTICS_VALIDITY_MS,
+  type DisplayDiagnosticsConnection,
+  type DisplayDiagnosticsConnectionSnapshot,
+  type DisplayDiagnosticsListener,
+  type DisplayDiagnosticsNotification,
+  type DisplayDiagnosticsSnapshot,
+  type DisplayDiagnosticsStatus,
+  type DisplayDiagnosticsStore,
+  type DisplayDiagnosticsStoreDependencies,
+} from "./diagnostics.js";
+export { attachDisplayDiagnostics, type DiagnosticsSocketLike } from "./diagnosticsAttach.js";

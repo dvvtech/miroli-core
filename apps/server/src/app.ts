@@ -22,9 +22,12 @@ import { parseDevDisplayIps } from "./config.js";
 import { toConfigurationStatusResponse } from "./configurationStatus.js";
 import {
   attachDisplayDelivery,
+  attachDisplayDiagnostics,
+  createDisplayDiagnosticsStore,
   createDisplayStateService,
   evaluateSocketTransport,
   resolveClientKind,
+  type DisplayDiagnosticsStore,
   type DisplayStateService,
 } from "./display/index.js";
 
@@ -55,6 +58,8 @@ export interface BuiltApp {
   configurationManager: ConfigurationManager;
   /** In-memory display state source for delivery (tests/internal commands). */
   displayStateService: DisplayStateService;
+  /** In-memory per-connection Display diagnostics (MC-003H3, internal only). */
+  displayDiagnostics: DisplayDiagnosticsStore;
   close: () => Promise<void>;
 }
 
@@ -208,6 +213,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // can connect. If wiring the transport below fails, its subscription
   // on the manager is released again.
   const displayStateService = createDisplayStateService(configurationManager);
+  const displayDiagnostics = createDisplayDiagnosticsStore({
+    onLog: (reason) => app.log.warn({ diagnosticsReason: reason }, "display diagnostics rejected"),
+  });
   const devDisplayIps =
     process.env.NODE_ENV === "development"
       ? [...(options.devDisplayIps ?? parseDevDisplayIps())]
@@ -291,6 +299,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // emission (first snapshot included). Non-display and ineligible
       // sockets get no subscription at all.
       let cleanupDelivery: (() => void) | undefined;
+      let cleanupDiagnostics: (() => void) | undefined;
       if (kind === "display") {
         const id = sessionIds.get(socket.request);
         const canDeliver = (): boolean => {
@@ -303,7 +312,22 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           );
         };
         if (canDeliver()) {
-          cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver);
+          // Diagnostics reception is installed before the first state
+          // emission (H-D6): the connection exists, its handlers are
+          // bound, and only then does delivery synchronously install
+          // the expected pair before every send.
+          const diagnosticsConnection = displayDiagnostics.createConnection({
+            canParticipate: canDeliver,
+            sendResync: (payload) => {
+              if (!canDeliver()) return;
+              socket.emit(SOCKET_EVENTS.displayDiagnosticsResync, payload);
+            },
+          });
+          cleanupDiagnostics = attachDisplayDiagnostics(socket, diagnosticsConnection);
+          cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver, {
+            onBeforeSend: (state) => diagnosticsConnection.noteSent(state),
+            onSendFailed: (state) => diagnosticsConnection.noteSentFailed(state),
+          });
         }
       }
 
@@ -327,6 +351,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
       socket.on("disconnect", () => {
         cleanupDelivery?.();
+        cleanupDiagnostics?.();
         app.log.info(
           { socketId: socket.id, clientKind: socket.data.clientKind },
           "socket disconnected",
@@ -334,6 +359,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
     });
   } catch (error) {
+    displayDiagnostics.destroy();
     displayStateService.destroy();
     throw error;
   }
@@ -350,6 +376,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
       sessions.clear();
+      displayDiagnostics.destroy();
       displayStateService.destroy();
       io.removeAllListeners("connection");
       // A user-triggered retry in flight is awaited, never abandoned.
@@ -360,5 +387,5 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     return closing;
   };
 
-  return { app, io, version, configurationManager, displayStateService, close };
+  return { app, io, version, configurationManager, displayStateService, displayDiagnostics, close };
 }

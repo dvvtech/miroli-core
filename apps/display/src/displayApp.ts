@@ -29,7 +29,7 @@ export interface MountDisplayDependencies {
   /** Extra sync options (url, socket factory, environment) for tests. */
   readonly syncOptions?: Omit<
     DisplaySyncClientOptions,
-    "onPage" | "onStateChange" | "onScreenTest"
+    "onPage" | "onStateChange" | "onScreenTest" | "diagnosticsSource"
   >;
   /** Placement dependencies (runtime/registry/loaders) for tests. */
   readonly placementDependencies?: WidgetPlacementDependencies;
@@ -133,6 +133,9 @@ export function mountDisplay(
       if (destroyed) return;
       service.showScreenTest();
     },
+    // H3: the applied page's Runtime diagnostics go out on this same
+    // socket, only after `layer.apply` above succeeded for the pair.
+    diagnosticsSource: layer,
   });
 
   client.start();

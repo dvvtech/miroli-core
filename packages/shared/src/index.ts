@@ -1,4 +1,10 @@
 import type { DisplayState } from "./displayState.js";
+import type {
+  DisplayDiagnosticsChangedMessage,
+  DisplayDiagnosticsHeartbeatMessage,
+  DisplayDiagnosticsResyncMessage,
+  DisplayDiagnosticsSnapshotMessage,
+} from "./displayDiagnostics.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -72,6 +78,10 @@ export const SOCKET_EVENTS = {
   screenTestRequest: "screen:test-request",
   screenTest: "screen:test",
   displayState: "display:state",
+  displayDiagnosticsSnapshot: "display:diagnostics:snapshot",
+  displayDiagnosticsChanged: "display:diagnostics:changed",
+  displayDiagnosticsHeartbeat: "display:diagnostics:heartbeat",
+  displayDiagnosticsResync: "display:diagnostics:resync",
 } as const;
 
 export interface ScreenTestRequestPayload {
@@ -84,11 +94,17 @@ export interface ScreenTestPayload {
 
 export interface ClientToServerEvents {
   [SOCKET_EVENTS.screenTestRequest]: (payload: ScreenTestRequestPayload) => void;
+  [SOCKET_EVENTS.displayDiagnosticsSnapshot]: (payload: DisplayDiagnosticsSnapshotMessage) => void;
+  [SOCKET_EVENTS.displayDiagnosticsChanged]: (payload: DisplayDiagnosticsChangedMessage) => void;
+  [SOCKET_EVENTS.displayDiagnosticsHeartbeat]: (
+    payload: DisplayDiagnosticsHeartbeatMessage,
+  ) => void;
 }
 
 export interface ServerToClientEvents {
   [SOCKET_EVENTS.screenTest]: (payload: ScreenTestPayload) => void;
   [SOCKET_EVENTS.displayState]: (payload: DisplayState) => void;
+  [SOCKET_EVENTS.displayDiagnosticsResync]: (payload: DisplayDiagnosticsResyncMessage) => void;
 }
 
 export interface SocketData {
@@ -96,6 +112,7 @@ export interface SocketData {
 }
 
 export * from "./configuration.js";
+export * from "./displayDiagnostics.js";
 export * from "./displayState.js";
 export * from "./widgets/diagnostics.js";
 export * from "./widgets/manifest.js";

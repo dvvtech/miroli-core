@@ -34,10 +34,22 @@ type DisplaySocket = Socket<
  * state. Returns an idempotent cleanup that unsubscribes and detaches
  * the disconnect hook.
  */
+export interface DisplayDeliveryHooks {
+  /**
+   * Called synchronously right before a state is emitted, so the
+   * diagnostics receiver can install the expected pair before any fast
+   * client answer (MC-003H3). Repeated states are deduplicated there.
+   */
+  onBeforeSend?: ((state: DisplayState) => void) | undefined;
+  /** Called when the emission itself threw; the pair must be rolled back. */
+  onSendFailed?: ((state: DisplayState) => void) | undefined;
+}
+
 export function attachDisplayDelivery(
   socket: DisplaySocket,
   service: DisplayStateService,
   canDeliver: () => boolean,
+  hooks: DisplayDeliveryHooks = {},
 ): () => void {
   let active = true;
   let initializing = true;
@@ -80,11 +92,25 @@ export function attachDisplayDelivery(
           sentSequence = 0;
         }
         // Consume the sequence before emitting so a reentrant or repeated
-        // delivery of the same state can never emit it twice.
+        // delivery of the same state can never emit it twice. The H3
+        // expected pair is installed in the same synchronous section
+        // before the emission and rolled back if the emission throws:
+        // a state the client never received must not be treated as the
+        // pair its diagnostics will describe.
         sentSequence = current.sequence;
+        try {
+          hooks.onBeforeSend?.(current);
+        } catch {
+          /* A diagnostics hook failure must not block G3 delivery. */
+        }
         try {
           socket.emit(SOCKET_EVENTS.displayState, current);
         } catch {
+          try {
+            hooks.onSendFailed?.(current);
+          } catch {
+            /* Rollback errors never block delivery either. */
+          }
           /* A failing socket must not break the publisher or other clients. */
         }
         current = pending;

@@ -38,6 +38,8 @@ import type {
 } from "@miroli/shared";
 import {
   createWidgetRuntime,
+  type WidgetDiagnostic,
+  type WidgetDiagnosticsChange,
   type WidgetRuntime,
   type WidgetRuntimeDependencies,
 } from "../runtime/runtime";
@@ -103,6 +105,13 @@ export interface WidgetPlacementLayer {
   resize(size?: AvailableSize): void;
   /** Release Runtime, owned DOM and observers. Safe to call repeatedly. */
   destroy(): void;
+  /**
+   * Synchronous H2 diagnostics snapshot of this layer's Runtime
+   * (MC-003H3 narrow interface); empty after `destroy()`.
+   */
+  getDiagnosticsSnapshot(): readonly WidgetDiagnostic[];
+  /** Subscribe to further Runtime diagnostics changes; idempotent unsubscribe. */
+  subscribeDiagnostics(listener: (change: WidgetDiagnosticsChange) => void): () => void;
 }
 
 interface DesiredWidget {
@@ -437,6 +446,24 @@ export function createWidgetPlacementLayer(
     applyResolved(lastInput, size ?? measure());
   }
 
+  function getDiagnosticsSnapshot(): readonly WidgetDiagnostic[] {
+    if (destroyed) return Object.freeze([]);
+    try {
+      return runtime.getDiagnosticsSnapshot();
+    } catch {
+      return Object.freeze([]);
+    }
+  }
+
+  function subscribeDiagnostics(listener: (change: WidgetDiagnosticsChange) => void): () => void {
+    if (destroyed) return () => undefined;
+    try {
+      return runtime.subscribeDiagnostics(listener);
+    } catch {
+      return () => undefined;
+    }
+  }
+
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
@@ -460,5 +487,5 @@ export function createWidgetPlacementLayer(
     }
   }
 
-  return { apply, resize, destroy };
+  return { apply, resize, destroy, getDiagnosticsSnapshot, subscribeDiagnostics };
 }
