@@ -193,6 +193,17 @@ class Harness {
   get pendingTimers(): number {
     return this.#timers.length;
   }
+  /** Pending timer entries (for capturing a soon-to-be-replaced callback). */
+  timerEntries(): { id: number; at: number; cb: () => void }[] {
+    return [...this.#timers];
+  }
+  /** Jump time without firing timers (delayed timers in a hidden tab). */
+  jump(ms: number): void {
+    this.time += ms;
+  }
+  emitVisibility(): void {
+    for (const cb of [...this.#visibility]) cb();
+  }
 }
 
 async function flush(): Promise<void> {
@@ -206,13 +217,17 @@ interface Rig {
   rec: Recorded;
   otherRec: Recorded;
   app: MountedDisplay;
-  screenTestTimers: Map<number, () => void>;
   resolveDeferred(value: {
     definition: WidgetDefinition<{ label: string }>;
     css: string | undefined;
   }): void;
-  runScreenTestTimers(): void;
   pageEl(): HTMLElement;
+  prePageEl(): HTMLElement;
+  screenTestEl(): HTMLElement;
+  disconnectedIconEl(): HTMLElement;
+  warningIconEl(): HTMLElement;
+  serviceCanvasEl(): HTMLElement;
+  captionText(): string;
   setSize(width: number, height: number): void;
   reportSize(width: number, height: number): void;
   canvasEl(): HTMLElement;
@@ -229,16 +244,18 @@ function runRuntimeFrames(): void {
   for (const cb of cbs) cb(0);
 }
 
-function makeRig(options: { realClock?: boolean; deferredLoader?: boolean } = {}): Rig {
+function makeRig(
+  options: { realClock?: boolean; deferredLoader?: boolean; startTime?: number } = {},
+): Rig {
   const harness = new Harness();
+  harness.time = options.startTime ?? 0;
   const sockets: FakeSocket[] = [];
   const rec: Recorded = { contexts: [], updates: [], destroys: 0 };
   const otherRec: Recorded = { contexts: [], updates: [], destroys: 0 };
   const root = document.createElement("div");
   document.body.append(root);
 
-  const screenTestTimers = new Map<number, () => void>();
-  let timerSeq = 0;
+  const env = harness.environment();
 
   let resolveDeferred:
     | ((v: { definition: WidgetDefinition<{ label: string }>; css: string | undefined }) => void)
@@ -282,7 +299,7 @@ function makeRig(options: { realClock?: boolean; deferredLoader?: boolean } = {}
 
   const app = mountDisplay(root, {
     syncOptions: {
-      environment: harness.environment(),
+      environment: env,
       createSocket: () => {
         const socket = new FakeSocket();
         sockets.push(socket);
@@ -290,14 +307,10 @@ function makeRig(options: { realClock?: boolean; deferredLoader?: boolean } = {}
       },
     },
     placementDependencies,
-    setTimeout: (cb) => {
-      const id = ++timerSeq;
-      screenTestTimers.set(id, cb);
-      return id;
-    },
-    clearTimeout: (handle) => {
-      screenTestTimers.delete(handle as number);
-    },
+    // One fake clock/timer set for the sync client and the service layer.
+    now: env.now,
+    setTimeout: env.setTimeout,
+    clearTimeout: env.clearTimeout,
   });
 
   const pageEl = () => {
@@ -318,13 +331,18 @@ function makeRig(options: { realClock?: boolean; deferredLoader?: boolean } = {}
     rec,
     otherRec,
     app,
-    screenTestTimers,
-    runScreenTestTimers() {
-      const cbs = [...screenTestTimers.values()];
-      screenTestTimers.clear();
-      for (const cb of cbs) cb();
-    },
     pageEl,
+    prePageEl: () => root.querySelector<HTMLElement>(".display-service-prepage")!,
+    screenTestEl: () => root.querySelector<HTMLElement>(".display-screen-test")!,
+    disconnectedIconEl: () =>
+      root.querySelector<HTMLElement>(".display-service-indicator-disconnected")!,
+    warningIconEl: () => root.querySelector<HTMLElement>(".display-service-indicator-warning")!,
+    serviceCanvasEl: () => root.querySelector<HTMLElement>(".display-service-canvas")!,
+    captionText: () =>
+      [...root.querySelectorAll<HTMLElement>(".display-service-caption-line")]
+        .filter((el) => !el.hidden)
+        .map((el) => el.textContent)
+        .join("|"),
     setSize,
     reportSize(width, height) {
       setSize(width, height);
@@ -389,7 +407,7 @@ describe("working page (G5) — control sequence", () => {
     runRuntimeFrames();
     expect(rec.contexts).toHaveLength(2);
     expect(rig.outer(W_CLOCK)).toBeDefined();
-    expect((rig.root.querySelector(".display-splash") as HTMLElement).hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(true);
     const clockCtx = rec.contexts[0] as Ctx;
     const neighborCtx = rec.contexts[1] as Ctx;
     const clockHost = rig.outer(W_CLOCK)?.firstElementChild;
@@ -444,11 +462,14 @@ describe("working page (G5) — control sequence", () => {
     expect(rig.outer(W_CLOCK)).toBeDefined();
     expect(clockCtx.signal.aborted).toBe(false);
     expect(rec.destroys).toBe(0);
+    // Recovery after a shown page: single yellow warning (G6), page kept.
+    expect(rig.warningIconEl().hidden).toBe(false);
+    expect(rig.disconnectedIconEl().hidden).toBe(true);
     sockets[0]!.sendScreenTest();
-    const testEl = rig.root.querySelector<HTMLElement>(".display-screen-test")!;
-    expect(testEl.hidden).toBe(false);
-    rig.runScreenTestTimers();
-    expect(testEl.hidden).toBe(true);
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.advance(3000);
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.warningIconEl().hidden).toBe(false);
     expect(rig.outer(W_CLOCK)).toBeDefined(); // expiry restores nothing over the page
 
     // Step 5: S/6 empty B with a different background. Only the background.
@@ -531,27 +552,31 @@ describe("working page (G5) — control sequence", () => {
     const socket = rig.sockets[0]!;
     socket.serverConnect();
     socket.send({ status: "recovery", streamId: STREAM_S, sequence: 1 });
-    const splashMsg = rig.root.querySelector<HTMLElement>(".display-splash-message")!;
-    expect(splashMsg.hidden).toBe(false);
-    expect(splashMsg.textContent).toContain("панель управления");
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.captionText()).toBe(
+      "Не удалось загрузить настройки зеркала.|Откройте панель управления для восстановления.",
+    );
+    expect(rig.root.querySelector(".display-service-logo")!.textContent).toBe("Miroli");
 
-    // Screen test is visible already in recovery, before any page.
+    // Screen test is visible already in recovery, before any page, and
+    // visually replaces the splash without changing its state.
     socket.sendScreenTest();
-    const testEl = rig.root.querySelector<HTMLElement>(".display-screen-test")!;
-    expect(testEl.hidden).toBe(false);
-    rig.runScreenTestTimers();
-    expect(testEl.hidden).toBe(true);
-    expect(splashMsg.hidden).toBe(false);
+    expect(rig.screenTestEl().hidden).toBe(false);
+    expect(rig.prePageEl().hidden).toBe(true);
+    rig.harness.advance(3000);
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.captionText()).toContain("панель управления");
 
     socket.send(ready(STREAM_S, 2, PAGE_A, [displayWidget()]));
     rig.harness.runFrames();
     await flush();
-    expect((rig.root.querySelector(".display-splash") as HTMLElement).hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(true);
     expect(rig.rec.contexts).toHaveLength(1);
 
     // Later disconnect/recovery never covers the shown page again.
     socket.fire("disconnect", "gone");
-    expect((rig.root.querySelector(".display-splash") as HTMLElement).hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(true);
     expect(rig.outer(W_CLOCK)).toBeDefined();
   });
 
@@ -745,21 +770,290 @@ describe("working page (G5) — control sequence", () => {
     const socket = rig.sockets[0]!;
     socket.serverConnect();
     socket.sendScreenTest();
-    const expired = [...rig.screenTestTimers.values()][0]!;
+    // The screen-test timer is due at 3 000 ms (the G4 snapshot timer at
+    // 10 000 ms is also pending); capture its callback before repeating.
+    const expiredEntry = rig.harness.timerEntries().find((t) => t.at === 3000);
+    expect(expiredEntry).toBeDefined();
+    const expired = expiredEntry!.cb;
     socket.sendScreenTest();
-    expect(rig.screenTestTimers.size).toBe(1);
     socket.send(ready(STREAM_S, 1, PAGE_B, []));
     rig.harness.runFrames();
     await flush();
-    const overlay = rig.root.querySelector<HTMLElement>(".display-screen-test")!;
-    expired();
-    expect(overlay.hidden).toBe(false);
-    rig.runScreenTestTimers();
-    expect(overlay.hidden).toBe(true);
-    expect(rig.root.querySelector<HTMLElement>(".display-splash")!.hidden).toBe(true);
+    expired(); // stale callback must not end the repeated confirmation
+    expect(rig.screenTestEl().hidden).toBe(false);
+    rig.harness.advance(2999);
+    expect(rig.screenTestEl().hidden).toBe(false);
+    rig.harness.advance(1);
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(true);
     socket.sendScreenTest();
     rig.app.destroy();
-    expect(rig.screenTestTimers.size).toBe(0);
+    expect(rig.harness.pendingTimers).toBe(0);
+  });
+
+  it("G6: startup captions follow startedAt across reconnects and invalid data", async () => {
+    rig = makeRig({ startTime: 4000 });
+    const { harness, sockets } = rig;
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.captionText()).toBe("");
+    sockets[0]!.serverConnect();
+    harness.advance(9000);
+    sockets[0]!.send({ nonsense: true }); // invalid: must not restart anything
+    harness.advance(999);
+    expect(rig.captionText()).toBe("");
+    harness.advance(1); // 10 000 ms after the non-zero startedAt
+    expect(rig.captionText()).toBe("Подключение…");
+    harness.advance(19_999);
+    expect(rig.captionText()).toBe("Подключение…");
+    harness.advance(1); // 30 000 ms
+    expect(rig.captionText()).toBe("Ожидание подключения к зеркалу");
+    expect(rig.prePageEl().hidden).toBe(false);
+  });
+
+  it("G6: returning from a hidden tab lands on the current phase, ready stays neutral", async () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    harness.hidden = true;
+    sockets[0]!.serverConnect();
+    sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    // Frame is pending for the hidden tab: neutral logo, no timeout caption.
+    harness.jump(40_000);
+    harness.hidden = false; // the tab becomes visible again
+    harness.emitVisibility();
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.captionText()).toBe("");
+    harness.runFrames();
+    await flush();
+    expect(rig.prePageEl().hidden).toBe(true);
+    // And without a ready snapshot, a late return shows the waiting phase directly.
+    const rig2 = makeRig();
+    rig2.harness.jump(35_000);
+    rig2.harness.emitVisibility();
+    expect(rig2.captionText()).toBe("Ожидание подключения к зеркалу");
+    rig2.app.destroy();
+    rig2.root.remove();
+  });
+
+  it("G6: first recovery survives disconnect and handshake, empty page clears it", async () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.send({ status: "recovery", streamId: STREAM_S, sequence: 1 });
+    expect(rig.captionText()).toContain("Не удалось загрузить настройки");
+    sockets[0]!.fire("disconnect", "gone");
+    harness.advance(1000); // retry attempt
+    sockets[sockets.length - 1]!.serverConnect(); // handshake without a snapshot
+    expect(rig.captionText()).toContain("Не удалось загрузить настройки");
+    sockets[sockets.length - 1]!.send(ready(STREAM_T, 1, PAGE_B, []));
+    harness.runFrames();
+    await flush();
+    expect(rig.prePageEl().hidden).toBe(true);
+    expect(rig.captionText()).toBe("");
+    expect(rig.disconnectedIconEl().hidden).toBe(true);
+    expect(rig.warningIconEl().hidden).toBe(true);
+    harness.advance(5000); // the splash never returns
+    expect(rig.prePageEl().hidden).toBe(true);
+  });
+
+  it("G6: grey icon at exactly 30 s without sync, cleared on confirmed ready", async () => {
+    rig = makeRig();
+    const { harness, sockets, rec } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    harness.runFrames();
+    await flush();
+    expect(rec.contexts).toHaveLength(1);
+    const ctx = rec.contexts[0] as Ctx;
+    const host = rig.outer(W_CLOCK)?.firstElementChild;
+    sockets[0]!.fire("disconnect", "gone");
+    harness.advance(1000);
+    sockets[sockets.length - 1]!.serverConnect(); // handshake alone does not resync
+    harness.advance(28_999);
+    expect(rig.disconnectedIconEl().hidden).toBe(true);
+    harness.advance(1);
+    expect(rig.disconnectedIconEl().hidden).toBe(false);
+    expect(rig.warningIconEl().hidden).toBe(true);
+    expect(rig.root.querySelectorAll(".display-service-indicator:not([hidden])")).toHaveLength(1);
+    // Reconnect with the same stream/sequence pair on the new connection.
+    harness.advance(6000);
+    const socket = sockets[sockets.length - 1]!;
+    socket.serverConnect();
+    socket.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    expect(rig.disconnectedIconEl().hidden).toBe(true); // cleared at confirmation
+    harness.runFrames();
+    await flush();
+    expect(rec.contexts).toHaveLength(1);
+    expect(ctx.signal.aborted).toBe(false);
+    expect(rig.outer(W_CLOCK)?.firstElementChild).toBe(host);
+  });
+
+  it("G6: recovery warning outranks a long disconnect; pending page and rotation kept", async () => {
+    rig = makeRig();
+    const { harness, sockets, rec } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()], { rotation: 90 }));
+    harness.runFrames();
+    await flush();
+    const ctx = rec.contexts[0] as Ctx;
+    sockets[0]!.send(
+      ready(STREAM_S, 2, PAGE_B, [], {
+        rotation: 0,
+        page: { id: PAGE_B, background: { color: "#FF0000" }, widgets: [] },
+      } as Partial<DisplayReadyState>),
+    );
+    sockets[0]!.send({ status: "recovery", streamId: STREAM_S, sequence: 3 });
+    harness.runFrames();
+    await flush();
+    expect(rig.warningIconEl().hidden).toBe(false);
+    expect(rig.serviceCanvasEl().style.transform).toContain("rotate(90deg)");
+    sockets[0]!.fire("disconnect", "gone");
+    harness.advance(60_000);
+    expect(rig.warningIconEl().hidden).toBe(false);
+    expect(rig.disconnectedIconEl().hidden).toBe(true);
+    expect(rig.canvasEl().style.backgroundColor).not.toBe("rgb(255, 0, 0)");
+    expect(ctx.signal.aborted).toBe(false);
+    harness.advance(6000);
+    const socket = sockets[sockets.length - 1]!;
+    socket.serverConnect();
+    socket.send(ready(STREAM_T, 1, PAGE_A, [displayWidget()], { rotation: 90 }));
+    expect(rig.warningIconEl().hidden).toBe(true); // gone at confirmation, before the frame
+    harness.runFrames();
+    await flush();
+    expect(rig.outer(W_CLOCK)).toBeDefined();
+    expect(ctx.signal.aborted).toBe(false);
+    expect(rig.serviceCanvasEl().style.transform).toContain("rotate(90deg)");
+  });
+
+  it("G6: an erroring widget does not trigger the general indicator", async () => {
+    rig = makeRig();
+    rig.sockets[0]!.serverConnect();
+    rig.sockets[0]!.send(
+      ready(STREAM_S, 1, PAGE_A, [
+        displayWidget({ id: "c07ad522-7a8a-4043-829d-e40c4e6d2237", type: "miroli.unknown" }),
+        displayWidget({ id: W_NEIGHBOR, settings: { label: "Good" } }),
+      ]),
+    );
+    rig.harness.runFrames();
+    await flush();
+    expect(rig.rec.contexts.map((c) => c.instanceId)).toEqual([W_NEIGHBOR]);
+    expect(rig.disconnectedIconEl().hidden).toBe(true);
+    expect(rig.warningIconEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(true);
+  });
+
+  it("G6: screen test repeats extend to 5 s from the first event and never reapplies the page", async () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.sendScreenTest();
+    const firstEntry = harness.timerEntries().find((t) => t.at === 3000);
+    expect(firstEntry).toBeDefined();
+    const firstTimer = firstEntry!.cb;
+    harness.advance(2000);
+    sockets[0]!.sendScreenTest();
+    firstTimer(); // forced stale callback: must not hide the new confirmation
+    expect(rig.screenTestEl().hidden).toBe(false);
+    expect(rig.prePageEl().hidden).toBe(true); // single "Miroli" while testing
+    harness.advance(2999); // 4 999 ms from the first command
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.advance(1); // 5 000 ms from the first command
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.rec.contexts).toHaveLength(0); // the test itself applied nothing
+  });
+
+  it("G6: crossing the 30 s threshold under the confirmation applies only after it ends", async () => {
+    rig = makeRig();
+    const { harness, sockets, rec } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    harness.runFrames();
+    await flush();
+    const host = rig.outer(W_CLOCK)?.firstElementChild;
+    sockets[0]!.fire("disconnect", "gone");
+    harness.advance(28_000);
+    const socket = sockets[sockets.length - 1]!;
+    socket.serverConnect(); // transport up, no snapshot: syncLostAt is preserved
+    harness.advance(1000);
+    socket.sendScreenTest();
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.advance(1000); // the 30 s threshold passes underneath
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.advance(2000); // confirmation ends 30+2 s after the loss
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.disconnectedIconEl().hidden).toBe(false);
+    expect(rec.contexts).toHaveLength(1);
+    expect(rig.outer(W_CLOCK)?.firstElementChild).toBe(host);
+  });
+
+  it("G6: geometry follows the logical canvas at every rotation, zero area and resize", async () => {
+    for (const rotation of [0, 90, 180, 270] as const) {
+      const current = makeRig();
+      rig = current;
+      current.setSize(1280, 720);
+      current.sockets[0]!.serverConnect();
+      current.sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, [], { rotation }));
+      current.harness.runFrames();
+      await flush();
+      const transform = current.serviceCanvasEl().style.transform;
+      expect(transform).toContain(`rotate(${rotation}deg)`);
+      expect(transform).toContain("scale(0.6666666666666666)");
+      current.sockets[0]!.fire("disconnect", "gone");
+      current.harness.advance(30_000);
+      const icon = current.disconnectedIconEl();
+      expect(icon.hidden).toBe(false);
+      // 24 logical px with 24 logical px offsets, scaled by the canvas.
+      expect(icon.style.width).toBe("24px");
+      expect(icon.style.height).toBe("24px");
+      expect(icon.style.right).toBe("24px");
+      expect(icon.style.bottom).toBe("24px");
+      // Zero area, then back, without any Backend traffic.
+      current.reportSize(0, 0);
+      expect(current.serviceCanvasEl().style.visibility).toBe("hidden");
+      current.reportSize(1280, 720);
+      expect(current.serviceCanvasEl().style.visibility).not.toBe("hidden");
+      expect(current.disconnectedIconEl().hidden).toBe(false);
+      current.app.destroy();
+      current.root.remove();
+    }
+    // Fractional scale in portrait.
+    rig = makeRig();
+    rig.setSize(720, 1280);
+    rig.sockets[0]!.serverConnect();
+    rig.sockets[0]!.send(ready(STREAM_S, 1, PAGE_A, []));
+    rig.harness.runFrames();
+    await flush();
+    expect(rig.serviceCanvasEl().style.transform).toContain("scale(0.6666666666666666)");
+    expect(rig.serviceCanvasEl().style.width).toBe("1080px");
+    expect(rig.serviceCanvasEl().style.height).toBe("1920px");
+  });
+
+  it("G6: destroy cancels timers and subscriptions; late events are inert; remount is single", async () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    sockets[0]!.serverConnect();
+    sockets[0]!.sendScreenTest();
+    const captured = harness.timerEntries().map((t) => t.cb);
+    const staleHandlers = sockets[0]!.handlers(SOCKET_EVENTS.displayState);
+    rig.app.destroy();
+    rig.app.destroy();
+    expect(rig.root.querySelector(".display-service")).toBeNull();
+    expect(harness.pendingTimers).toBe(0);
+    expect(harness.visibilityListeners).toBe(0);
+    for (const cb of captured) cb();
+    for (const handler of staleHandlers) handler(ready(STREAM_S, 9, PAGE_A, []));
+    harness.runFrames();
+    await flush();
+    expect(rig.rec.contexts).toHaveLength(0);
+    const remounted = makeRigOn(rig.root, harness, sockets, rig.rec, rig);
+    rig = remounted;
+    expect(rig.root.querySelectorAll(".display-service")).toHaveLength(1);
+    sockets[sockets.length - 1]!.serverConnect();
+    sockets[sockets.length - 1]!.send(ready(STREAM_S, 1, PAGE_A, [displayWidget()]));
+    harness.runFrames();
+    await flush();
+    expect(rig.rec.contexts).toHaveLength(1);
+    expect(rig.prePageEl().hidden).toBe(true);
   });
 
   it("suppresses the context menu in the work area", async () => {

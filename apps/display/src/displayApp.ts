@@ -1,12 +1,13 @@
 /**
- * Working `/display/` page assembly (MC-003G5).
+ * Working `/display/` page assembly (MC-003G5 + MC-003G6 service layer).
  *
  * One sync client (G4) feeds one Placement layer; only `onPage(ready)`
- * reaches Placement. Connection/service states never clear the shown
- * page: `onStateChange` is used only to swap the pre-first-page splash
- * for the brief recovery note. The G6 service layer (D8 thresholds,
- * icons) is not implemented here; the temporary screen-test overlay is
- * the former MC-001 message shown for three seconds.
+ * reaches Placement, with the rotation of that delivered page. The G6
+ * service layer above the page consumes the same client's
+ * `onStateChange` snapshots and `onScreenTest` events: pre-first-page
+ * splash/recovery on black, a single corner indicator after a page was
+ * shown, and the 3 s screen-test confirmation. Connection loss never
+ * clears the shown page, its background, rotation or widget timers.
  *
  * Importing this module starts nothing: call {@link mountDisplay}.
  */
@@ -20,6 +21,7 @@ import {
   type WidgetPlacementDependencies,
   type WidgetPlacementLayer,
 } from "./placement/widgetPlacement";
+import { createServiceLayer, type ServiceLayer } from "./service/serviceLayer";
 
 export interface MountDisplayDependencies {
   /** Sync-client factory; defaults to the real G4 client. */
@@ -31,9 +33,13 @@ export interface MountDisplayDependencies {
   >;
   /** Placement dependencies (runtime/registry/loaders) for tests. */
   readonly placementDependencies?: WidgetPlacementDependencies;
-  /** Timer injection for the screen-test overlay; defaults to globals. */
+  /** Timer injection shared with the service layer; defaults to the sync environment, then globals. */
   readonly setTimeout?: (callback: () => void, delayMs: number) => unknown;
   readonly clearTimeout?: (handle: unknown) => void;
+  /** Monotonic clock shared with the sync client; defaults to its environment, then `performance.now()`. */
+  readonly now?: () => number;
+  /** Visibility subscription shared with the sync client; defaults to its environment, then the document. */
+  readonly onVisibilityChange?: (callback: () => void) => () => void;
 }
 
 export interface MountedDisplay {
@@ -41,26 +47,28 @@ export interface MountedDisplay {
   destroy(): void;
 }
 
-export const SCREEN_TEST_VISIBLE_MS = 3000;
-
-const RECOVERY_MESSAGE =
-  "Не удалось загрузить настройки зеркала. Откройте панель управления для восстановления.";
+export { SCREEN_TEST_VISIBLE_MS } from "./service/serviceLayer";
 
 export function mountDisplay(
   root: HTMLElement,
   dependencies: MountDisplayDependencies = {},
 ): MountedDisplay {
   const doc = root.ownerDocument ?? document;
+  const syncEnvironment = dependencies.syncOptions?.environment;
   const setTimeoutFn =
-    dependencies.setTimeout ?? ((cb: () => void, ms: number) => globalThis.setTimeout(cb, ms));
+    dependencies.setTimeout ??
+    syncEnvironment?.setTimeout ??
+    ((cb: () => void, ms: number) => globalThis.setTimeout(cb, ms));
   const clearTimeoutFn =
     dependencies.clearTimeout ??
+    syncEnvironment?.clearTimeout ??
     ((handle: unknown) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>));
+  const nowFn =
+    dependencies.now ??
+    syncEnvironment?.now ??
+    (() => globalThis.performance?.now?.() ?? Date.now());
 
   let destroyed = false;
-  let hasShownPage = false;
-  let screenTestTimer: unknown;
-  let screenTestGeneration = 0;
 
   const appRoot = doc.createElement("div");
   appRoot.className = "display-app";
@@ -68,23 +76,6 @@ export function mountDisplay(
   const pageContainer = doc.createElement("div");
   pageContainer.className = "display-page";
   appRoot.append(pageContainer);
-
-  const splash = doc.createElement("div");
-  splash.className = "display-splash";
-  const splashTitle = doc.createElement("p");
-  splashTitle.className = "display-splash-title";
-  splashTitle.textContent = "Miroli";
-  const splashMessage = doc.createElement("p");
-  splashMessage.className = "display-splash-message";
-  splashMessage.hidden = true;
-  splash.append(splashTitle, splashMessage);
-  appRoot.append(splash);
-
-  const screenTest = doc.createElement("p");
-  screenTest.className = "display-screen-test";
-  screenTest.textContent = "Miroli работает";
-  screenTest.hidden = true;
-  appRoot.append(screenTest);
 
   root.append(appRoot);
 
@@ -98,39 +89,40 @@ export function mountDisplay(
     dependencies.placementDependencies ?? {},
   );
 
+  // The service layer measures the same container Placement measures and
+  // reuses its logical canvas; it is created before the client starts.
+  const service: ServiceLayer = createServiceLayer(appRoot, {
+    now: nowFn,
+    setTimeout: setTimeoutFn,
+    clearTimeout: clearTimeoutFn,
+    onVisibilityChange: dependencies.onVisibilityChange ?? syncEnvironment?.onVisibilityChange,
+    measure: () => ({ width: pageContainer.clientWidth, height: pageContainer.clientHeight }),
+    resizeTarget: pageContainer,
+  });
+
   const createSync = dependencies.createSyncClient ?? createDisplaySyncClient;
   const client: DisplaySyncClient = createSync({
     ...dependencies.syncOptions,
     onPage: (ready) => {
       if (destroyed) return;
-      hasShownPage = true;
-      splash.hidden = true;
+      // Only a page actually handed over here may turn the service
+      // layer: rotation of a pending/cancelled frame never applies.
+      service.setRotation(ready.rotation);
       layer.apply({
         page: ready.page,
         locale: ready.language,
         timeZone: ready.timeZone,
         rotation: ready.rotation,
       });
+      service.update(client.getSnapshot());
     },
     onStateChange: (snapshot) => {
-      if (destroyed || hasShownPage) return;
-      // Only the pre-first-page splash reacts; a shown page is never
-      // covered, cleared or re-shown from the service state.
-      if (snapshot.status === "recovery") {
-        splashMessage.hidden = false;
-        splashMessage.textContent = RECOVERY_MESSAGE;
-      }
+      if (destroyed) return;
+      service.update(snapshot);
     },
     onScreenTest: () => {
       if (destroyed) return;
-      const generation = ++screenTestGeneration;
-      screenTest.hidden = false;
-      if (screenTestTimer !== undefined) clearTimeoutFn(screenTestTimer);
-      screenTestTimer = setTimeoutFn(() => {
-        if (destroyed || generation !== screenTestGeneration) return;
-        screenTestTimer = undefined;
-        screenTest.hidden = true;
-      }, SCREEN_TEST_VISIBLE_MS);
+      service.showScreenTest();
     },
   });
 
@@ -145,9 +137,10 @@ export function mountDisplay(
       } catch {
         // Teardown continues regardless of a broken client.
       }
-      if (screenTestTimer !== undefined) {
-        clearTimeoutFn(screenTestTimer);
-        screenTestTimer = undefined;
+      try {
+        service.destroy();
+      } catch {
+        // Teardown continues regardless of a broken service layer.
       }
       appRoot.removeEventListener("contextmenu", onContextMenu);
       try {

@@ -130,7 +130,7 @@ function px(value: number): string {
  * area centre, rotate clockwise once, then scale. Mirrors
  * `canvasPointToScreen` in geometry.ts.
  */
-function canvasTransform(geometry: CanvasGeometry): string {
+export function canvasTransform(geometry: CanvasGeometry): string {
   const cx = geometry.availableWidth / 2;
   const cy = geometry.availableHeight / 2;
   return (
