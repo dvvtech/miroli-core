@@ -103,6 +103,15 @@ export function mountDisplay(
   const createSync = dependencies.createSyncClient ?? createDisplaySyncClient;
   const client: DisplaySyncClient = createSync({
     ...dependencies.syncOptions,
+    environment: {
+      ...syncEnvironment,
+      now: nowFn,
+      setTimeout: setTimeoutFn,
+      clearTimeout: clearTimeoutFn,
+      ...(dependencies.onVisibilityChange && {
+        onVisibilityChange: dependencies.onVisibilityChange,
+      }),
+    },
     onPage: (ready) => {
       if (destroyed) return;
       // Only a page actually handed over here may turn the service

@@ -941,6 +941,74 @@ describe("working page (G5) — control sequence", () => {
     expect(rig.prePageEl().hidden).toBe(true);
   });
 
+  it("G6: expires a delayed confirmation on visibility return before its timer runs", () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    const socket = sockets[0]!;
+    socket.serverConnect();
+    socket.send({ status: "recovery", streamId: STREAM_S, sequence: 1 });
+    socket.sendScreenTest();
+    const late = harness.timerEntries().find((t) => t.at === 3000)!.cb;
+    harness.hidden = true;
+    harness.jump(40_000);
+    harness.hidden = false;
+    harness.emitVisibility();
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(rig.captionText()).toContain("Не удалось загрузить настройки");
+    expect(harness.pendingTimers).toBe(0);
+    socket.sendScreenTest();
+    late();
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.advance(3000);
+    expect(rig.screenTestEl().hidden).toBe(true);
+  });
+
+  it("G6: a snapshot at the extended deadline clears the test even with timers suspended", () => {
+    rig = makeRig();
+    const { harness, sockets } = rig;
+    const socket = sockets[0]!;
+    socket.serverConnect();
+    socket.sendScreenTest();
+    harness.jump(2000);
+    socket.sendScreenTest();
+    harness.jump(2999);
+    harness.emitVisibility();
+    expect(rig.screenTestEl().hidden).toBe(false);
+    harness.jump(1);
+    socket.send({ status: "recovery", streamId: STREAM_S, sequence: 1 });
+    expect(rig.screenTestEl().hidden).toBe(true);
+    expect(rig.prePageEl().hidden).toBe(false);
+    expect(harness.pendingTimers).toBe(0);
+  });
+
+  it("G6: top-level clock and visibility overrides are shared with G4", () => {
+    const harness = new Harness();
+    harness.time = 100_000;
+    const env = harness.environment();
+    const root = document.createElement("div");
+    const app = mountDisplay(root, {
+      syncOptions: { createSocket: () => new FakeSocket(), environment: { now: () => 0 } },
+      now: env.now,
+      setTimeout: env.setTimeout,
+      clearTimeout: env.clearTimeout,
+      onVisibilityChange: env.onVisibilityChange,
+    });
+    try {
+      const state = () => root.querySelector<HTMLElement>(".display-service")!.dataset.state;
+      expect(state()).toBe("pre-page-logo");
+      expect(harness.visibilityListeners).toBe(2);
+      harness.advance(9999);
+      expect(state()).toBe("pre-page-logo");
+      harness.advance(1);
+      expect(state()).toBe("pre-page-connecting");
+    } finally {
+      app.destroy();
+    }
+    expect(harness.visibilityListeners).toBe(0);
+    expect(harness.pendingTimers).toBe(0);
+  });
+
   it("G6: screen test repeats extend to 5 s from the first event and never reapplies the page", async () => {
     rig = makeRig();
     const { harness, sockets } = rig;

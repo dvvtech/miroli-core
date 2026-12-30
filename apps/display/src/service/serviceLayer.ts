@@ -243,9 +243,7 @@ export function createServiceLayer(
   let lastSnapshot: DisplaySyncSnapshot | undefined;
   let boundaryTimer: unknown;
   let boundaryGeneration = 0;
-  let screenTestTimer: unknown;
-  let screenTestGeneration = 0;
-  let screenTestActive = false;
+  let screenTestUntil: number | undefined;
   let current: ServiceLayerDecision = resolveServiceLayerState(undefined, nowFn());
 
   // --- Owned DOM: service > transformed logical canvas > splash/icons. ---
@@ -334,7 +332,8 @@ export function createServiceLayer(
     root.dataset.state = decisionState.kind;
     // During the screen test the splash/recovery screen is visually
     // replaced by the single confirmation; its state keeps updating.
-    prePage.hidden = screenTestActive || !decisionState.showPrePage;
+    screenTest.hidden = screenTestUntil === undefined;
+    prePage.hidden = !screenTest.hidden || !decisionState.showPrePage;
     const text = CAPTIONS[decisionState.kind];
     captionLine1.textContent = text.line1;
     captionLine1.hidden = text.line1 === "";
@@ -356,7 +355,7 @@ export function createServiceLayer(
     clearBoundaryTimer();
     if (destroyed || nextBoundaryAt === undefined) return;
     const generation = boundaryGeneration;
-    const delay = Math.max(0, nextBoundaryAt - nowFn());
+    const delay = Math.max(0, Math.ceil(nextBoundaryAt - nowFn()));
     boundaryTimer = setTimeoutFn(() => {
       if (destroyed || generation !== boundaryGeneration) return;
       boundaryTimer = undefined;
@@ -370,9 +369,18 @@ export function createServiceLayer(
     // before the first ResizeObserver delivery, and measuring here is
     // paint-only (the transformed canvas never resizes its container).
     updateGeometry();
-    current = resolveServiceLayerState(lastSnapshot, nowFn());
+    // A throttled timer can still be queued when visibility or a snapshot
+    // changes. The receipt deadline, not callback order, decides visibility.
+    const now = nowFn();
+    if (screenTestUntil !== undefined && now >= screenTestUntil) screenTestUntil = undefined;
+    current = resolveServiceLayerState(lastSnapshot, now);
     render(current);
-    scheduleNext(current.nextBoundaryAt);
+    const boundary = current.nextBoundaryAt;
+    scheduleNext(
+      screenTestUntil === undefined || (boundary !== undefined && boundary < screenTestUntil)
+        ? boundary
+        : screenTestUntil,
+    );
   }
 
   function updateGeometry(): void {
@@ -447,20 +455,8 @@ export function createServiceLayer(
     },
     showScreenTest() {
       if (destroyed) return;
-      const generation = ++screenTestGeneration;
-      screenTestActive = true;
-      screenTest.hidden = false;
-      prePage.hidden = true;
-      if (screenTestTimer !== undefined) clearTimeoutFn(screenTestTimer);
-      screenTestTimer = setTimeoutFn(() => {
-        if (destroyed || generation !== screenTestGeneration) return;
-        screenTestTimer = undefined;
-        screenTestActive = false;
-        screenTest.hidden = true;
-        // Only the confirmation goes away; the base state is recomputed
-        // from the current time (thresholds crossed underneath apply).
-        refresh();
-      }, SCREEN_TEST_VISIBLE_MS);
+      screenTestUntil = nowFn() + SCREEN_TEST_VISIBLE_MS;
+      refresh();
     },
     setRotation(nextRotation) {
       if (destroyed || rotation === nextRotation) return;
@@ -473,16 +469,8 @@ export function createServiceLayer(
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      boundaryGeneration += 1;
-      screenTestGeneration += 1;
-      if (boundaryTimer !== undefined) {
-        clearTimeoutFn(boundaryTimer);
-        boundaryTimer = undefined;
-      }
-      if (screenTestTimer !== undefined) {
-        clearTimeoutFn(screenTestTimer);
-        screenTestTimer = undefined;
-      }
+      clearBoundaryTimer();
+      screenTestUntil = undefined;
       try {
         unsubscribeVisibility?.();
       } catch {
