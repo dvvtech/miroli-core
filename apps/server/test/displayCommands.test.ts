@@ -123,6 +123,7 @@ class FakeTransport implements DisplayCommandTransport {
 }
 
 interface Rig {
+  current: { streamId: string; sequence: number; status: "ready" };
   clock: FakeClock;
   store: FakeDiagnosticsStore;
   transport: FakeTransport;
@@ -136,13 +137,15 @@ function makeRig(initial: DisplayRestartTargetSnapshot = target()): Rig {
   const key = "display-1";
   store.targets.set(key, initial);
   const transport = new FakeTransport();
+  const current: Rig["current"] = { streamId: STREAM, sequence: 15, status: "ready" };
   const commands = createDisplayCommands(store, {
+    currentState: () => current,
     now: clock.nowFn,
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
   });
   commands.registerConnection(key, transport);
-  return { clock, store, transport, commands, key };
+  return { current, clock, store, transport, commands, key };
 }
 
 function request(rig: Rig, overrides: Partial<DisplayRestartRequest> = {}): DisplayRestartRequest {
@@ -480,4 +483,44 @@ describe("MC-003H4 Backend display commands", () => {
     expect(Object.isFrozen(view)).toBe(true);
     expect(rig.commands.getTarget("display-missing", INSTANCE)).toBeUndefined();
   });
+});
+
+it("cannot turn a refusal into started through a synchronous result", async () => {
+  const rig = makeRig();
+  const outcome = rig.commands.restartWidget(request(rig));
+  rig.store.targets.set(rig.key, target({ status: "unknown" }));
+  rig.transport.onEmit = () => result(rig, "started");
+  confirm(rig);
+  await expect(outcome).resolves.toMatchObject({
+    status: "rejected",
+    reason: "diagnostics-not-ready",
+  });
+});
+
+it("checks the current service pair even when delivery retained an older ready pair", async () => {
+  const rig = makeRig();
+  const outcome = rig.commands.restartWidget(request(rig));
+  rig.current.sequence++;
+  confirm(rig);
+  expect(rig.transport.emitted.at(-1)?.payload.decision).toBe("rejected");
+  await expect(outcome).resolves.toMatchObject({ status: "rejected", reason: "stale-state" });
+  rig.clock.advance(3000);
+  await expect(rig.commands.restartWidget(request(rig))).resolves.toMatchObject({
+    status: "rejected",
+    reason: "stale-state",
+  });
+});
+
+it("never authorizes after the window expires during target validation", async () => {
+  const rig = makeRig();
+  const outcome = rig.commands.restartWidget(request(rig));
+  rig.transport.canParticipate = () => {
+    rig.clock.now = 5000;
+    return true;
+  };
+  confirm(rig);
+  const decisions = rig.transport.events(SOCKET_EVENTS.displayRestartDecision);
+  expect(decisions.some((item) => item.payload.decision === "allowed")).toBe(false);
+  rig.clock.advance(5000);
+  await expect(outcome).resolves.toMatchObject({ status: "timeout" });
 });

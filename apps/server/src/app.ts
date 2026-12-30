@@ -221,7 +221,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const displayDiagnostics = createDisplayDiagnosticsStore({
     onLog: (reason) => app.log.warn({ diagnosticsReason: reason }, "display diagnostics rejected"),
   });
-  const displayCommands = createDisplayCommands(displayDiagnostics);
+  const displayCommands = createDisplayCommands(displayDiagnostics, {
+    currentState: () => displayStateService.getSnapshot(),
+  });
   const devDisplayIps =
     process.env.NODE_ENV === "development"
       ? [...(options.devDisplayIps ?? parseDevDisplayIps())]

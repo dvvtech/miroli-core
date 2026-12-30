@@ -87,6 +87,11 @@ export interface DisplayCommands {
 }
 
 export interface DisplayCommandsDependencies {
+  currentState: () => {
+    readonly streamId: string;
+    readonly sequence: number;
+    readonly status: "ready" | "recovery";
+  };
   now?: () => number;
   setTimeout?: (callback: () => void, delayMs: number) => unknown;
   clearTimeout?: (handle: unknown) => void;
@@ -128,6 +133,7 @@ type TargetVerdict =
   | { readonly ok: false; readonly outcome: DisplayRestartOutcome };
 
 class CommandsImpl implements DisplayCommands {
+  readonly #currentState: DisplayCommandsDependencies["currentState"];
   readonly #diagnostics: DisplayDiagnosticsStore;
   readonly #now: () => number;
   readonly #setTimeout: (callback: () => void, delayMs: number) => unknown;
@@ -137,6 +143,7 @@ class CommandsImpl implements DisplayCommands {
 
   constructor(diagnostics: DisplayDiagnosticsStore, deps: DisplayCommandsDependencies) {
     this.#diagnostics = diagnostics;
+    this.#currentState = deps.currentState;
     this.#now = deps.now ?? (() => performance.now());
     this.#setTimeout =
       deps.setTimeout ?? ((callback, delayMs) => globalThis.setTimeout(callback, delayMs));
@@ -285,8 +292,12 @@ class CommandsImpl implements DisplayCommands {
         outcome.status === "rejected" && outcome.reason !== "sequence-exhausted"
           ? outcome.reason
           : "stale-state";
-      // Change phase before the decision leaves, exactly as for an allow.
-      op.phase = "awaiting-result";
+      // A synchronous reply to a refusal must never count as a start.
+      this.#settle(state, op, {
+        status: "rejected",
+        reason,
+        commandSequence: op.correlation.commandSequence,
+      });
       try {
         state.transport.emit(SOCKET_EVENTS.displayRestartDecision, {
           ...op.correlation,
@@ -297,14 +308,11 @@ class CommandsImpl implements DisplayCommands {
         // The refusal itself is certain even if its emission failed: the
         // Display can never execute without an `allowed` decision.
       }
-      this.#settle(state, op, {
-        status: "rejected",
-        reason,
-        commandSequence: op.correlation.commandSequence,
-      });
       return;
     }
 
+    if (op.settled || state.active !== op || op.phase !== "awaiting-confirm") return;
+    if (this.#now() - op.sentAt >= RESTART_CONFIRM_WINDOW_MS) return;
     op.phase = "awaiting-result";
     try {
       state.transport.emit(SOCKET_EVENTS.displayRestartDecision, {
@@ -380,6 +388,15 @@ class CommandsImpl implements DisplayCommands {
     }
     if (!admitted) return { ok: false, outcome: { status: "disconnected" } };
 
+    // Delivery can lag behind the service or roll back after a failed emit.
+    const current = this.#currentState();
+    if (
+      current.status !== "ready" ||
+      current.streamId !== expected.streamId ||
+      current.sequence !== expected.displaySequence
+    ) {
+      return { ok: false, outcome: { status: "rejected", reason: "stale-state" } };
+    }
     const target = this.#diagnostics.getRestartTarget(connectionKey, expected.instanceId);
     if (target === undefined || target.destroyed) {
       return { ok: false, outcome: { status: "disconnected" } };
@@ -461,7 +478,7 @@ class CommandsImpl implements DisplayCommands {
 
 export function createDisplayCommands(
   diagnostics: DisplayDiagnosticsStore,
-  dependencies: DisplayCommandsDependencies = {},
+  dependencies: DisplayCommandsDependencies,
 ): DisplayCommands {
   return new CommandsImpl(diagnostics, dependencies);
 }

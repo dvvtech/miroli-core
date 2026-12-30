@@ -127,8 +127,6 @@ export class DisplayRestartCoordinator {
       this.#appliedPair = undefined;
       if (this.#pending !== undefined && this.#pending.phase === "awaiting-decision") {
         this.#finish(this.#pending, { outcome: "rejected", reason: "stale-state" }, true);
-      } else {
-        this.#clearPending();
       }
     }
   }
@@ -180,6 +178,7 @@ export class DisplayRestartCoordinator {
       this.#finish(pending, { outcome: "rejected", reason: refusal }, true);
       return;
     }
+    if (this.#pending !== pending) return;
     this.#emit(SOCKET_EVENTS.displayRestartConfirm, { ...correlation });
   }
 
@@ -213,6 +212,12 @@ export class DisplayRestartCoordinator {
       return;
     }
 
+    if (this.#pending !== pending || pending.phase !== "awaiting-decision") return;
+    if (this.#env.now() - pending.receivedAt >= RESTART_OFFER_WINDOW_MS) {
+      this.#expire(pending);
+      return;
+    }
+
     // Mark execution before the action: a re-entrant or repeated
     // decision can never run this command a second time.
     pending.phase = "executing";
@@ -243,7 +248,8 @@ export class DisplayRestartCoordinator {
   }
 
   #finish(pending: Pending, outcome: Outcome, sendResult: boolean): void {
-    if (this.#pending === pending) this.#pending = undefined;
+    if (this.#pending !== pending) return;
+    this.#pending = undefined;
     this.#clearTimer(pending);
     this.#lastCompleted = { correlation: pending.correlation, outcome };
     if (sendResult) this.#sendResult(pending.correlation, outcome);

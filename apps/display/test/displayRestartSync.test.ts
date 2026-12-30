@@ -526,3 +526,37 @@ describe("MC-003H4 restart coordinator inside the G4 sync client", () => {
     rig.client.stop();
   });
 });
+
+it("does not publish an old execution result into a reconnected socket", () => {
+  const rig = appliedRig();
+  const socket = rig.sockets[0]!;
+  rig.source.onRestart = () => {
+    socket.fire("disconnect");
+    rig.harness.advance(1_000);
+    const next = rig.sockets[1]!;
+    next.serverConnect();
+    next.sendState(ready(1));
+    rig.harness.runFrames();
+  };
+  socket.offer(correlation(1, 1));
+  socket.decision({ ...correlation(1, 1), decision: "allowed", reason: null });
+  const next = rig.sockets[1]!;
+  expect(next.restartEvents()).toEqual([]);
+  next.offer(correlation(1, 1));
+  expect(next.restartEvents().at(-1)?.event).toBe(SOCKET_EVENTS.displayRestartConfirm);
+  rig.client.stop();
+});
+
+it("rechecks the local deadline after checking placement", () => {
+  const rig = appliedRig();
+  const socket = rig.sockets[0]!;
+  socket.offer(correlation(1, 1));
+  rig.source.checkRestartInstance = () => {
+    rig.harness.time += 5_000;
+    return null;
+  };
+  socket.decision({ ...correlation(1, 1), decision: "allowed", reason: null });
+  expect(rig.source.restartCalls).toEqual([]);
+  expect(socket.restartEvents().at(-1)?.payload.reason).toBe("expired");
+  rig.client.stop();
+});

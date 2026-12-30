@@ -785,3 +785,13 @@ describe("H3 publication and recovery boundaries", () => {
     store.destroy();
   });
 });
+
+it("blocks a restart at the validity deadline before a delayed timer fires", () => {
+  const { conn, clock, store } = readyRig();
+  conn.handleSnapshot(snapshotMsg(PAIR, 1, [widgetRecord()]));
+  clock.time = 89_999;
+  expect(store.getRestartTarget(conn.key, W1)?.status).toBe("ready");
+  clock.time++;
+  expect(store.getRestartTarget(conn.key, W1)?.status).toBe("unknown");
+  store.destroy();
+});

@@ -331,7 +331,14 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
               displaySequence: this.#pair.displaySequence,
             }),
       pairStatus: this.#pairStatus,
-      status: this.#status,
+      // A delayed validity timer cannot extend permission to restart.
+      status:
+        this.#status === "ready" &&
+        (this.#purpose !== "validity" ||
+          this.#deadlineAt === undefined ||
+          this.#store.deps.now() >= this.#deadlineAt)
+          ? "unknown"
+          : this.#status,
       visibleType: this.#authority.get(id),
       record:
         record === undefined ? undefined : Object.freeze(cloneDisplayWidgetDiagnostic(record)),
