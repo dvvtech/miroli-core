@@ -173,6 +173,7 @@ export class DisplayDiagnosticsPublisher {
 
   #sendSnapshot(generation: number): void {
     if (this.#source === undefined || this.#pair === undefined) return;
+    this.#cancelHeartbeat();
     // Subscribe and read the snapshot in one synchronous section: the
     // subscription boundary and the snapshot agree, so no change is
     // skipped and an already-reflected delta is never re-announced.
@@ -214,22 +215,31 @@ export class DisplayDiagnosticsPublisher {
   #onRuntimeChange(generation: number, pair: Pair, change: DisplayDiagnosticsChangePackage): void {
     if (generation !== this.#generation || this.#pair !== pair) return;
     if (change.upserted.length === 0 && change.removed.length === 0) return;
+    // A throwing emit may already have handed off the packet. Never reuse
+    // its number or confirm an older projection with a heartbeat.
+    const sequence = ++this.#diagnosticsSequence;
     let payload: unknown;
     try {
       payload = {
         streamId: pair.streamId,
         displaySequence: pair.displaySequence,
-        diagnosticsSequence: this.#diagnosticsSequence + 1,
+        diagnosticsSequence: sequence,
         upserted: change.upserted.map(copyRecord),
         removed: [...change.removed],
       };
     } catch {
+      if (generation === this.#generation && this.#pair === pair) this.#sendSnapshot(generation);
       return;
     }
-    if (this.#emit(SOCKET_EVENTS.displayDiagnosticsChanged, payload)) {
-      this.#diagnosticsSequence += 1;
-      this.#scheduleHeartbeat(generation, pair);
-    }
+    const sent = this.#emit(SOCKET_EVENTS.displayDiagnosticsChanged, payload);
+    if (
+      generation !== this.#generation ||
+      this.#pair !== pair ||
+      sequence !== this.#diagnosticsSequence
+    )
+      return;
+    if (sent) this.#scheduleHeartbeat(generation, pair);
+    else this.#sendSnapshot(generation);
   }
 
   #scheduleHeartbeat(generation: number, pair: Pair): void {

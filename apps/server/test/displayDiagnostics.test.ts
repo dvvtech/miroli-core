@@ -607,7 +607,8 @@ describe("MC-003H3 store: subscribers, isolation and load", () => {
     conn.noteSent(ready(STREAM, 1));
     allowed = false;
     conn.handleSnapshot(snapshotMsg(PAIR, 1, [widgetRecord()]));
-    expect(rig.store.getSnapshot().connections[0]?.status).toBe("unknown");
+    expect(rig.store.getSnapshot().connections).toEqual([]);
+    expect(rig.clock.pending).toBe(0);
     rig.clock.advance(10_000);
     expect(rig.resyncs).toEqual([]); // resync requires participation too
     conn.destroy();
@@ -704,5 +705,83 @@ describe("MC-003H3 store: subscribers, isolation and load", () => {
     }
     expect(rig.store.getSnapshot().connections).toEqual([]);
     expect(rig.clock.pending).toBe(0);
+  });
+});
+
+describe("H3 publication and recovery boundaries", () => {
+  it("ignores damaged stale bodies without resetting the validity deadline", () => {
+    const { conn, store, clock, resyncs } = readyRig();
+    conn.handleSnapshot(snapshotMsg(PAIR, 2, [widgetRecord()]));
+    clock.advance(50000);
+    conn.handleSnapshot({ ...PAIR, diagnosticsSequence: 1, widgets: null });
+    conn.handleChanged({ ...PAIR, diagnosticsSequence: 2, removed: null });
+    conn.handleHeartbeat({ ...PAIR, diagnosticsSequence: 1, extra: true });
+    expect(store.getSnapshot().connections[0]?.status).toBe("ready");
+    expect(resyncs).toHaveLength(0);
+    clock.advance(40000);
+    expect(resyncs).toHaveLength(1);
+    store.destroy();
+  });
+
+  it("rejects extra arguments on an attributable current packet", () => {
+    const { conn, store, resyncs } = readyRig();
+    conn.handleSnapshot(snapshotMsg(PAIR, 1, []));
+    conn.handleChanged(changedMsg(PAIR, 2, [widgetRecord()], []), "extra");
+    expect(store.getSnapshot().connections[0]?.status).toBe("unknown");
+    expect(resyncs).toHaveLength(1);
+    store.destroy();
+  });
+
+  it("checks page bounds before visiting snapshot or delta elements", () => {
+    const { conn, store, resyncs } = readyRig();
+    let reads = 0;
+    const entries = [widgetRecord(), widgetRecord()];
+    Object.defineProperty(entries, 0, {
+      get() {
+        reads++;
+        return widgetRecord();
+      },
+    });
+    conn.handleSnapshot(snapshotMsg(PAIR, 1, [widgetRecord()]));
+    conn.handleChanged(changedMsg(PAIR, 2, entries, [W2]));
+    entries.push(widgetRecord());
+    conn.handleSnapshot(snapshotMsg(PAIR, 3, entries));
+    expect(reads).toBe(0);
+    expect(resyncs).toHaveLength(1);
+    store.destroy();
+  });
+
+  it("keeps a second subscriber in sync when the first removes the connection", () => {
+    const { conn, store } = readyRig();
+    const seen: string[] = [];
+    store.subscribe((n) => {
+      if (n.type === "changed") conn.destroy();
+    });
+    store.subscribe((n) => {
+      seen.push(n.type);
+    });
+    conn.handleSnapshot(snapshotMsg(PAIR, 1, []));
+    expect(seen).toEqual(["changed", "removed"]);
+    expect(store.getSnapshot().connections).toHaveLength(0);
+    store.destroy();
+  });
+
+  it("keeps the validity timer when resync is answered synchronously", () => {
+    const { store, clock } = makeRig();
+    let count = 0;
+    const conn: DisplayDiagnosticsConnection = store.createConnection({
+      canParticipate: () => true,
+      sendResync() {
+        conn.handleSnapshot(snapshotMsg(PAIR, ++count, []));
+      },
+    });
+    conn.noteSent(ready(STREAM, 1));
+    clock.advance(10000);
+    expect(count).toBe(1);
+    clock.advance(89999);
+    expect(count).toBe(1);
+    clock.advance(1);
+    expect(count).toBe(2);
+    store.destroy();
   });
 });

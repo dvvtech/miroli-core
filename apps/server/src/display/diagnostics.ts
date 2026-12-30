@@ -231,12 +231,8 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
   }
 
   handleSnapshot(...args: unknown[]): void {
-    if (!this.#active()) return;
-    const raw = args.length === 1 ? args[0] : undefined;
-    if (args.length !== 1 || !this.#attributed(raw)) {
-      if (args.length === 1 && this.#attributed(raw)) this.#damaged("invalid-packet");
-      return;
-    }
+    if (!this.#admitPacket(args, "snapshot")) return;
+    const raw = args[0];
     const parsed = parseDisplayDiagnosticsSnapshot(raw);
     if (!parsed.success) {
       this.#damaged("invalid-packet");
@@ -253,12 +249,8 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
   }
 
   handleChanged(...args: unknown[]): void {
-    if (!this.#active()) return;
-    const raw = args.length === 1 ? args[0] : undefined;
-    if (args.length !== 1 || !this.#attributed(raw)) {
-      if (args.length === 1 && this.#attributed(raw)) this.#damaged("invalid-packet");
-      return;
-    }
+    if (!this.#admitPacket(args, "changed")) return;
+    const raw = args[0];
     const parsed = parseDisplayDiagnosticsChanged(raw);
     if (!parsed.success) {
       this.#damaged("invalid-packet");
@@ -284,12 +276,8 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
   }
 
   handleHeartbeat(...args: unknown[]): void {
-    if (!this.#active()) return;
-    const raw = args.length === 1 ? args[0] : undefined;
-    if (args.length !== 1 || !this.#attributed(raw)) {
-      if (args.length === 1 && this.#attributed(raw)) this.#damaged("invalid-packet");
-      return;
-    }
+    if (!this.#admitPacket(args, "heartbeat")) return;
+    const raw = args[0];
     const parsed = parseDisplayDiagnosticsHeartbeat(raw);
     if (!parsed.success) {
       this.#damaged("invalid-packet");
@@ -318,10 +306,51 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
   #active(): boolean {
     if (this.#destroyed || this.#pair === undefined || this.#pairStatus !== "ready") return false;
     try {
-      return this.#canParticipate();
+      if (this.#canParticipate()) return true;
     } catch {
-      return false;
+      // Fail closed on loss of admission.
     }
+    this.destroy();
+    return false;
+  }
+
+  // Reject stale envelopes before inspecting the body. Bound work by this
+  // socket's visible page before the shared parser traverses any arrays.
+  #admitPacket(args: unknown[], kind: "snapshot" | "changed" | "heartbeat"): boolean {
+    if (!this.#active()) return false;
+    const raw = args[0];
+    if (!this.#attributed(raw)) return false;
+    try {
+      const body = raw as Record<string, unknown>;
+      const seq = body.diagnosticsSequence;
+      if (
+        typeof seq === "number" &&
+        Number.isSafeInteger(seq) &&
+        seq > 0 &&
+        (seq < this.#accepted || (kind !== "heartbeat" && seq === this.#accepted))
+      )
+        return false;
+      if (args.length === 1) {
+        const limit = this.#authority.size;
+        if (kind === "heartbeat") return true;
+        if (kind === "snapshot") {
+          const widgets = body.widgets;
+          if (Array.isArray(widgets) && widgets.length <= limit) return true;
+        } else {
+          const { upserted, removed } = body;
+          if (
+            Array.isArray(upserted) &&
+            Array.isArray(removed) &&
+            upserted.length + removed.length <= limit
+          )
+            return true;
+        }
+      }
+    } catch {
+      // A malformed current envelope cannot be a valid update.
+    }
+    this.#damaged("invalid-packet");
+    return false;
   }
 
   /** Can this raw value be attributed to the pair last sent to this socket? */
@@ -418,13 +447,17 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
       if (changed) this.#store.notifyChanged(this);
       return;
     }
+    const pair = this.#pair;
     this.#sendResyncNow();
-    this.#schedule("window", DIAGNOSTICS_RESYNC_WINDOW_MS);
-    this.#store.notifyChanged(this);
+    if (!this.#destroyed && this.#pair === pair && this.#purpose === "window") {
+      this.#store.notifyChanged(this);
+    }
   }
 
   #sendResyncNow(): void {
     if (this.#pair === undefined || this.#destroyed) return;
+    // A synchronous reply may replace this timer with the validity timer.
+    this.#schedule("window", DIAGNOSTICS_RESYNC_WINDOW_MS);
     this.#resyncCount += 1;
     try {
       if (this.#canParticipate()) {
@@ -439,19 +472,9 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
   }
 
   #expire(purpose: TimerPurpose): void {
-    if (this.#destroyed || this.#pairStatus !== "ready") return;
-    if (purpose === "first") {
-      this.#status = "unknown";
-      this.#widgets = new Map();
-      this.#sendResyncNow();
-      this.#schedule("window", DIAGNOSTICS_RESYNC_WINDOW_MS);
-      this.#store.notifyChanged(this);
-    } else if (purpose === "validity") {
-      this.#status = "unknown";
-      this.#widgets = new Map();
-      this.#sendResyncNow();
-      this.#schedule("window", DIAGNOSTICS_RESYNC_WINDOW_MS);
-      this.#store.notifyChanged(this);
+    if (!this.#active()) return;
+    if (purpose === "first" || purpose === "validity") {
+      this.#startRecovery();
     } else if (purpose === "window") {
       const pause =
         this.#resyncCount <= 1
@@ -460,7 +483,6 @@ class ConnectionImpl implements DisplayDiagnosticsConnection {
       this.#schedule("pause", pause);
     } else {
       this.#sendResyncNow();
-      this.#schedule("window", DIAGNOSTICS_RESYNC_WINDOW_MS);
     }
   }
 
@@ -579,7 +601,7 @@ class StoreImpl implements DisplayDiagnosticsStore {
   removeConnection(connection: ConnectionImpl): void {
     if (this.#connections.get(connection.key) !== connection) return;
     this.#connections.delete(connection.key);
-    this.#notify({ type: "removed", connectionKey: connection.key });
+    this.#notify(Object.freeze({ type: "removed", connectionKey: connection.key }));
   }
 
   notifyChanged(connection: ConnectionImpl): void {
@@ -595,9 +617,34 @@ class StoreImpl implements DisplayDiagnosticsStore {
     );
   }
 
+  // Drain nested changes in order, preserving the audience at publication.
+  readonly #pending: {
+    event: DisplayDiagnosticsNotification;
+    audience: DisplayDiagnosticsListener[];
+  }[] = [];
+  #notifying = false;
   #notify(notification: DisplayDiagnosticsNotification): void {
     if (this.#destroyed) return;
-    for (const listener of [...this.#listeners]) {
+    this.#pending.push({ event: notification, audience: [...this.#listeners] });
+    if (this.#notifying) return;
+    this.#notifying = true;
+    try {
+      for (const { event, audience } of this.#pending) {
+        if (this.#destroyed) break;
+        this.#deliver(event, audience);
+      }
+    } finally {
+      this.#pending.length = 0;
+      this.#notifying = false;
+    }
+  }
+
+  #deliver(
+    notification: DisplayDiagnosticsNotification,
+    audience: DisplayDiagnosticsListener[],
+  ): void {
+    if (this.#destroyed) return;
+    for (const listener of audience) {
       if (!this.#listeners.has(listener)) continue; // unsubscribed mid-delivery
       try {
         const result: unknown = listener(notification);

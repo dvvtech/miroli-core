@@ -405,3 +405,24 @@ describe("MC-003H3 publisher inside the G4 sync client", () => {
     expect(second.listenerCount(SOCKET_EVENTS.displayDiagnosticsResync)).toBe(0);
   });
 });
+
+it("repairs a failed delta before heartbeat can confirm stale state", () => {
+  const rig = makeRig();
+  rig.source.set(record());
+  rig.client.start();
+  const socket = rig.sockets[0]!;
+  socket.serverConnect();
+  socket.sendState(ready(1));
+  rig.harness.runFrames();
+  const emit = socket.emit.bind(socket);
+  socket.emit = (event, payload) => {
+    if (event === SOCKET_EVENTS.displayDiagnosticsChanged) throw new Error("transport");
+    emit(event, payload);
+  };
+  const latest = record({ health: "warning", code: "data-stale" });
+  rig.source.set(latest);
+  expect(payloads(socket).at(-1)).toMatchObject({ diagnosticsSequence: 3, widgets: [latest] });
+  rig.harness.advance(30000);
+  expect(payloads(socket).at(-1)?.diagnosticsSequence).toBe(3);
+  rig.client.stop();
+});
