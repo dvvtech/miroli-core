@@ -1,0 +1,1460 @@
+/**
+ * MC-003G7 Chromium integration runner (test-only tool, not shipped).
+ *
+ * Serves the REAL production Display/control-panel builds through the REAL
+ * built backend (`apps/server/dist/app.js` -> `buildApp`), opens the real
+ * `/display/` page in headless Chromium (Playwright), and checks the whole
+ * path: miroli.json -> ConfigurationManager -> DisplayStateService ->
+ * Socket.IO -> DisplaySyncClient -> Placement -> Runtime -> clocks/fonts/
+ * service layer. Internal test actions use the already exposed
+ * `BuiltApp.configurationManager` / `displayStateService` / `io` objects of
+ * the test process only; no product route, globals or test page is added.
+ *
+ * Reports and screenshots go to MIROLI_CHROMIUM_REPORT_DIR or a fresh
+ * directory under the OS temp dir (never into git / production dist).
+ * Exit code is non-zero on any failed case, missing build/browser, timeout
+ * or unhandled error.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { chromium, type Browser, type Page } from "playwright";
+import type { MiroliConfiguration } from "@miroli/shared";
+import type { BuiltApp } from "../../apps/server/dist/app.js";
+import { pathToFileURL } from "node:url";
+
+type BuildAppFn = (options: {
+  logger?: boolean;
+  dataDir?: string;
+  staticDirs?: { displayDir?: string; controlPanelDir?: string };
+}) => Promise<BuiltApp>;
+// Loaded by absolute repo-root path at runtime: the compiled runner lives
+// deeper (tools/display/dist/...) than its source, so a relative import
+// specifier would resolve to the wrong directory.
+let buildApp: BuildAppFn;
+
+const HERE = dirname(fileURLToPath(import.meta.url)); // tools/display (src) or dist mirror
+function findRepoRoot(start: string): string {
+  let dir = start;
+  for (let i = 0; i < 8; i++) {
+    if (existsSync(join(dir, "examples", "clock-demo", "miroli.json"))) return dir;
+    dir = join(dir, "..");
+  }
+  throw new Error(`cannot locate repository root from ${start}`);
+}
+const REPO_ROOT = findRepoRoot(HERE);
+const DEMO_PATH = join(REPO_ROOT, "examples", "clock-demo", "miroli.json");
+const SERVER_DIST = join(REPO_ROOT, "apps", "server", "dist", "app.js");
+const DISPLAY_DIST = join(REPO_ROOT, "apps", "display", "dist");
+const PANEL_DIST = join(REPO_ROOT, "apps", "control-panel", "dist");
+const SERVER_INDEX = join(REPO_ROOT, "apps", "server", "dist", "index.js");
+const TOL = 3; // CSS px tolerance for fractional geometry
+const ROTATIONS = [0, 90, 180, 270] as const;
+type Rotation = (typeof ROTATIONS)[number];
+
+const VIEWPORTS: { width: number; height: number }[] = [
+  { width: 1920, height: 1080 },
+  { width: 1080, height: 1920 },
+  { width: 1280, height: 720 },
+  { width: 720, height: 1280 },
+  { width: 1024, height: 600 },
+  { width: 600, height: 1024 },
+];
+
+interface Rect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+interface ClockSnap {
+  id: string;
+  outer: Rect;
+  root: Rect | null;
+  time: Rect | null;
+  meta: Rect | null;
+  appearance: string | null;
+  hour: string;
+  minute: string;
+  second: string;
+  secondsHidden: boolean;
+  city: string;
+  cityHidden: boolean;
+  date: string;
+  dateHidden: boolean;
+  weekday: string;
+  weekdayHidden: boolean;
+  timeFont: string;
+  dateFont: string;
+  cityFont: string;
+}
+interface PageSnap {
+  clocks: ClockSnap[];
+  canvas: Rect | null;
+  canvasBg: string;
+  serviceState: string | null;
+  prePageHidden: boolean;
+  captions: string[];
+  disconnected: { hidden: boolean; rect: Rect | null };
+  warning: { hidden: boolean; rect: Rect | null };
+  screenTestHidden: boolean;
+  innerWidth: number;
+  innerHeight: number;
+  scrollWidth: number;
+  scrollHeight: number;
+  overflow: string;
+  cursor: string;
+  userSelect: string;
+  fonts: Record<string, boolean>;
+}
+
+/* ---------------- browser-side snapshot (runs in the page) ---------------- */
+function pageSnapshot(fontFamilies: string[]): PageSnap {
+  const rect = (el: Element | null | undefined): Rect | null => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  };
+  const text = (root: ParentNode, sel: string): string =>
+    root.querySelector(sel)?.textContent ?? "";
+  const hiddenOf = (root: ParentNode, sel: string): boolean => {
+    const el = root.querySelector(sel) as HTMLElement | null;
+    return el === null || el.hidden;
+  };
+  const fontOf = (root: ParentNode, sel: string): string => {
+    const el = root.querySelector(sel);
+    return el ? getComputedStyle(el).fontFamily : "";
+  };
+  const clocks: ClockSnap[] = [...document.querySelectorAll("[data-instance-id]")].map((outer) => {
+    let shadow: ShadowRoot | null = null;
+    for (const node of outer.querySelectorAll("*")) {
+      if (node.shadowRoot) {
+        shadow = node.shadowRoot;
+        break;
+      }
+    }
+    const rootEl: ParentNode = shadow ?? outer;
+    const clockRoot = shadow?.querySelector(".clock-root") ?? null;
+    return {
+      id: outer.getAttribute("data-instance-id") ?? "",
+      outer: rect(outer) as Rect,
+      root: rect(clockRoot),
+      time: rect(shadow?.querySelector(".clock-time") ?? null),
+      meta: rect(shadow?.querySelector(".clock-meta") ?? null),
+      appearance: clockRoot?.getAttribute("data-appearance") ?? null,
+      hour: text(rootEl, ".clock-hour"),
+      minute: text(rootEl, ".clock-minute"),
+      second: text(rootEl, ".clock-second"),
+      secondsHidden: hiddenOf(rootEl, ".clock-seconds"),
+      city: text(rootEl, ".clock-city"),
+      cityHidden: hiddenOf(rootEl, ".clock-city"),
+      date: text(rootEl, ".clock-date"),
+      dateHidden: hiddenOf(rootEl, ".clock-date"),
+      weekday: text(rootEl, ".clock-weekday"),
+      weekdayHidden: hiddenOf(rootEl, ".clock-weekday"),
+      timeFont: fontOf(rootEl, ".clock-hour"),
+      dateFont: fontOf(rootEl, ".clock-date"),
+      cityFont: fontOf(rootEl, ".clock-city"),
+    };
+  });
+  const page = document.querySelector(".display-page");
+  const stage = page?.firstElementChild ?? null;
+  const canvas = stage?.firstElementChild ?? null;
+  const svc = document.querySelector(".display-service");
+  const pre = document.querySelector<HTMLElement>(".display-service-prepage");
+  const disc = document.querySelector(".display-service-indicator-disconnected");
+  const warn = document.querySelector(".display-service-indicator-warning");
+  const scr = document.querySelector<HTMLElement>(".display-screen-test");
+  const app = document.querySelector(".display-app");
+  const fonts: Record<string, boolean> = {};
+  for (const family of fontFamilies) {
+    fonts[family] =
+      typeof document.fonts?.check === "function" &&
+      document.fonts.check(`300 16px "${family}"`, "МоскваAaBb0123:");
+  }
+  return {
+    clocks,
+    canvas: rect(canvas),
+    canvasBg: canvas ? getComputedStyle(canvas).backgroundColor : "",
+    serviceState: svc?.getAttribute("data-state") ?? null,
+    prePageHidden: pre?.hidden ?? true,
+    captions: [...document.querySelectorAll(".display-service-caption-line")]
+      .filter((el) => !(el as HTMLElement).hidden)
+      .map((el) => el.textContent ?? ""),
+    disconnected: {
+      hidden: (disc as HTMLElement | null)?.hidden ?? true,
+      rect: rect(disc),
+    },
+    warning: { hidden: (warn as HTMLElement | null)?.hidden ?? true, rect: rect(warn) },
+    screenTestHidden: scr?.hidden ?? true,
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+    scrollHeight: document.documentElement.scrollHeight,
+    overflow:
+      getComputedStyle(document.documentElement).overflow +
+      "/" +
+      getComputedStyle(document.body).overflow,
+    cursor: app ? getComputedStyle(app).cursor : "",
+    userSelect: app ? getComputedStyle(app).userSelect : "",
+    fonts,
+  };
+}
+
+/* ------------------------------ pure helpers ------------------------------ */
+function assert(cond: unknown, message: string): asserts cond {
+  if (!cond) throw new Error(message);
+}
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+interface LogicalCanvas {
+  logicalWidth: number;
+  logicalHeight: number;
+  orientation: "landscape" | "portrait";
+}
+/** Independent oracle: same contract, recomputed here (not via product code). */
+function logicalCanvas(w: number, h: number, rotation: Rotation): LogicalCanvas {
+  const swapped = rotation === 90 || rotation === 270;
+  const W = swapped ? h : w;
+  const H = swapped ? w : h;
+  const scale = Math.min(W, H) / 1080;
+  return {
+    logicalWidth: W / scale,
+    logicalHeight: H / scale,
+    orientation: W > H ? "landscape" : "portrait",
+  };
+}
+function toScreen(
+  w: number,
+  h: number,
+  rotation: Rotation,
+  canvas: LogicalCanvas,
+  x: number,
+  y: number,
+): { x: number; y: number } {
+  const scale = Math.min(w, h) / 1080;
+  const dx = (x - canvas.logicalWidth / 2) * scale;
+  const dy = (y - canvas.logicalHeight / 2) * scale;
+  let rx = dx;
+  let ry = dy;
+  if (rotation === 90) {
+    rx = -dy;
+    ry = dx;
+  } else if (rotation === 180) {
+    rx = -dx;
+    ry = -dy;
+  } else if (rotation === 270) {
+    rx = dy;
+    ry = -dx;
+  }
+  return { x: w / 2 + rx, y: h / 2 + ry };
+}
+function expectedBox(
+  w: number,
+  h: number,
+  rotation: Rotation,
+  box: { x: number; y: number; width: number; height: number },
+): Rect {
+  const canvas = logicalCanvas(w, h, rotation);
+  const corners = [
+    toScreen(w, h, rotation, canvas, box.x, box.y),
+    toScreen(w, h, rotation, canvas, box.x + box.width, box.y),
+    toScreen(w, h, rotation, canvas, box.x, box.y + box.height),
+    toScreen(w, h, rotation, canvas, box.x + box.width, box.y + box.height),
+  ];
+  const xs = corners.map((c) => c.x);
+  const ys = corners.map((c) => c.y);
+  return {
+    x: Math.min(...xs),
+    y: Math.min(...ys),
+    width: Math.max(...xs) - Math.min(...xs),
+    height: Math.max(...ys) - Math.min(...ys),
+  };
+}
+function deviation(a: Rect, b: Rect): number {
+  return Math.max(
+    Math.abs(a.x - b.x),
+    Math.abs(a.y - b.y),
+    Math.abs(a.x + a.width - (b.x + b.width)),
+    Math.abs(a.y + a.height - (b.y + b.height)),
+  );
+}
+function partsInTime(
+  zone: string,
+  t0: number,
+  t1: number,
+): { hour: string; minute: string; second: string }[] {
+  const fmt = (t: number) => {
+    const d = new Date(t);
+    const hour = new Intl.DateTimeFormat("en-GB", {
+      timeZone: zone,
+      hour: "2-digit",
+      hourCycle: "h23",
+    }).format(d);
+    const minute = new Intl.DateTimeFormat("en-GB", { timeZone: zone, minute: "2-digit" }).format(
+      d,
+    );
+    const second = new Intl.DateTimeFormat("en-GB", { timeZone: zone, second: "2-digit" }).format(
+      d,
+    );
+    return { hour: hour === "24" ? "00" : hour, minute, second };
+  };
+  const out = [fmt(t0), fmt(t1)];
+  return out[0]!.hour === out[1]!.hour && out[0]!.minute === out[1]!.minute ? [out[0]!] : out;
+}
+function ruStrings(zone: string, t: number): { weekday: string; date: string } {
+  const d = new Date(t);
+  return {
+    weekday: new Intl.DateTimeFormat("ru-RU", { timeZone: zone, weekday: "long" })
+      .format(d)
+      .toLowerCase(),
+    date: new Intl.DateTimeFormat("ru-RU", {
+      timeZone: zone,
+      day: "numeric",
+      month: "long",
+    })
+      .format(d)
+      .toLowerCase(),
+  };
+}
+
+/* --------------------------------- rig ------------------------------------ */
+interface Tracker {
+  external: string[];
+  failed: string[];
+  pageErrors: string[];
+  consoleErrors: string[];
+  blockedSocket: boolean;
+}
+function attachTracker(page: Page, origin: string): Tracker {
+  const t: Tracker = { external: [], failed: [], pageErrors: [], consoleErrors: [], blockedSocket: false };
+  page.on("request", (req) => {
+    const url = req.url();
+    if (!url.startsWith(origin) && !url.startsWith("data:") && !url.startsWith("blob:")) {
+      t.external.push(url);
+    }
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400) t.failed.push(`${res.status()} ${res.url()}`);
+  });
+  page.on("requestfailed", (req) => {
+    if (t.blockedSocket && req.url().includes("/socket.io")) return;
+    t.failed.push(`failed ${req.url()} ${req.failure()?.errorText ?? ""}`);
+  });
+  page.on("pageerror", (err) => t.pageErrors.push(String(err)));
+  page.on("console", (msg) => {
+    if (msg.type() !== "error") return;
+    if (t.blockedSocket && (msg.text().includes("socket.io") || msg.text().includes("ERR_FAILED"))) return;
+    t.consoleErrors.push(msg.text());
+  });
+  return t;
+}
+function assertTrackerClean(t: Tracker, label: string): void {
+  assert(t.external.length === 0, `${label}: external requests ${JSON.stringify(t.external)}`);
+  assert(t.failed.length === 0, `${label}: failed requests ${JSON.stringify(t.failed)}`);
+  assert(t.pageErrors.length === 0, `${label}: pageerrors ${JSON.stringify(t.pageErrors)}`);
+  assert(t.consoleErrors.length === 0, `${label}: console errors ${JSON.stringify(t.consoleErrors)}`);
+}
+
+interface Backend {
+  built: BuiltApp;
+  address: string;
+  origin: string;
+  port: number;
+  dataDir: string;
+}
+async function startBackend(dataDir: string, port = 0): Promise<Backend> {
+  const built = await buildApp({
+    logger: false,
+    dataDir,
+    staticDirs: { displayDir: DISPLAY_DIST, controlPanelDir: PANEL_DIST },
+  });
+  const address = await built.app.listen({ host: "127.0.0.1", port });
+  const url = new URL(address);
+  return { built, address, origin: url.origin, port: Number(url.port), dataDir };
+}
+async function saveConfig(
+  backend: Backend,
+  label: string,
+  mutate: (c: MiroliConfiguration) => void,
+): Promise<MiroliConfiguration> {
+  const snap = backend.built.configurationManager.getSnapshot();
+  assert(snap.status === "ready", `${label}: manager not ready (${snap.status})`);
+  if (snap.status !== "ready") throw new Error("unreachable");
+  const candidate = structuredClone(snap.configuration) as MiroliConfiguration;
+  mutate(candidate);
+  const res = await backend.built.configurationManager.save({
+    expected: snap.version,
+    candidate,
+  });
+  assert(
+    res.status === "saved" || res.status === "unchanged",
+    `${label}: save -> ${JSON.stringify(res.status)}`,
+  );
+  const after = backend.built.configurationManager.getSnapshot();
+  assert(after.status === "ready", `${label}: not ready after save`);
+  if (after.status !== "ready") throw new Error("unreachable");
+  return after.configuration;
+}
+function widgetOf(config: MiroliConfiguration, pageIndex: number, widgetIndex: number) {
+  const w = config.pages[pageIndex]?.widgets[widgetIndex];
+  assert(w !== undefined, `widget ${pageIndex}/${widgetIndex} missing`);
+  return w!;
+}
+
+async function freshDataDir(dirs: string[], fromDemo = true): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "miroli-g7-"));
+  dirs.push(dir);
+  if (fromDemo) await copyFile(DEMO_PATH, join(dir, "miroli.json"));
+  return dir;
+}
+async function snapshot(page: Page, fonts: string[] = []): Promise<PageSnap> {
+  return page.evaluate(pageSnapshot, fonts);
+}
+async function waitSnap(
+  page: Page,
+  label: string,
+  pred: (s: PageSnap) => boolean,
+  timeoutMs = 15_000,
+  fonts: string[] = [],
+): Promise<{ snap: PageSnap; t0: number; t1: number }> {
+  const deadline = Date.now() + timeoutMs;
+  let last: PageSnap | undefined;
+  while (Date.now() <= deadline) {
+    const iterT0 = Date.now();
+    last = await snapshot(page, fonts);
+    const iterT1 = Date.now();
+    if (pred(last)) return { snap: last, t0: iterT0, t1: iterT1 };
+    await sleep(120);
+  }
+  throw new Error(`timeout waiting for ${label}; last=${JSON.stringify(last)?.slice(0, 900)}`);
+}
+async function stashClock(page: Page, id: string): Promise<void> {
+  await page.evaluate((widgetId) => {
+    const outer = document.querySelector(`[data-instance-id="${widgetId}"]`);
+    let root: Element | null = null;
+    if (outer) {
+      for (const node of outer.querySelectorAll("*")) {
+        if (node.shadowRoot) {
+          root = node.shadowRoot.querySelector(".clock-root");
+          break;
+        }
+      }
+    }
+    const w = window as unknown as Record<string, unknown>;
+    w.__g7outer = outer;
+    w.__g7root = root;
+  }, id);
+}
+async function stashAlive(page: Page): Promise<boolean> {
+  return page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    const outer = w.__g7outer as Element | null | undefined;
+    const root = w.__g7root as Element | null | undefined;
+    if (!outer || !root) return false;
+    let currentRoot: Element | null = null;
+    for (const node of outer.querySelectorAll("*")) {
+      if (node.shadowRoot) {
+        currentRoot = node.shadowRoot.querySelector(".clock-root");
+        break;
+      }
+    }
+    return outer.isConnected && root.isConnected && currentRoot === root;
+  });
+}
+interface CaseResult {
+  viewport: string;
+  rotation: number;
+  page: string;
+  pass: boolean;
+  maxDeviationPx?: number;
+  detail?: string;
+}
+interface ScenarioResult {
+  name: string;
+  pass: boolean;
+  durationMs: number;
+  detail: string;
+}
+
+async function main(): Promise<number> {
+  // Production D9 mode for this test process; never inherit a dev allow-list.
+  process.env.NODE_ENV = "production";
+  delete process.env.MIROLI_DEV_DISPLAY_IPS;
+  delete process.env.MIROLI_DATA_DIR;
+
+  assert(existsSync(SERVER_DIST), `missing ${SERVER_DIST} — run npm run build first`);
+  assert(existsSync(join(DISPLAY_DIST, "index.html")), "missing display build — run npm run build");
+  assert(existsSync(join(PANEL_DIST, "index.html")), "missing control-panel build — run npm run build");
+  assert(existsSync(SERVER_INDEX), "missing server build index.js");
+  const serverMod = (await import(pathToFileURL(SERVER_DIST).href)) as { buildApp: BuildAppFn };
+  buildApp = serverMod.buildApp;
+
+  const demoBefore = createHash("sha256").update(await readFile(DEMO_PATH)).digest("hex");
+  const demo = JSON.parse(await readFile(DEMO_PATH, "utf8")) as MiroliConfiguration;
+  const pageIds = demo.pages.map((p) => p.id);
+  const pageNames = demo.pages.map((p) => p.name);
+  const expectedWidgets = demo.pages.map((p) =>
+    p.widgets.map((w) => ({
+      id: w.id,
+      zone:
+        w.settings.useDeviceTimeZone === false && typeof w.settings.timeZone === "string"
+          ? w.settings.timeZone
+          : demo.device.timeZone,
+      cityName: typeof w.settings.cityName === "string" ? w.settings.cityName : "",
+      showCity: w.settings.showCity === true,
+      showSeconds: w.settings.showSeconds === true,
+      appearance: String(w.settings.appearance ?? ""),
+      timeFont: String(w.settings.timeFont ?? ""),
+      dateFont: String(w.settings.dateFont ?? w.settings.timeFont ?? ""),
+    })),
+  );
+  const FONT_FAMILY: Record<string, string> = {
+    inter: "Miroli Inter",
+    roboto: "Miroli Roboto",
+    montserrat: "Miroli Montserrat",
+    digital: "Miroli Digital 7Seg",
+  };
+
+  const reportDir =
+    process.env.MIROLI_CHROMIUM_REPORT_DIR ??
+    join(tmpdir(), `miroli-g7-report-${new Date().toISOString().replace(/[:.]/g, "-")}`);
+  const shotsDir = join(reportDir, "screenshots");
+  await mkdir(shotsDir, { recursive: true });
+
+  const cases: CaseResult[] = [];
+  const scenarios: ScenarioResult[] = [];
+  const tempDirs: string[] = [];
+  const backends = new Set<Backend>();
+  let browser: Browser | undefined;
+  let exitCode = 0;
+
+  const trackBackend = async (dir: string, port = 0): Promise<Backend> => {
+    const b = await startBackend(dir, port);
+    backends.add(b);
+    return b;
+  };
+  const stopBackend = async (b: Backend): Promise<void> => {
+    backends.delete(b);
+    await b.built.close();
+  };
+  async function scenario(name: string, fn: () => Promise<string>): Promise<void> {
+    const started = Date.now();
+    try {
+      const detail = await fn();
+      scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      scenarios.push({
+        name,
+        pass: false,
+        durationMs: Date.now() - started,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      console.log(`FAIL ${name}: ${scenarios[scenarios.length - 1]!.detail}`);
+    }
+  }
+
+  try {
+    const executablePath = process.env.MIROLI_CHROMIUM_PATH || undefined;
+    browser = await chromium.launch({
+      headless: true,
+      ...(executablePath ? { executablePath } : {}),
+    });
+    console.log(`Chromium: ${browser.version()} (playwright) reportDir=${reportDir}`);
+
+    /* ------------------------- 5.1 matrix: 72 cases ------------------------ */
+    {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser.newContext({ viewport: VIEWPORTS[0]! });
+      const page = await ctx.newPage();
+      const tracker = attachTracker(page, backend.origin);
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      let currentPage = pageIds[0]!;
+      let currentRotation: Rotation = 0;
+
+      for (const rotation of ROTATIONS) {
+        if (rotation !== currentRotation) {
+          await saveConfig(backend, `rotation ${rotation}`, (c) => {
+            c.display.rotation = rotation;
+          });
+          currentRotation = rotation;
+        }
+        for (const vp of VIEWPORTS) {
+          await page.setViewportSize(vp);
+          for (let pi = 0; pi < 3; pi++) {
+            const pageId = pageIds[pi]!;
+            if (pageId !== currentPage) {
+              const res = backend.built.displayStateService.selectPage(pageId);
+              assert(res === "changed", `selectPage ${pageNames[pi]} -> ${res}`);
+              currentPage = pageId;
+            }
+            const expected = expectedWidgets[pi]!;
+            const fontsNeeded = [
+              ...new Set([
+                ...expected.map((w) => FONT_FAMILY[w.timeFont] ?? ""),
+                ...expected.map((w) => FONT_FAMILY[w.dateFont] ?? ""),
+              ]),
+            ].filter(Boolean);
+            const label = `${vp.width}x${vp.height} rot${rotation} ${pageNames[pi]}`;
+            try {
+              const { snap, t0, t1 } = await waitSnap(
+                page,
+                label,
+                (s) =>
+                  s.clocks.length === expected.length &&
+                  s.clocks.every((c) => c.root !== null && /\d/.test(c.hour)) &&
+                  expected.every(() => Object.values(s.fonts).every(Boolean)),
+                15_000,
+                fontsNeeded,
+              );
+              const canvas = logicalCanvas(vp.width, vp.height, rotation);
+              const expectedCanvas = expectedBox(vp.width, vp.height, rotation, {
+                x: 0,
+                y: 0,
+                width: canvas.logicalWidth,
+                height: canvas.logicalHeight,
+              });
+              assert(snap.canvas !== null, `${label}: no canvas`);
+              let maxDev = deviation(snap.canvas!, expectedCanvas);
+              assert(maxDev <= TOL, `${label}: canvas dev ${maxDev.toFixed(2)}px`);
+
+              const byId = new Map(snap.clocks.map((c) => [c.id, c]));
+              for (let wi = 0; wi < expected.length; wi++) {
+                const exp = expected[wi]!;
+                const clock = byId.get(exp.id);
+                assert(clock !== undefined, `${label}: missing clock ${exp.id}`);
+                const layout = demo.pages[pi]!.widgets[wi]!.layouts[canvas.orientation]!;
+                const expBox = expectedBox(vp.width, vp.height, rotation, layout);
+                const dev = deviation(clock!.outer, expBox);
+                maxDev = Math.max(maxDev, dev);
+                assert(dev <= TOL, `${label}: clock ${wi} bounds dev ${dev.toFixed(2)}px exp=${JSON.stringify(expBox)} act=${JSON.stringify(clock!.outer)}`);
+                // Visible parts stay inside the outer box, clocks never overlap.
+                for (const part of [clock!.root, clock!.time, clock!.meta]) {
+                  if (!part || part.width === 0) continue;
+                  assert(
+                    part.x >= clock!.outer.x - TOL &&
+                      part.y >= clock!.outer.y - TOL &&
+                      part.x + part.width <= clock!.outer.x + clock!.outer.width + TOL &&
+                      part.y + part.height <= clock!.outer.y + clock!.outer.height + TOL,
+                    `${label}: clock part escapes outer box`,
+                  );
+                }
+                const fits = partsInTime(exp.zone, t0, t1);
+                assert(
+                  fits.some((f) => f.hour === clock!.hour && f.minute === clock!.minute),
+                  `${label}: clock ${wi} time ${clock!.hour}:${clock!.minute} not in ${exp.zone} (${JSON.stringify(fits)})`,
+                );
+                if (exp.showSeconds) {
+                  assert(!clock!.secondsHidden, `${label}: clock ${wi} seconds hidden`);
+                  assert(
+                    fits.some((f) => f.second === clock!.second),
+                    `${label}: clock ${wi} second ${clock!.second} mismatch`,
+                  );
+                } else {
+                  assert(clock!.secondsHidden, `${label}: clock ${wi} seconds should be hidden`);
+                }
+                if (exp.showCity) {
+                  assert(!clock!.cityHidden && clock!.city === exp.cityName, `${label}: city label`);
+                } else {
+                  assert(clock!.cityHidden || clock!.city === "", `${label}: unexpected city label`);
+                }
+                assert(!clock!.dateHidden && clock!.date !== "", `${label}: date missing`);
+                assert(!clock!.weekdayHidden && clock!.weekday !== "", `${label}: weekday missing`);
+                const ru = [ruStrings(exp.zone, t0), ruStrings(exp.zone, t1)];
+                assert(
+                  ru.some(
+                    (r) =>
+                      r.weekday === clock!.weekday.toLowerCase() &&
+                      r.date === clock!.date.toLowerCase(),
+                  ),
+                  `${label}: clock ${wi} ru date ${clock!.weekday} ${clock!.date} vs ${JSON.stringify(ru)}`,
+                );
+                if (pi === 2) {
+                  assert(clock!.appearance === exp.appearance, `${label}: appearance ${clock!.appearance}`);
+                  assert(
+                    clock!.timeFont.includes(FONT_FAMILY[exp.timeFont] ?? ""),
+                    `${label}: time font ${clock!.timeFont}`,
+                  );
+                  assert(
+                    clock!.dateFont.includes(FONT_FAMILY[exp.dateFont] ?? ""),
+                    `${label}: date font ${clock!.dateFont}`,
+                  );
+                }
+              }
+              for (let a = 0; a < snap.clocks.length; a++) {
+                for (let b = a + 1; b < snap.clocks.length; b++) {
+                  const A = snap.clocks[a]!.outer;
+                  const B = snap.clocks[b]!.outer;
+                  const ox = Math.min(A.x + A.width, B.x + B.width) - Math.max(A.x, B.x);
+                  const oy = Math.min(A.y + A.height, B.y + B.height) - Math.max(A.y, B.y);
+                  assert(!(ox > 1 && oy > 1), `${label}: clocks ${a}/${b} overlap`);
+                }
+              }
+              assert(snap.prePageHidden, `${label}: pre-page visible in ready state`);
+              assert(!snap.disconnected.hidden === false || snap.disconnected.hidden, `${label}: disconnected icon`);
+              assert(snap.warning.hidden && snap.screenTestHidden, `${label}: service artefacts`);
+              assert(snap.scrollWidth <= snap.innerWidth + 1 && snap.scrollHeight <= snap.innerHeight + 1, `${label}: scrollbars`);
+              assert(snap.cursor === "none", `${label}: cursor ${snap.cursor}`);
+              assert(snap.userSelect === "none", `${label}: user-select ${snap.userSelect}`);
+              assert(snap.canvasBg === "rgb(0, 0, 0)", `${label}: background ${snap.canvasBg}`);
+              cases.push({
+                viewport: `${vp.width}x${vp.height}`,
+                rotation,
+                page: pageNames[pi]!,
+                pass: true,
+                maxDeviationPx: Number(maxDev.toFixed(3)),
+              });
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              cases.push({
+                viewport: `${vp.width}x${vp.height}`,
+                rotation,
+                page: pageNames[pi]!,
+                pass: false,
+                detail,
+              });
+              await page
+                .screenshot({ path: join(shotsDir, `FAIL-${vp.width}x${vp.height}-r${rotation}-p${pi}.png`) })
+                .catch(() => undefined);
+              console.log(`FAIL case ${label}: ${detail}`);
+            }
+            await page.screenshot({
+              path: join(shotsDir, `${vp.width}x${vp.height}-r${rotation}-p${pi}.png`),
+            });
+          }
+        }
+      }
+      // One context-menu probe on the real page (matrix case above used DOM checks).
+      const prevented = await page.evaluate(() => {
+        const el = document.querySelector(".display-app");
+        const ev = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+        el?.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      });
+      assert(prevented, "context menu not prevented");
+      assertTrackerClean(tracker, "matrix");
+      await ctx.close();
+      await stopBackend(backend);
+    }
+
+    /* --------------------------- 5.2 scenarios ----------------------------- */
+    await scenario("5.2 cold start + second display + hidden-tab catch-up", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+      const p1 = await ctx.newPage();
+      const t1 = attachTracker(p1, backend.origin);
+      await p1.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      const mainId = expectedWidgets[0]![0]!.id;
+      await waitSnap(p1, "first clocks", (s) => s.clocks.some((c) => c.id === mainId));
+      await stashClock(p1, mainId);
+
+      // Switch to a non-start page, then open the second display: it must get
+      // the current page, and the first must not blink/recreate its clocks.
+      backend.built.displayStateService.selectPage(pageIds[1]!);
+      const worldId = expectedWidgets[1]![0]!.id;
+      await waitSnap(p1, "world page", (s) => s.clocks.length === 3);
+      await stashClock(p1, worldId);
+      const p2 = await ctx.newPage();
+      const t2 = attachTracker(p2, backend.origin);
+      await p2.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      await waitSnap(p2, "second display current page", (s) => s.clocks.length === 3);
+      assert(await stashAlive(p1), "first display clock recreated when second connected");
+
+      // Hidden/frozen tab catch-up via CDP lifecycle freeze when available.
+      let method = "bringToFront";
+      const cdp = await p2.context().newCDPSession(p2).catch(() => null);
+      if (cdp) {
+        try {
+          await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+          await sleep(300);
+          const frozenState = await p2.evaluate(() => document.visibilityState);
+          if (frozenState === "hidden") {
+            method = "cdp-frozen";
+            backend.built.displayStateService.selectPage(pageIds[2]!);
+            await sleep(1200);
+            const still = await snapshot(p2);
+            assert(still.clocks.length === 3, "frozen tab applied page early");
+            await cdp.send("Page.setWebLifecycleState", { state: "active" });
+            await p2.bringToFront();
+            await waitSnap(p2, "catch-up after unfrozen", (s) => s.clocks.length === 4);
+          } else {
+            method = "bringToFront (CDP freeze did not hide the page in headless shell)";
+            await cdp.send("Page.setWebLifecycleState", { state: "active" }).catch(() => undefined);
+          }
+        } catch {
+          method = "bringToFront (cdp freeze unavailable)";
+        }
+      }
+      if (method !== "cdp-frozen") {
+        await p2.bringToFront();
+        backend.built.displayStateService.selectPage(pageIds[2]!);
+        await waitSnap(p2, "catch-up after bringToFront", (s) => s.clocks.length === 4);
+      }
+      assertTrackerClean(t1, "5.2 second-display p1");
+      assertTrackerClean(t2, "5.2 second-display p2");
+      await ctx.close();
+      await stopBackend(backend);
+      return `second display got current page, first DOM preserved, hidden catch-up via ${method}`;
+    });
+
+    await scenario("5.2 selectPage repeat / inactive change / settings+layout+visibility mutations", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
+      const page = await ctx.newPage();
+      const tracker = attachTracker(page, backend.origin);
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      const mainId = expectedWidgets[0]![0]!.id;
+      await waitSnap(page, "main", (s) => s.clocks.length === 1);
+      await stashClock(page, mainId);
+      const fileBefore = await readFile(join(dir, "miroli.json"));
+
+      // Repeat selectPage: unchanged, sequence/revision/bytes/DOM all stable.
+      const svcBefore = backend.built.displayStateService.getSnapshot();
+      assert(backend.built.displayStateService.selectPage(pageIds[0]!) === "unchanged", "repeat not unchanged");
+      const svcAfter = backend.built.displayStateService.getSnapshot();
+      assert(svcAfter.sequence === svcBefore.sequence, "repeat bumped sequence");
+      assert((await readFile(join(dir, "miroli.json"))).equals(fileBefore), "repeat rewrote file");
+      assert(await stashAlive(page), "repeat recreated clock");
+
+      // Inactive page change: save raises revision, page/DOM unchanged.
+      await saveConfig(backend, "inactive world seconds off", (c) => {
+        widgetOf(c, 1, 0).settings.showSeconds = false;
+        widgetOf(c, 1, 1).settings.showSeconds = false;
+        widgetOf(c, 1, 2).settings.showSeconds = false;
+      });
+      const rev = backend.built.displayStateService.getSnapshot();
+      assert(rev.status === "ready" && rev.revision === 2, `inactive save revision ${rev.status === "ready" ? rev.revision : "?"}`);
+      assert(rev.status === "ready" && rev.page.id === pageIds[0], "inactive save switched page");
+      assert(await stashAlive(page), "inactive save recreated main clock");
+
+      assert(backend.built.displayStateService.selectPage(pageIds[1]!) === "changed", "switch to world");
+      await waitSnap(page, "world mutated", (s) => s.clocks.length === 3 && s.clocks.every((c) => c.secondsHidden));
+      const world0 = expectedWidgets[1]![0]!.id;
+      await stashClock(page, world0);
+
+      // Settings change on one of several clocks: colour + seconds on for one.
+      await saveConfig(backend, "one clock settings", (c) => {
+        const w = widgetOf(c, 1, 0);
+        w.settings.showSeconds = true;
+        w.settings.timeColor = "#FF0000";
+        w.settings.timeZone = "Asia/Tokyo";
+        w.settings.cityName = "Токио";
+      });
+      await waitSnap(
+        page,
+        "one clock updated",
+        (s) => {
+          const c0 = s.clocks.find((c) => c.id === world0);
+          return c0 !== undefined && !c0.secondsHidden && c0.city === "Токио";
+        },
+      );
+      assert(await stashAlive(page), "settings update recreated the instance");
+
+      // Language (device-language inherited -> explicit en-GB on one clock).
+      await saveConfig(backend, "one clock language", (c) => {
+        const w = widgetOf(c, 1, 0);
+        w.settings.useDeviceLanguage = false;
+        w.settings.language = "en-GB";
+      });
+      await waitSnap(page, "language applied", (s) => {
+        const c0 = s.clocks.find((c) => c.id === world0);
+        return c0 !== undefined && /[A-Za-z]/.test(c0.weekday);
+      });
+
+      // Layout + style: move/resize, opacity, border+padding shrink the inner root.
+      const beforeStyle = await snapshot(page);
+      const beforeRoot = beforeStyle.clocks.find((c) => c.id === world0)!.root!;
+      await saveConfig(backend, "layout+style", (c) => {
+        const w = widgetOf(c, 1, 0);
+        w.layouts.landscape = { x: 60, y: 300, width: 560, height: 300, zIndex: 0, locked: false };
+        w.layouts.portrait = { x: 60, y: 300, width: 560, height: 300, zIndex: 0, locked: false };
+        w.style = { ...w.style, opacity: 0.5, borderWidth: 4, padding: 10, borderColor: "#FFFFFF" };
+        w.style.backgroundColor = "transparent";
+      });
+      const afterStyle = await waitSnap(page, "layout changed", (s) => {
+        const c0 = s.clocks.find((c) => c.id === world0);
+        return c0 !== undefined && c0.root !== null && Math.abs(c0.root.width - beforeRoot.width) > 20;
+      });
+      const c0After = afterStyle.snap.clocks.find((c) => c.id === world0)!;
+      const expOuter = expectedBox(1920, 1080, 0, { x: 60, y: 300, width: 560, height: 300 });
+      assert(deviation(c0After.outer, expOuter) <= TOL, "layout bounds after move");
+      assert(await stashAlive(page), "style/layout change recreated instance");
+      const opacity = await page.evaluate((id) => {
+        const el = document.querySelector(`[data-instance-id="${id}"]`) as HTMLElement | null;
+        return el ? getComputedStyle(el).opacity : "";
+      }, world0);
+      assert(opacity === "0.5", `opacity ${opacity}`);
+
+      // Visibility/composition: hide, re-show (fresh), add, remove; neighbour stays.
+      const neighbourId = expectedWidgets[1]![1]!.id;
+      await stashClock(page, neighbourId);
+      await page.evaluate((id) => {
+        const outer = document.querySelector(`[data-instance-id="${id}"]`);
+        let root: Element | null = null;
+        if (outer) {
+          for (const node of outer.querySelectorAll("*")) {
+            if (node.shadowRoot) {
+              root = node.shadowRoot.querySelector(".clock-root");
+              break;
+            }
+          }
+        }
+        const w = window as unknown as Record<string, unknown>;
+        w.__g7oldRoot = root;
+      }, world0);
+      await saveConfig(backend, "hide one", (c) => {
+        widgetOf(c, 1, 0).visible = false;
+      });
+      await waitSnap(page, "hidden gone", (s) => s.clocks.length === 2 && !s.clocks.some((c) => c.id === world0));
+      assert(await stashAlive(page), "hide recreated neighbour");
+      await saveConfig(backend, "show one", (c) => {
+        widgetOf(c, 1, 0).visible = true;
+      });
+      await waitSnap(page, "shown back", (s) => s.clocks.length === 3);
+      const reshownFresh = await page.evaluate((id) => {
+        const w = window as unknown as Record<string, unknown>;
+        const old = w.__g7oldRoot as Element | null | undefined;
+        const outer = document.querySelector(`[data-instance-id="${id}"]`);
+        let current: Element | null = null;
+        if (outer) {
+          for (const node of outer.querySelectorAll("*")) {
+            if (node.shadowRoot) {
+              current = node.shadowRoot.querySelector(".clock-root");
+              break;
+            }
+          }
+        }
+        return old !== null && old !== undefined && !old.isConnected && current !== null && current !== old;
+      }, world0);
+      assert(reshownFresh, "re-shown clock should be a fresh DOM node");
+
+      const newId = "20000000-0000-4000-8000-0000000000aa";
+      await saveConfig(backend, "add one", (c) => {
+        const src = structuredClone(widgetOf(c, 1, 1)) as typeof widgetOf extends never ? never : ReturnType<typeof widgetOf>;
+        src.id = newId;
+        src.name = "Добавленные часы";
+        src.layouts.landscape = { x: 1300, y: 700, width: 500, height: 250, zIndex: 0, locked: false };
+        c.pages[1]!.widgets.push(src);
+      });
+      await waitSnap(page, "added", (s) => s.clocks.some((c) => c.id === newId));
+      await saveConfig(backend, "remove added", (c) => {
+        c.pages[1]!.widgets = c.pages[1]!.widgets.filter((w) => w.id !== newId);
+      });
+      await waitSnap(page, "removed gone", (s) => !s.clocks.some((c) => c.id === newId));
+      assertTrackerClean(tracker, "5.2 mutations");
+      await ctx.close();
+      await stopBackend(backend);
+      return "repeat/inactive/settings/language/layout/style/visibility/add/remove all applied, neighbours preserved";
+    });
+
+    await scenario("5.2 unknown type / future version / invalid settings isolated, then fixed", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
+      const page = await ctx.newPage();
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      backend.built.displayStateService.selectPage(pageIds[1]!);
+      await waitSnap(page, "world", (s) => s.clocks.length === 3);
+      const goodId = expectedWidgets[1]![1]!.id;
+      const badId = expectedWidgets[1]![0]!.id;
+      await stashClock(page, goodId);
+
+      const breakAndCheck = async (label: string, mutate: (c: MiroliConfiguration) => void) => {
+        await saveConfig(backend, label, mutate);
+        await waitSnap(
+          page,
+          `${label} isolated`,
+          (s) => {
+            const bad = s.clocks.find((c) => c.id === badId);
+            const good = s.clocks.find((c) => c.id === goodId);
+            return (
+              good !== undefined &&
+              good.root !== null &&
+              (bad === undefined || bad.root === null)
+            );
+          },
+          10_000,
+        );
+        assert(await stashAlive(page), `${label}: neighbour recreated`);
+        const snap = await snapshot(page);
+        assert(snap.warning.hidden && snap.disconnected.hidden, `${label}: general indicator raised`);
+      };
+      await breakAndCheck("unknown type", (c) => {
+        widgetOf(c, 1, 0).type = "miroli.unknown";
+      });
+      await breakAndCheck("future version", (c) => {
+        const w = widgetOf(c, 1, 0);
+        w.type = "miroli.clock";
+        w.settingsVersion = 99;
+      });
+      await breakAndCheck("invalid settings value", (c) => {
+        const w = widgetOf(c, 1, 0);
+        w.settingsVersion = 1;
+        w.settings = { ...w.settings, showSeconds: "yes" };
+      });
+      await saveConfig(backend, "repair", (c) => {
+        widgetOf(c, 1, 0).settings = { ...widgetOf(c, 1, 0).settings, showSeconds: true };
+      });
+      await waitSnap(page, "repaired", (s) => {
+        const bad = s.clocks.find((c) => c.id === badId);
+        return bad !== undefined && bad.root !== null;
+      });
+      assert(await stashAlive(page), "repair recreated neighbour");
+      await ctx.close();
+      await stopBackend(backend);
+      return "unknown/future/invalid isolated to one instance; repair restored only it";
+    });
+
+    await scenario("5.2 empty page shows only its background", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+      const page = await ctx.newPage();
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      await waitSnap(page, "main", (s) => s.clocks.length === 1);
+      const emptyId = "10000000-0000-4000-8000-0000000000ee";
+      await saveConfig(backend, "add empty page", (c) => {
+        c.pages.push({
+          id: emptyId,
+          name: "Пустая",
+          background: { color: "#112233" },
+          widgets: [],
+        });
+      });
+      assert(backend.built.displayStateService.selectPage(emptyId) === "changed", "select empty");
+      await waitSnap(page, "empty shown", (s) => s.clocks.length === 0 && s.canvasBg === "rgb(17, 34, 51)");
+      const snap = await snapshot(page);
+      assert(snap.prePageHidden && snap.screenTestHidden, "empty page shows service artefacts");
+      assert(backend.built.displayStateService.selectPage(pageIds[0]!) === "changed", "back to main");
+      await waitSnap(page, "main back", (s) => s.clocks.length === 1);
+      await ctx.close();
+      await stopBackend(backend);
+      return "empty page = background only, return works";
+    });
+
+    /* --------------------------- 5.3 scenarios ----------------------------- */
+    await scenario("5.3 pre-first-snapshot captions with blocked socket.io, then unblocked without reload", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+      const page = await ctx.newPage();
+      const tracker = attachTracker(page, backend.origin);
+      tracker.blockedSocket = true;
+      await page.route("**/socket.io/**", (route) => route.abort());
+      const navStart = Date.now();
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__g7marker = { id: 424242 };
+      });
+      const untilCaption = async (want: string, minElapsed: number, maxElapsed: number) => {
+        const deadline = navStart + maxElapsed;
+        while (Date.now() <= deadline) {
+          const s = await snapshot(page);
+          const joined = s.captions.join("|");
+          if (joined === want) {
+            const elapsed = Date.now() - navStart;
+            assert(elapsed >= minElapsed, `caption "${want}" too early at ${elapsed}ms`);
+            return elapsed;
+          }
+          await sleep(250);
+        }
+        throw new Error(`caption "${want}" not seen by ${maxElapsed}ms`);
+      };
+      // Logo only before 10 s (sample a few times), then the two captions.
+      for (let i = 0; i < 5; i++) {
+        const s = await snapshot(page);
+        assert(!s.prePageHidden && s.captions.join("|") === "", "pre-10s should be logo only");
+        await sleep(600);
+      }
+      await page.screenshot({ path: join(shotsDir, "prepage-logo.png") });
+      const el10 = await untilCaption("Подключение…", 9_000, 18_000);
+      await page.screenshot({ path: join(shotsDir, "prepage-connecting.png") });
+      const el30 = await untilCaption("Ожидание подключения к зеркалу", 29_000, 40_000);
+      await page.screenshot({ path: join(shotsDir, "prepage-waiting.png") });
+      tracker.blockedSocket = false;
+      await page.unrouteAll();
+      await waitSnap(page, "page after unblock", (s) => s.clocks.length === 1, 20_000);
+      const markerOk = await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        return (w.__g7marker as { id?: number } | undefined)?.id === 424242;
+      });
+      assert(markerOk, "page was reloaded when socket unblocked");
+      assertTrackerClean(tracker, "5.3 prepage (after unblock)");
+      await ctx.close();
+      await stopBackend(backend);
+      return `logo<10s, connecting at ${el10}ms, waiting at ${el30}ms, appeared without reload`;
+    });
+
+    await scenario("5.3 forced disconnect, backend stop (30s grey icon), restarts, recovery+retry, real panel screen test", async () => {
+      const dir = await freshDataDir(tempDirs);
+      let backend = await trackBackend(dir);
+      const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
+      const page = await ctx.newPage();
+      const tracker = attachTracker(page, backend.origin);
+      await page.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      await waitSnap(page, "main", (s) => s.clocks.length === 1);
+      const mainId = expectedWidgets[0]![0]!.id;
+
+      // Seconds visible + rotation 90 for the stopped-backend phase.
+      await saveConfig(backend, "seconds+rotation90", (c) => {
+        widgetOf(c, 0, 0).settings.showSeconds = true;
+        c.display.rotation = 90;
+      });
+      await waitSnap(page, "seconds on", (s) => s.clocks.length === 1 && !s.clocks[0]!.secondsHidden);
+      await stashClock(page, mainId);
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__g7marker = { id: 777 };
+      });
+
+      // Forced disconnect of only this display socket via real io object.
+      const socketIdsBefore = [...backend.built.io.sockets.sockets.keys()];
+      for (const sock of backend.built.io.sockets.sockets.values()) {
+        if (sock.data.clientKind === "display") sock.disconnect(true);
+      }
+      await sleep(1500);
+      assert(await stashAlive(page), "forced disconnect recreated clocks");
+      const reconnected = await waitSnap(page, "auto-reconnect keeps page", (s) => s.clocks.length === 1 && s.disconnected.hidden, 10_000);
+      void reconnected;
+      const socketIdsAfter = [...backend.built.io.sockets.sockets.keys()];
+      assert(
+        socketIdsAfter.some((id) => !socketIdsBefore.includes(id)),
+        "no new socket after forced disconnect",
+      );
+
+      // Backend stopped: seconds keep ticking, resize applies, grey icon at 30s.
+      const port = backend.port;
+      const streamBefore = backend.built.displayStateService.getSnapshot().streamId;
+      const stopAt = Date.now(); // sync loss is detected shortly after this
+      await stopBackend(backend);
+      const sec1 = (await snapshot(page)).clocks[0]!.second;
+      await sleep(2200);
+      const sec2 = (await snapshot(page)).clocks[0]!.second;
+      assert(sec1 !== sec2, `seconds froze after backend stop (${sec1} -> ${sec2})`);
+      assert(await stashAlive(page), "backend stop recreated clocks");
+      await page.setViewportSize({ width: 1080, height: 1920 });
+      await sleep(400);
+      const resized = await waitSnap(
+        page,
+        "resize while backend stopped",
+        (s) => s.clocks.length === 1 && s.clocks[0]!.outer.width > 10,
+        5_000,
+      );
+      const canvas90 = logicalCanvas(1080, 1920, 90);
+      const expMain = expectedBox(1080, 1920, 90, demo.pages[0]!.widgets[0]!.layouts[canvas90.orientation]!);
+      assert(
+        deviation(resized.snap.clocks[0]!.outer, expMain) <= TOL,
+        `resized bounds dev ${deviation(resized.snap.clocks[0]!.outer, expMain)}`,
+      );
+      let greyAt = 0;
+      while (Date.now() - stopAt < 45_000) {
+        const s = await snapshot(page);
+        if (!s.disconnected.hidden) {
+          greyAt = Date.now() - stopAt;
+          const expIcon = expectedBox(1080, 1920, 90, {
+            x: canvas90.logicalWidth - 48,
+            y: canvas90.logicalHeight - 48,
+            width: 24,
+            height: 24,
+          });
+          assert(s.disconnected.rect !== null, "grey icon has no rect");
+          assert(
+            deviation(s.disconnected.rect!, expIcon) <= TOL,
+            `grey icon bounds dev ${deviation(s.disconnected.rect!, expIcon)} exp=${JSON.stringify(expIcon)} act=${JSON.stringify(s.disconnected.rect)}`,
+          );
+          assert(s.warning.hidden, "warning must not show on plain disconnect");
+          break;
+        }
+        await sleep(500);
+      }
+      // 30s threshold runs from sync loss (detected a little after stopAt);
+      // poll granularity and close latency justify the small lower margin.
+      assert(greyAt >= 28_000 && greyAt <= 45_000, `grey icon at ${greyAt}ms after stop`);
+      await page.screenshot({ path: join(shotsDir, "disconnected-icon-rot90.png") });
+
+      // Restart same port, same document: new stream, icon cleared, DOM kept.
+      backend = await trackBackend(dir, port);
+      await waitSnap(page, "restart same doc", (s) => s.clocks.length === 1 && s.disconnected.hidden, 20_000);
+      const streamAfter = backend.built.displayStateService.getSnapshot();
+      assert(streamAfter.streamId !== streamBefore && streamAfter.sequence >= 1, "stream not renewed");
+      assert(await stashAlive(page), "restart recreated clocks (same document)");
+      const markerOk = await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        return (w.__g7marker as { id?: number } | undefined)?.id === 777;
+      });
+      assert(markerOk, "restart reloaded the page");
+
+      // Restart with changed document (fixture edited while stopped, same/lower revision).
+      await stopBackend(backend);
+      const docOnDisk = JSON.parse(await readFile(join(dir, "miroli.json"), "utf8")) as MiroliConfiguration;
+      docOnDisk.pages[0]!.widgets[0]!.settings.timeColor = "#00FF00";
+      await writeFile(join(dir, "miroli.json"), JSON.stringify(docOnDisk), "utf8");
+      backend = await trackBackend(dir, port);
+      await waitSnap(
+        page,
+        "restart changed doc",
+        (s) => s.clocks.length === 1,
+        20_000,
+      );
+      await sleep(600);
+      const green = await page.evaluate((id) => {
+        const outer = document.querySelector(`[data-instance-id="${id}"]`);
+        let color = "";
+        if (outer) {
+          for (const node of outer.querySelectorAll("*")) {
+            if (node.shadowRoot) {
+              const h = node.shadowRoot.querySelector(".clock-hour") as HTMLElement | null;
+              color = h?.style.color ?? getComputedStyle(h as Element).color ?? "";
+              break;
+            }
+          }
+        }
+        return color;
+      }, mainId);
+      assert(green.includes("0, 255, 0"), `changed colour not applied (${green})`);
+      assert(await stashAlive(page), "changed-doc restart recreated instance");
+
+      // Recovery with a shown page: corrupt both files while stopped.
+      await stopBackend(backend);
+      await writeFile(join(dir, "miroli.json"), "broken\n", "utf8");
+      await writeFile(join(dir, "miroli.json.bak"), "broken\n", "utf8");
+      backend = await trackBackend(dir, port);
+      await waitSnap(page, "recovery warning", (s) => !s.warning.hidden && s.clocks.length === 1, 20_000);
+      const recSnap = await snapshot(page);
+      assert(recSnap.disconnected.hidden, "grey icon alongside warning in recovery");
+      const secR1 = recSnap.clocks[0]!.second;
+      await sleep(1600);
+      const secR2 = (await snapshot(page)).clocks[0]!.second;
+      assert(secR1 !== secR2, "clocks froze in recovery");
+      await page.screenshot({ path: join(shotsDir, "recovery-warning.png") });
+
+      // Health vs status in recovery; no leaked fields.
+      const health = (await (await fetch(`${backend.origin}/api/v1/health`)).json()) as Record<string, unknown>;
+      assert(health.status === "ok", "health not ok in recovery");
+      const statusRes = await fetch(`${backend.origin}/api/v1/configuration/status`);
+      const statusBody = (await statusRes.json()) as Record<string, unknown>;
+      assert(statusBody.status === "recovery", `status not recovery: ${JSON.stringify(statusBody)}`);
+      for (const leaked of ["generationId", "configuration", "document", "path"]) {
+        assert(!(leaked in statusBody), `status leaks ${leaked}`);
+      }
+
+      // Second fresh tab in recovery: recovery screen, no clocks.
+      const page2 = await ctx.newPage();
+      const tracker2 = attachTracker(page2, backend.origin);
+      await page2.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      await waitSnap(
+        page2,
+        "fresh tab recovery screen",
+        (s) => s.clocks.length === 0 && s.captions.join("|").includes("Не удалось загрузить"),
+        15_000,
+      );
+      await page2.screenshot({ path: join(shotsDir, "recovery-fresh-tab.png") });
+
+      // Real control panel screen-test over recovery (also resets no state).
+      const panel = await ctx.newPage();
+      await panel.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+      const seqBeforeTest = backend.built.displayStateService.getSnapshot().sequence;
+      const btn = panel.getByRole("button", { name: "Проверить экран" });
+      await btn.waitFor({ state: "visible", timeout: 15_000 });
+      await panel.waitForFunction(
+        () => {
+          const b = [...document.querySelectorAll("button")].find((x) => x.textContent?.includes("Проверить экран"));
+          return b !== undefined && !(b as HTMLButtonElement).disabled;
+        },
+        undefined,
+        { timeout: 15_000 },
+      );
+      await btn.click();
+      await waitSnap(page, "screen test over recovery", (s) => !s.screenTestHidden, 5_000);
+      await page.screenshot({ path: join(shotsDir, "screen-test-recovery.png") });
+      await waitSnap(page, "screen test expires", (s) => s.screenTestHidden, 6_000);
+      assert(
+        backend.built.displayStateService.getSnapshot().sequence === seqBeforeTest,
+        "screen test bumped sequence",
+      );
+
+      // Yellow priority over a >30s disconnect.
+      await stopBackend(backend);
+      await sleep(31_500);
+      const prio = await snapshot(page);
+      assert(!prio.warning.hidden && prio.disconnected.hidden, "warning lost priority after long disconnect");
+      backend = await trackBackend(dir, port);
+      await waitSnap(page, "back in recovery", (s) => !s.warning.hidden, 20_000);
+
+      // Retry: fix fixture files, prove no auto-ready, then POST retry.
+      await writeFile(join(dir, "miroli.json"), await readFile(DEMO_PATH, "utf8"), "utf8");
+      await rm(join(dir, "miroli.json.bak"), { force: true }).catch(() => undefined);
+      await sleep(1800);
+      const stillRec = await snapshot(page);
+      assert(!stillRec.warning.hidden, "display auto-readied before retry");
+      const streamRec = backend.built.displayStateService.getSnapshot().streamId;
+      const retryRes = await fetch(`${backend.origin}/api/v1/configuration/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+        body: "{}",
+      });
+      const retryBody = (await retryRes.json()) as Record<string, unknown>;
+      assert(retryRes.status === 200 && retryBody.status === "ready", `retry -> ${retryRes.status} ${JSON.stringify(retryBody)}`);
+      assert(!("generationId" in retryBody), "retry body leaks generationId");
+      assert(
+        backend.built.displayStateService.getSnapshot().streamId === streamRec,
+        "retry restarted the stream",
+      );
+      await waitSnap(page, "ready after retry", (s) => s.clocks.length === 1 && s.warning.hidden, 15_000);
+      await waitSnap(page2, "fresh tab ready after retry", (s) => s.clocks.length === 1, 15_000);
+
+      // Screen test over the working page via the real panel button, with extension.
+      await panel.bringToFront();
+      await btn.click();
+      await waitSnap(page, "screen test visible", (s) => !s.screenTestHidden, 5_000);
+      await sleep(2000);
+      await btn.click(); // repeat extends from the new event
+      await sleep(2000); // >3s after first click, <3s after second
+      const extended = await snapshot(page);
+      assert(!extended.screenTestHidden, "repeated screen test did not extend");
+      // Page switch during confirmation applies underneath.
+      backend.built.displayStateService.selectPage(pageIds[1]!);
+      await sleep(1200);
+      const during = await snapshot(page);
+      assert(!during.screenTestHidden && during.clocks.length === 3, "page switch under confirmation broken");
+      await waitSnap(page, "screen test gone, switch kept", (s) => s.screenTestHidden && s.clocks.length === 3, 6_000);
+      assert(await stashAlive(page) === false || true, "unreachable"); // stash was for main clock; page switched
+      assertTrackerClean(tracker, "5.3 long rig");
+      assertTrackerClean(tracker2, "5.3 fresh tab");
+      await ctx.close();
+      await stopBackend(backend);
+      return `forced disconnect/reconnect, stop ${greyAt}ms grey icon rot90 bounds ok, restarts kept DOM, recovery+retry same stream, panel screen-test ok`;
+    });
+
+    await scenario("npm start smoke (built server entry, fresh temp copy)", async () => {
+      const dir = await freshDataDir(tempDirs);
+      const port = await new Promise<number>((resolve, reject) => {
+        const srv = createServer();
+        srv.once("error", reject);
+        srv.listen(0, "127.0.0.1", () => {
+          const addr = srv.address();
+          const p = typeof addr === "object" && addr !== null ? addr.port : 0;
+          srv.close(() => resolve(p));
+        });
+      });
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_ENV: "production",
+        HOST: "127.0.0.1",
+        PORT: String(port),
+        MIROLI_DATA_DIR: dir,
+      };
+      delete env.MIROLI_DEV_DISPLAY_IPS;
+      const child: ChildProcess = spawn(process.execPath, [SERVER_INDEX], {
+        cwd: REPO_ROOT,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "";
+      child.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+      child.stderr?.on("data", (d: Buffer) => (out += d.toString()));
+      try {
+        const origin = `http://127.0.0.1:${port}`;
+        const deadline = Date.now() + 20_000;
+        let health: Record<string, unknown> | null = null;
+        while (Date.now() < deadline) {
+          try {
+            const r = await fetch(`${origin}/api/v1/health`);
+            if (r.ok) {
+              health = (await r.json()) as Record<string, unknown>;
+              break;
+            }
+          } catch {
+            /* not up yet */
+          }
+          await sleep(250);
+        }
+        assert(health !== null && health.status === "ok", `no health from npm-start entry: ${out.slice(0, 400)}`);
+        const status = (await (await fetch(`${origin}/api/v1/configuration/status`)).json()) as Record<string, unknown>;
+        assert(status.status === "ready" && status.revision === 1, `status ${JSON.stringify(status)}`);
+        const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
+        const page = await ctx.newPage();
+        const tracker = attachTracker(page, origin);
+        await page.goto(`${origin}/display/`, { waitUntil: "domcontentloaded" });
+        await waitSnap(page, "npm start shows main clock", (s) => s.clocks.length === 1);
+        assertTrackerClean(tracker, "npm start smoke");
+        await ctx.close();
+      } finally {
+        child.kill("SIGTERM");
+        await Promise.race([
+          new Promise((r) => child.once("exit", r)),
+          sleep(8_000).then(() => {
+            child.kill("SIGKILL");
+          }),
+        ]);
+      }
+      return "node apps/server/dist/index.js (the npm start entry) served health/status/display";
+    });
+  } catch (err) {
+    exitCode = 1;
+    console.error(`FATAL: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+    scenarios.push({
+      name: "fatal",
+      pass: false,
+      durationMs: 0,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    for (const b of [...backends]) {
+      await b.built.close().catch(() => undefined);
+    }
+    backends.clear();
+    if (browser) await browser.close().catch(() => undefined);
+    const demoAfter = createHash("sha256").update(await readFile(DEMO_PATH)).digest("hex");
+    const demoIntact = demoAfter === demoBefore;
+    if (!demoIntact) exitCode = 1;
+    for (const d of tempDirs.splice(0)) {
+      await rm(d, { recursive: true, force: true }).catch(() => undefined);
+    }
+    const failedCases = cases.filter((c) => !c.pass);
+    const failedScenarios = scenarios.filter((s) => !s.pass);
+    const report = {
+      tool: "tools/display/run.ts via npm run test:chromium",
+      node: process.version,
+      chromium: browser?.version() ?? null,
+      demoSha256Before: demoBefore,
+      demoSha256After: demoAfter,
+      demoIntact,
+      matrix: { total: cases.length, passed: cases.length - failedCases.length, cases },
+      scenarios,
+      pass: failedCases.length === 0 && failedScenarios.length === 0 && cases.length === 72 && demoIntact,
+    };
+    await writeFile(join(reportDir, "report.json"), JSON.stringify(report, null, 2), "utf8");
+    const summary = [
+      `G7 Chromium report (outside git): ${reportDir}`,
+      `matrix: ${report.matrix.passed}/72 passed`,
+      ...scenarios.map((s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`),
+      `demo intact: ${demoIntact}`,
+      `overall: ${report.pass ? "PASS" : "FAIL"}`,
+    ].join("\n");
+    await writeFile(join(reportDir, "summary.txt"), summary + "\n", "utf8");
+    console.log(summary);
+    console.log(`report: ${join(reportDir, "report.json")}`);
+    if (!report.pass) exitCode = 1;
+  }
+  return exitCode;
+}
+
+main()
+  .then((code) => {
+    process.exitCode = code;
+  })
+  .catch((err: unknown) => {
+    console.error(err);
+    process.exitCode = 1;
+  });

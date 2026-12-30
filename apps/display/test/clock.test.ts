@@ -395,6 +395,8 @@ describe("clock scheduling (D7)", () => {
     }
     expect(inst.el(".clock-hour")).toBe(hourEl);
     expect(inst.root()).toBe(rootEl);
+    // Last update (i=999, odd) wins: the final colour is actually applied.
+    expect(inst.el(".clock-hour").style.color).toBe("rgb(238, 238, 238)");
     expect(inst.calls.setTimeout).toBe(setBefore);
     expect(vi.getTimerCount()).toBe(1);
     inst.controller.destroy?.();
@@ -419,8 +421,26 @@ describe("clock scheduling (D7)", () => {
     ];
     const instances = zones.map((timeZone) => mountDirect({ useDeviceTimeZone: false, timeZone }));
     expect(vi.getTimerCount()).toBe(10);
+    const expectedHour = (zone: string, date: Date) =>
+      new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", hour12: false }).format(
+        date,
+      );
+    // Every instance shows its own zone at the shared instant.
+    zones.forEach((zone, index) => {
+      expect(instances[index]?.text(".clock-hour")).toBe(expectedHour(zone, new Date(INSTANT)));
+    });
     expect(instances[0]?.text(".clock-hour")).toBe("23");
     expect(instances[1]?.text(".clock-hour")).toBe("05");
+    // All ten keep ticking independently across a minute boundary.
+    vi.advanceTimersByTime(61_000);
+    expect(vi.getTimerCount()).toBe(10);
+    const later = new Date(new Date(INSTANT).getTime() + 61_000);
+    zones.forEach((zone, index) => {
+      expect(instances[index]?.text(".clock-hour")).toBe(expectedHour(zone, later));
+      expect(instances[index]?.text(".clock-minute")).toBe(
+        new Intl.DateTimeFormat("en-GB", { timeZone: zone, minute: "2-digit" }).format(later),
+      );
+    });
     for (const instance of instances) instance.controller.destroy?.();
     expect(vi.getTimerCount()).toBe(0);
   });

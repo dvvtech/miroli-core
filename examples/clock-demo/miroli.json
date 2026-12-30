@@ -1,0 +1,434 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "device": {
+    "name": "Miroli",
+    "language": "ru-RU",
+    "timeZone": "Europe/Moscow"
+  },
+  "display": {
+    "rotation": 0
+  },
+  "editor": {
+    "showGrid": true,
+    "snapToGrid": true,
+    "gridSize": 30
+  },
+  "activePageId": "10000000-0000-4000-8000-000000000001",
+  "pages": [
+    {
+      "id": "10000000-0000-4000-8000-000000000001",
+      "name": "Основная",
+      "background": {
+        "color": "#000000"
+      },
+      "widgets": [
+        {
+          "id": "20000000-0000-4000-8000-000000000001",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "Основные часы",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 600,
+              "y": 405,
+              "width": 720,
+              "height": 270,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 180,
+              "y": 825,
+              "width": 720,
+              "height": 270,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": true,
+            "showCity": false,
+            "cityName": "Москва",
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": false,
+            "blinkSeparator": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "10000000-0000-4000-8000-000000000002",
+      "name": "Мировое время",
+      "background": {
+        "color": "#000000"
+      },
+      "widgets": [
+        {
+          "id": "20000000-0000-4000-8000-000000000002",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "Москва",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 120,
+              "y": 415,
+              "width": 500,
+              "height": 250,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 240,
+              "y": 485,
+              "width": 600,
+              "height": 230,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": false,
+            "timeZone": "Europe/Moscow",
+            "showCity": true,
+            "cityName": "Москва",
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        },
+        {
+          "id": "20000000-0000-4000-8000-000000000003",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "Лондон",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 710,
+              "y": 415,
+              "width": 500,
+              "height": 250,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 240,
+              "y": 845,
+              "width": 600,
+              "height": 230,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": false,
+            "timeZone": "Europe/London",
+            "showCity": true,
+            "cityName": "Лондон",
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        },
+        {
+          "id": "20000000-0000-4000-8000-000000000004",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "Токио",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 1300,
+              "y": 415,
+              "width": 500,
+              "height": 250,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 240,
+              "y": 1205,
+              "width": 600,
+              "height": 230,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": false,
+            "timeZone": "Asia/Tokyo",
+            "showCity": true,
+            "cityName": "Токио",
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        }
+      ]
+    },
+    {
+      "id": "10000000-0000-4000-8000-000000000003",
+      "name": "Оформление часов",
+      "background": {
+        "color": "#000000"
+      },
+      "widgets": [
+        {
+          "id": "20000000-0000-4000-8000-000000000005",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "A — Inter",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 100,
+              "y": 150,
+              "width": 800,
+              "height": 330,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 160,
+              "y": 180,
+              "width": 760,
+              "height": 310,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "inter",
+            "dateFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": true,
+            "showCity": false,
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        },
+        {
+          "id": "20000000-0000-4000-8000-000000000006",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "B — Roboto",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 1020,
+              "y": 150,
+              "width": 800,
+              "height": 330,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 160,
+              "y": 590,
+              "width": 760,
+              "height": 310,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "horizontal",
+            "timeFont": "roboto",
+            "dateFont": "roboto",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": true,
+            "showCity": false,
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        },
+        {
+          "id": "20000000-0000-4000-8000-000000000007",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "C — Montserrat",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 100,
+              "y": 600,
+              "width": 800,
+              "height": 330,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 160,
+              "y": 1000,
+              "width": 760,
+              "height": 310,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "extended",
+            "timeFont": "montserrat",
+            "dateFont": "montserrat",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": true,
+            "showCity": false,
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        },
+        {
+          "id": "20000000-0000-4000-8000-000000000008",
+          "type": "miroli.clock",
+          "settingsVersion": 1,
+          "name": "A — Digital",
+          "visible": true,
+          "layouts": {
+            "landscape": {
+              "x": 1020,
+              "y": 600,
+              "width": 800,
+              "height": 330,
+              "zIndex": 0,
+              "locked": false
+            },
+            "portrait": {
+              "x": 160,
+              "y": 1410,
+              "width": 760,
+              "height": 310,
+              "zIndex": 0,
+              "locked": false
+            }
+          },
+          "style": {
+            "opacity": 1,
+            "backgroundColor": "transparent",
+            "borderRadius": 0,
+            "borderWidth": 0,
+            "borderColor": "#FFFFFF",
+            "padding": 0,
+            "rotation": 0
+          },
+          "settings": {
+            "appearance": "classic",
+            "timeFont": "digital",
+            "dateFont": "inter",
+            "timeFontWeight": "300",
+            "hourFormat": "24",
+            "useDeviceLanguage": true,
+            "useDeviceTimeZone": true,
+            "showCity": false,
+            "showDate": true,
+            "showWeekday": true,
+            "showSeconds": true,
+            "blinkSeparator": false
+          }
+        }
+      ]
+    }
+  ]
+}

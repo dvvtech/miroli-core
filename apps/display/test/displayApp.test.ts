@@ -1124,6 +1124,45 @@ describe("working page (G5) — control sequence", () => {
     expect(rig.prePageEl().hidden).toBe(true);
   });
 
+  it("G7 load: 1000 real page switches leave exactly one live page and no leaked controllers/nodes", async () => {
+    rig = makeRig();
+    const { sockets, harness, rec } = rig;
+    const socket = sockets[0]!;
+    socket.serverConnect();
+    const pageA = () => [displayWidget()];
+    const pageB = () => [displayWidget({ id: W_NEIGHBOR, settings: { label: "B" } })];
+    socket.send(ready(STREAM_S, 1, PAGE_A, pageA()));
+    harness.runFrames();
+    await flush();
+    expect(rec.contexts).toHaveLength(1);
+
+    for (let i = 0; i < 1000; i++) {
+      const toB = i % 2 === 0;
+      socket.send(ready(STREAM_S, i + 2, toB ? PAGE_B : PAGE_A, toB ? pageB() : pageA()));
+      harness.runFrames();
+      await flush();
+      // Each switch is fully applied before the next is counted.
+      expect(rig.root.querySelectorAll("[data-instance-id]")).toHaveLength(1);
+      expect(rig.outer(toB ? W_NEIGHBOR : W_CLOCK)).toBeDefined();
+    }
+    // 1 initial + 1000 switches = 1001 mounts; all but the last destroyed/aborted.
+    expect(rec.contexts).toHaveLength(1001);
+    expect(rec.destroys).toBe(1000);
+    const live = rec.contexts.filter((c) => !c.signal.aborted);
+    expect(live).toHaveLength(1);
+    expect(live[0]?.instanceId).toBe(W_CLOCK); // i=999 -> PAGE_A
+    expect(rig.root.querySelectorAll("[data-instance-id]")).toHaveLength(1);
+    expect(rig.outer(W_CLOCK)).toBeDefined();
+    expect(rig.outer(W_NEIGHBOR)).toBeUndefined();
+
+    rig.app.destroy();
+    expect(rec.destroys).toBe(1001);
+    expect(rec.contexts.every((c) => c.signal.aborted)).toBe(true);
+    expect(harness.pendingTimers).toBe(0);
+    expect(harness.visibilityListeners).toBe(0);
+    expect(rig.root.querySelector(".display-app")).toBeNull();
+  });
+
   it("suppresses the context menu in the work area", async () => {
     rig = makeRig();
     const appEl = rig.root.querySelector(".display-app")!;
