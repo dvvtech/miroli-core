@@ -163,8 +163,12 @@ describe("startup on a new/missing data directory", () => {
     const created = JSON.parse(await readFile(paths(dir).primary, "utf8")) as {
       schemaVersion: number;
       revision: number;
+      pages: Array<{ widgets: Array<{ type: string }> }>;
     };
     expect(created).toMatchObject({ schemaVersion: 1, revision: 1 });
+    // The access:init → config:init sequence yields the initial clock page.
+    expect(created.pages).toHaveLength(1);
+    expect(created.pages[0]?.widgets.map((w) => w.type)).toEqual(["miroli.clock"]);
 
     const restarted = makeManager(dir);
     const app2 = await appWithManager(restarted.manager);

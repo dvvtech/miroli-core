@@ -83,6 +83,24 @@ it("does no implicit initialization and renews generations across restarts", asy
   expect(await readdir(dir)).toEqual([]);
 });
 
+it("initializes with a clock widget, and a deleted clock stays deleted after save and reload", async () => {
+  const first = await start();
+  expect(first.configuration.pages[0]?.widgets).toHaveLength(1);
+  expect(first.configuration.pages[0]?.widgets[0]?.type).toBe("miroli.clock");
+
+  // Simulate the user deleting the clock: save the page without any widget.
+  const candidate = structuredClone(first.configuration);
+  candidate.pages[0]!.widgets = [];
+  expect(await manager.save({ expected: { ...first.version }, candidate })).toMatchObject({
+    status: "saved",
+  });
+
+  setup();
+  const reloaded = ready(await manager.load());
+  expect(reloaded.configuration.pages[0]?.widgets).toEqual([]);
+  expect(reloaded.configuration.revision).toBe(first.configuration.revision + 1);
+});
+
 it("invalidates old snapshots on failed reload and permits explicit repair", async () => {
   const first = await start();
   await writeFile(primary, "broken");

@@ -92,7 +92,7 @@ function specialConfig(): { value: MiroliConfiguration; bytes: Uint8Array } {
       '{"__proto__":{"x":1},"текст":"значение","секрет":"SECRET-SETTING"}',
     ) as WidgetInstance["settings"],
   };
-  value.pages[0]?.widgets.push(widget);
+  value.pages[0]!.widgets = [widget];
   return { value, bytes: Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8") };
 }
 

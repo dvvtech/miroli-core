@@ -318,6 +318,7 @@ describe("mandatory delivery scenario (6.1)", () => {
 describe("startup, reconnection and empty page", () => {
   it("serves an empty ready page", async () => {
     const config = createDefaultConfiguration({ timeZone: "UTC", uuid: () => PAGE_A });
+    config.pages[0]!.widgets = [];
     const { address } = await startApp({ config });
     const display = await connectTracked(address, { kind: "display" });
     await waitFor(() => display.states.length === 1, "empty page snapshot");

@@ -413,7 +413,7 @@ describe("replace sequences", () => {
         '{"__proto__":{"x":1},"текст":"значение","nested":[1,null,true]}',
       ) as WidgetInstance["settings"],
     };
-    candidate.pages[0]?.widgets.push(widget);
+    candidate.pages[0]!.widgets = [widget];
 
     expect(await storage.replace(candidate)).toMatchObject({ status: "saved" });
     const [primary] = await freshReads(dir);

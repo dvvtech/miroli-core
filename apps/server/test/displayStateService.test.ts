@@ -129,6 +129,7 @@ it("rejects creation before the first load and starts distinct streams", async (
   expect(await readdir(dir)).toEqual([]);
 
   const empty = createDefaultConfiguration({ timeZone: "UTC", uuid: () => PAGE_A });
+  empty.pages[0]!.widgets = [];
   await start(empty);
   const first = makeService();
   const second = makeService();

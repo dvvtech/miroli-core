@@ -1,4 +1,9 @@
-import type { MiroliConfiguration, WidgetInstance } from "@miroli/shared";
+import {
+  builtinWidgetRegistry,
+  resolveSettings,
+  type MiroliConfiguration,
+  type WidgetInstance,
+} from "@miroli/shared";
 import { describe, expect, it } from "vitest";
 import {
   createDefaultConfiguration,
@@ -103,19 +108,103 @@ describe("createDefaultConfiguration", () => {
       device: { name: "Miroli", language: "ru", timeZone: "UTC" },
       display: { rotation: 0 },
       editor: { showGrid: true, snapToGrid: true, gridSize: 30 },
-      pages: [{ name: "Главная", background: { color: "#000000" }, widgets: [] }],
+      pages: [{ name: "Главная", background: { color: "#000000" } }],
     });
+    // The generator is consumed page first, then the initial clock widget.
+    expect(a.pages[0]?.widgets[0]?.id).toBe("00000000-0000-4000-8000-000000000002");
+    expect(b.pages[0]?.id).toBe("00000000-0000-4000-8000-000000000003");
+    expect(b.pages[0]?.widgets[0]?.id).toBe("00000000-0000-4000-8000-000000000004");
 
     a.pages[0]!.name = "Изменено";
+    a.pages[0]!.widgets[0]!.name = "Изменено";
     a.device.name = "Другое";
     expect(b.pages[0]?.name).toBe("Главная");
+    expect(b.pages[0]?.widgets[0]?.name).toBe("Часы");
     expect(b.device.name).toBe("Miroli");
+  });
+
+  it("creates one active page with a single centred, device-bound clock widget (MC-003J2A)", () => {
+    let counter = 0;
+    const uuid = (): string => `00000000-0000-4000-8000-${String(++counter).padStart(12, "0")}`;
+    const created = createDefaultConfiguration({ timeZone: "Europe/Moscow", uuid });
+
+    expect(created.pages).toHaveLength(1);
+    expect(created.activePageId).toBe(created.pages[0]?.id);
+    const page = created.pages[0]!;
+    expect(page).toMatchObject({ name: "Главная", background: { color: "#000000" } });
+    expect(page.widgets).toHaveLength(1);
+
+    const record = builtinWidgetRegistry.get("miroli.clock");
+    expect(record).toBeDefined();
+    const widget = page.widgets[0]!;
+    expect(widget).toMatchObject({
+      type: "miroli.clock",
+      settingsVersion: record!.manifest.settingsVersion,
+      name: "Часы",
+      visible: true,
+    });
+    expect(widget.id).not.toBe(page.id);
+    expect(widget.layouts).toEqual({
+      landscape: { x: 600, y: 405, width: 720, height: 270, zIndex: 0, locked: false },
+      portrait: { x: 180, y: 825, width: 720, height: 270, zIndex: 0, locked: false },
+    });
+    // Centred on the 1920×1080 landscape and 1080×1920 portrait canvases, fully inside them.
+    const land = widget.layouts.landscape!;
+    expect(land.x + land.width / 2).toBe(960);
+    expect(land.y + land.height / 2).toBe(540);
+    expect(land.x + land.width).toBeLessThanOrEqual(1920);
+    expect(land.y + land.height).toBeLessThanOrEqual(1080);
+    const port = widget.layouts.portrait!;
+    expect(port.x + port.width / 2).toBe(540);
+    expect(port.y + port.height / 2).toBe(960);
+    expect(port.x + port.width).toBeLessThanOrEqual(1080);
+    expect(port.y + port.height).toBeLessThanOrEqual(1920);
+    expect(widget.style).toEqual({
+      opacity: 1,
+      backgroundColor: "transparent",
+      borderRadius: 0,
+      borderWidth: 0,
+      borderColor: "#FFFFFF",
+      padding: 0,
+      rotation: 0,
+    });
+
+    // Exactly the pinned settings: no city or explicit time zone binding.
+    expect(widget.settings).toEqual({
+      appearance: "classic",
+      timeFont: "inter",
+      timeFontWeight: "300",
+      hourFormat: "24",
+      useDeviceLanguage: true,
+      useDeviceTimeZone: true,
+      showCity: false,
+      showDate: true,
+      showWeekday: true,
+      showSeconds: false,
+      blinkSeparator: false,
+    });
+    const resolved = resolveSettings(record!.settings, widget.settings);
+    expect(resolved.success).toBe(true);
+    if (!resolved.success) throw new Error("clock settings must resolve against the schema");
+    const effective = resolved.value as unknown as Record<string, unknown>;
+    expect(effective.useDeviceLanguage).toBe(true);
+    expect(effective.useDeviceTimeZone).toBe(true);
+    expect(effective.showCity).toBe(false);
+    expect(effective.showDate).toBe(true);
+    expect(effective.showWeekday).toBe(true);
+    // Every remaining schema field is filled with its valid standard default.
+    for (const key of Object.keys(record!.settings)) {
+      expect(Object.hasOwn(effective, key), key).toBe(true);
+    }
+
+    expect(valueOf(created)).toEqual(created);
   });
 
   it("default (system timezone, random UUID) passes the same validator", () => {
     const created = createDefaultConfiguration();
     expect(valueOf(created)).toEqual(created);
     expect(created.device.timeZone.length).toBeGreaterThan(0);
+    expect(created.pages[0]?.widgets[0]?.id).not.toBe(created.pages[0]?.id);
   });
 
   it("rejects invalid injected timezone/uuid instead of silently falling back", () => {
