@@ -20,7 +20,7 @@
     "start": "node apps/server/dist/index.js",
     "config:init": "node apps/server/dist/configInit.js",
     "access:init": "node apps/server/dist/accessInit.js",
-    "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server && npm run test --workspace=@miroli/display",
+    "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server && npm run test --workspace=@miroli/display && npm run test --workspace=@miroli/control-panel",
     "test:chromium": "tsc -p tools/display/tsconfig.json && node tools/display/dist/tools/display/run.js",
     "lint": "eslint .",
     "typecheck": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run typecheck --workspaces --if-present",

@@ -691,6 +691,7 @@ async function main(): Promise<number> {
   const scenarios: ScenarioResult[] = [];
   const h5Scenarios: ScenarioResult[] = [];
   const i2Scenarios: ScenarioResult[] = [];
+  const i3Scenarios: ScenarioResult[] = [];
   const tempDirs: string[] = [];
   const backends = new Set<Backend>();
   let browser: Browser | undefined;
@@ -739,6 +740,32 @@ async function main(): Promise<number> {
         detail: err instanceof Error ? err.message : String(err),
       });
       console.log(`FAIL ${name}: ${i2Scenarios[i2Scenarios.length - 1]!.detail}`);
+    }
+  }
+  async function i3Scenario(
+    name: string,
+    fn: (step: (label: string) => void) => Promise<string>,
+  ): Promise<void> {
+    const started = Date.now();
+    let currentStep = "start";
+    const timeout = new Error(name + ": scenario deadline exceeded");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeout), 240_000);
+      });
+      const detail = await Promise.race([fn((label) => (currentStep = label)), deadline]);
+      i3Scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      const base = err instanceof Error ? err.message : String(err);
+      const detail =
+        err === timeout ? `${base} at step ${currentStep}` : `${base} (step ${currentStep})`;
+      i3Scenarios.push({ name, pass: false, durationMs: Date.now() - started, detail });
+      console.log(`FAIL ${name}: ${detail}`);
+      if (err === timeout) throw err;
+    } finally {
+      clearTimeout(timer);
     }
   }
   async function h5Scenario(name: string, fn: () => Promise<string>): Promise<void> {
@@ -2009,6 +2036,390 @@ async function main(): Promise<number> {
       },
     );
 
+    /* --------------------------- I3 scenarios ------------------------------ */
+    interface I3World {
+      backend: Backend;
+      dir: string;
+      lanAddress: string;
+      panelOrigin: string;
+      displayCtx: Awaited<ReturnType<NonNullable<typeof browser>["newContext"]>>;
+      displayPage: Page;
+      readPin: (previousPin?: string) => Promise<string>;
+      ownerCtx: Awaited<ReturnType<NonNullable<typeof browser>["newContext"]>>;
+      ownerPage: Page;
+      close: () => Promise<void>;
+    }
+    async function redeemViaForm(
+      panelOrigin: string,
+      pin: string,
+      name: string,
+      expectDisplay: boolean,
+    ): Promise<{ ctx: I3World["ownerCtx"]; page: Page }> {
+      const ctx = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+      const page = await ctx.newPage();
+      await page.goto(`${panelOrigin}/`, { waitUntil: "domcontentloaded" });
+      await page
+        .locator('[data-testid="access-pin"]')
+        .waitFor({ state: "visible", timeout: 20_000 });
+      await page.locator('[data-testid="access-pin"]').fill(pin);
+      await page.locator('[data-testid="device-name"]').fill(name);
+      await page.locator('[data-testid="redeem-submit"]').click();
+      if (expectDisplay) {
+        await page.waitForURL("**/display/", { timeout: 20_000 });
+        await waitSnap(page, "additional display clock", () => true, 20_000);
+      } else {
+        await page
+          .locator('[data-testid="devices-section"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+      }
+      return { ctx, page };
+    }
+    async function assertPinNotExposed(page: Page, pin: string): Promise<void> {
+      const text = (await page.locator("body").innerText()).replace(/\s+/g, " ");
+      assert(!text.includes(pin), "PIN text leaked into the panel page");
+      assert(!page.url().includes(pin), "PIN leaked into the panel URL");
+    }
+    async function createInviteViaUi(
+      world: I3World,
+      role: "panel" | "display",
+      previousPin?: string,
+    ): Promise<string> {
+      await world.ownerPage.locator(`input[type="radio"][value="${role}"]`).check();
+      await world.ownerPage.locator('[data-testid="invite-create"]').click();
+      await world.ownerPage
+        .locator('[data-testid="invite-waiting"]')
+        .waitFor({ state: "visible", timeout: 20_000 });
+      return world.readPin(previousPin);
+    }
+    async function startI3World(step: (label: string) => void): Promise<I3World> {
+      step("lan backend with prepared access store");
+      const lan = Object.values(networkInterfaces())
+        .flatMap((entries) => entries ?? [])
+        .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+      assert(lan !== undefined, "I3 unavailable: no LAN IPv4 interface on this host");
+      const dir = await freshDataDir(tempDirs);
+      await prepareAccess(dir);
+      const backend = await trackBackend(dir, 0, { host: "0.0.0.0", panelAddress: lan });
+      const panelOrigin = `http://${lan}:${backend.port}`;
+      step("open local mirror screen and read its PIN");
+      const displayCtx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+      const displayPage = await displayCtx.newPage();
+      attachTracker(displayPage, backend.origin);
+      await displayPage.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+      const readSetup = () =>
+        displayPage.evaluate(() => {
+          const el = document.querySelector<HTMLElement>(".display-access-setup");
+          return {
+            pin: document.querySelector(".display-access-setup-pin")?.textContent ?? null,
+            hidden: el?.hidden ?? true,
+          };
+        });
+      const readPin = async (previousPin?: string): Promise<string> => {
+        const deadline = Date.now() + 20_000;
+        while (Date.now() <= deadline) {
+          const state = await readSetup();
+          if (
+            !state.hidden &&
+            state.pin !== null &&
+            /^\d{6}$/.test(state.pin) &&
+            state.pin !== previousPin
+          ) {
+            return state.pin;
+          }
+          await sleep(150);
+        }
+        throw new Error("timeout waiting for the mirror setup PIN");
+      };
+      const firstPin = await readPin();
+      step("decode QR and connect the owner through the phone form");
+      const pixels = await displayPage.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
+        if (canvas === null) throw new Error("QR canvas missing");
+        const ctx = canvas.getContext("2d");
+        if (ctx === null) throw new Error("QR canvas has no 2d context");
+        const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        return { width: image.width, height: image.height, data: Array.from(image.data) };
+      });
+      const decoded = jsQR(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height)?.data;
+      assert(decoded === `${panelOrigin}/`, "QR did not decode to the LAN panel URL");
+      assert(!decoded!.includes(firstPin), "QR URL contains the PIN");
+      const owner = await redeemViaForm(new URL(decoded).origin, firstPin, "Владелец (I3)", false);
+      await assertPinNotExposed(owner.page, firstPin);
+      const world: I3World = {
+        backend,
+        dir,
+        lanAddress: lan,
+        panelOrigin: new URL(decoded).origin,
+        displayCtx,
+        displayPage,
+        readPin,
+        ownerCtx: owner.ctx,
+        ownerPage: owner.page,
+        close: async () => {
+          await owner.ctx.close().catch(() => undefined);
+          await displayCtx.close().catch(() => undefined);
+          await stopBackend(worldBackend()).catch(() => undefined);
+        },
+      };
+      function worldBackend(): Backend {
+        return world.backend;
+      }
+      return world;
+    }
+
+    await i3Scenario(
+      "I3-01 first-owner form, reload and backend restart persistence",
+      async (step) => {
+        const world = await startI3World(step);
+        try {
+          step("reload the owner panel");
+          await world.ownerPage.reload({ waitUntil: "domcontentloaded" });
+          await world.ownerPage
+            .locator('[data-testid="devices-section"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          step("restart backend on the same data dir and port");
+          const port = world.backend.port;
+          await stopBackend(world.backend);
+          const restarted = await trackBackend(world.dir, port, {
+            host: "0.0.0.0",
+            panelAddress: world.lanAddress,
+          });
+          world.backend = restarted;
+          await world.ownerPage.reload({ waitUntil: "domcontentloaded" });
+          await world.ownerPage
+            .locator('[data-testid="devices-section"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await world.ownerPage
+            .locator('[data-testid="screen-test"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          return "owner connected through the visible form from the decoded QR address, session survived reload and a real backend restart, PIN stayed out of the panel page and URL";
+        } finally {
+          await world.close();
+        }
+      },
+    );
+
+    await i3Scenario(
+      "I3-02 invite cancel+repeat, panel enrolment, list, rename and two tabs",
+      async (step) => {
+        const world = await startI3World(step);
+        let panelCtx: I3World["ownerCtx"] | undefined;
+        let secondTab: Page | undefined;
+        try {
+          step("create then cancel a panel invite in the owner UI");
+          await createInviteViaUi(world, "panel");
+          await world.ownerPage.locator('[data-testid="invite-cancel"]').click();
+          await world.ownerPage
+            .locator('[data-testid="invite-waiting"]')
+            .waitFor({ state: "hidden", timeout: 20_000 });
+          step("create a fresh invite and enrol a panel through its form");
+          const pin = await createInviteViaUi(world, "panel");
+          await assertPinNotExposed(world.ownerPage, pin);
+          panelCtx = (await redeemViaForm(world.panelOrigin, pin, "Панель I3", false)).ctx;
+          const panelPage = panelCtx.pages()[0]!;
+          await assertPinNotExposed(panelPage, pin);
+          step("owner list shows the panel; a second tab is the same device");
+          await world.ownerPage
+            .locator("article", { hasText: "Панель I3" })
+            .waitFor({ state: "visible", timeout: 20_000 });
+          secondTab = await panelCtx.newPage();
+          await secondTab.goto(`${world.panelOrigin}/`, { waitUntil: "domcontentloaded" });
+          await secondTab
+            .locator('[data-testid="devices-section"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const panelCards = secondTab.locator("article").filter({ hasText: "Панель I3" });
+          assert((await panelCards.count()) === 1, "two tabs of one profile must be one device");
+          step("rename the panel from the second tab and observe it in the first");
+          const article = secondTab.locator("article", { hasText: "Панель I3" });
+          await article.locator('[data-testid^="rename-input-"]').fill("Панель с телефона");
+          await article.locator('[data-testid^="rename-save-"]').click();
+          await article
+            .locator('[data-testid^="rename-input-"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await world.ownerPage
+            .locator("article", { hasText: "Панель с телефона" })
+            .waitFor({ state: "visible", timeout: 20_000 });
+          return "invite cancelled and recreated via UI, panel enrolled through the form, one profile = one device across tabs, rename by self propagated to the owner";
+        } finally {
+          await secondTab?.close().catch(() => undefined);
+          await panelCtx?.close().catch(() => undefined);
+          await world.close();
+        }
+      },
+    );
+
+    await i3Scenario("I3-03 additional display enrolment opens the screen", async (step) => {
+      const world = await startI3World(step);
+      let displayEnrolCtx: I3World["ownerCtx"] | undefined;
+      try {
+        step("invite a display through the owner UI and redeem it");
+        const pin = await createInviteViaUi(world, "display");
+        const enrolled = await redeemViaForm(world.panelOrigin, pin, "Экран кухни", true);
+        displayEnrolCtx = enrolled.ctx;
+        step("owner list shows the display role");
+        await world.ownerPage
+          .locator("article", { hasText: "Экран кухни" })
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const cardText = await world.ownerPage
+          .locator("article", { hasText: "Экран кухни" })
+          .innerText();
+        assert(cardText.includes("Дополнительный экран"), "display role label missing");
+        assert(cardText.includes("Это устройство") === false, "display wrongly marked current");
+        return "additional display connected through the form and landed on /display/ with a live clock; owner sees its display role";
+      } finally {
+        await displayEnrolCtx?.close().catch(() => undefined);
+        await world.close();
+      }
+    });
+
+    await i3Scenario("I3-04 ownership transfer accepted from the panel UI", async (step) => {
+      const world = await startI3World(step);
+      let panelCtx: I3World["ownerCtx"] | undefined;
+      try {
+        step("enrol the future owner panel");
+        const pin = await createInviteViaUi(world, "panel");
+        panelCtx = (await redeemViaForm(world.panelOrigin, pin, "Будущий владелец", false)).ctx;
+        const panelPage = panelCtx.pages()[0]!;
+        step("owner proposes the transfer");
+        await world.ownerPage.locator('[data-testid="transfer-target"]').selectOption({
+          label: "Будущий владелец",
+        });
+        await world.ownerPage.locator('[data-testid="transfer-propose"]').click();
+        await world.ownerPage.locator('[data-testid="transfer-propose-confirm"]').click();
+        await world.ownerPage
+          .locator('[data-testid="transfer-cancel-owner"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        step("panel accepts without reload; roles flip on both pages");
+        await panelPage
+          .locator('[data-testid="transfer-accept"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await panelPage.locator('[data-testid="transfer-accept"]').click();
+        await panelPage
+          .locator('[data-testid="security-section"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await world.ownerPage
+          .locator('[data-testid="security-section"]')
+          .waitFor({ state: "hidden", timeout: 20_000 });
+        const panelSession = await panelPage.evaluate(async () => {
+          const res = await fetch("/api/v1/access/session", { cache: "no-store" });
+          return (await res.json()) as { device: { role: string } | null };
+        });
+        assert(panelSession.device?.role === "owner", "accepted panel is not owner on server");
+        return "transfer proposed by owner and accepted by panel through visible UI; both pages updated roles without reload and server confirms the new owner";
+      } finally {
+        await panelCtx?.close().catch(() => undefined);
+        await world.close();
+      }
+    });
+
+    await i3Scenario(
+      "I3-05 revoke online, revoke while disconnected, logout, revoke-others",
+      async (step) => {
+        const world = await startI3World(step);
+        const extraCtxs: I3World["ownerCtx"][] = [];
+        try {
+          step("enrol a panel and revoke it while it is open");
+          let pin = await createInviteViaUi(world, "panel");
+          let enrolled = await redeemViaForm(world.panelOrigin, pin, "Панель отзыва", false);
+          extraCtxs.push(enrolled.ctx);
+          const onlinePage = enrolled.page;
+          const card = world.ownerPage.locator("article", { hasText: "Панель отзыва" });
+          await card.locator('[data-testid^="revoke-"]').first().click();
+          await card.locator('[data-testid^="revoke-confirm-"]').click();
+          await onlinePage
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          assert(
+            (await onlinePage.locator('[data-testid="devices-section"]').count()) === 0,
+            "revoked online panel still shows devices",
+          );
+
+          step("enrol a panel, disconnect it, then revoke it");
+          pin = await createInviteViaUi(world, "panel");
+          enrolled = await redeemViaForm(world.panelOrigin, pin, "Панель вне сети", false);
+          extraCtxs.push(enrolled.ctx);
+          await enrolled.ctx.close();
+          const card2 = world.ownerPage.locator("article", { hasText: "Панель вне сети" });
+          await card2.locator('[data-testid^="revoke-"]').first().click();
+          await card2.locator('[data-testid^="revoke-confirm-"]').click();
+          const reopened = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+          extraCtxs.push(reopened);
+          const reopenedPage = await reopened.newPage();
+          await reopenedPage.goto(`${world.panelOrigin}/`, { waitUntil: "domcontentloaded" });
+          await reopenedPage
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+
+          step("panel logs itself out through the UI");
+          pin = await createInviteViaUi(world, "panel");
+          enrolled = await redeemViaForm(world.panelOrigin, pin, "Панель выхода", false);
+          extraCtxs.push(enrolled.ctx);
+          await enrolled.page.locator('[data-testid="logout"]').click();
+          await enrolled.page.locator('[data-testid="logout-confirm"]').click();
+          await enrolled.page
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+
+          step("revoke-others ends the remaining panel session");
+          pin = await createInviteViaUi(world, "panel");
+          enrolled = await redeemViaForm(world.panelOrigin, pin, "Панель остальных", false);
+          extraCtxs.push(enrolled.ctx);
+          await world.ownerPage.locator('[data-testid="revoke-others"]').click();
+          await world.ownerPage.locator('[data-testid="revoke-others-confirm"]').click();
+          await enrolled.page
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await world.ownerPage
+            .locator("article", { hasText: "Панель остальных" })
+            .waitFor({ state: "hidden", timeout: 20_000 });
+          return "online revocation cleared the victim immediately, offline revocation was honoured on return, panel self-logout and revoke-others worked through the UI";
+        } finally {
+          for (const ctx of extraCtxs) await ctx.close().catch(() => undefined);
+          await world.close();
+        }
+      },
+    );
+
+    await i3Scenario("I3-06 guest mode off→on through the security UI", async (step) => {
+      const world = await startI3World(step);
+      let guestCtx: I3World["ownerCtx"] | undefined;
+      try {
+        step("owner turns protection off with confirmation");
+        await world.ownerPage.locator('[data-testid="protection-off"]').click();
+        await world.ownerPage.locator('[data-testid="protection-off-confirm"]').click();
+        await world.ownerPage
+          .locator('[data-testid="protection-on"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        step("a fresh browser gets guest management without devices");
+        guestCtx = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+        const guestPage = await guestCtx.newPage();
+        await guestPage.goto(`${world.panelOrigin}/`, { waitUntil: "domcontentloaded" });
+        await guestPage
+          .locator('[data-testid="guest-banner"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        assert(
+          (await guestPage.locator('[data-testid="devices-section"]').count()) === 0,
+          "guest sees the devices section",
+        );
+        assert(
+          (await guestPage.locator('[data-testid="security-section"]').count()) === 0,
+          "guest sees the security section",
+        );
+        step("owner turns protection back on; the guest loses management at once");
+        await world.ownerPage.locator('[data-testid="protection-on"]').click();
+        await guestPage
+          .locator('[data-testid="screen-test"]')
+          .waitFor({ state: "hidden", timeout: 20_000 });
+        await guestPage
+          .locator('[data-testid="check-invite"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        return "guest had ordinary management only while protection was off and lost it immediately when the owner re-enabled protection via UI";
+      } finally {
+        await guestCtx?.close().catch(() => undefined);
+        await world.close();
+      }
+    });
+
     /* --------------------------- H5 scenarios ------------------------------ */
     {
       const rig: H5Rig = {
@@ -2061,6 +2472,12 @@ async function main(): Promise<number> {
     const i2Ids = i2Scenarios.map((s) => s.name.split(" ")[0]);
     const i2Exact =
       i2Scenarios.length === 1 && new Set(i2Ids).size === 1 && i2Ids.includes("I2-01");
+    const failedI3 = i3Scenarios.filter((s) => !s.pass);
+    const i3Ids = i3Scenarios.map((s) => s.name.split(" ")[0]);
+    const i3Exact =
+      i3Scenarios.length === 6 &&
+      new Set(i3Ids).size === 6 &&
+      ["I3-01", "I3-02", "I3-03", "I3-04", "I3-05", "I3-06"].every((id) => i3Ids.includes(id));
     const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
     const h5Exact =
       h5Scenarios.length === 6 &&
@@ -2088,13 +2505,21 @@ async function main(): Promise<number> {
         exactSet: i2Exact,
         scenarios: i2Scenarios,
       },
+      i3: {
+        total: i3Scenarios.length,
+        passed: i3Scenarios.length - failedI3.length,
+        exactSet: i3Exact,
+        scenarios: i3Scenarios,
+      },
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
         failedH5.length === 0 &&
         failedI2.length === 0 &&
+        failedI3.length === 0 &&
         h5Exact &&
         i2Exact &&
+        i3Exact &&
         cases.length === 72 &&
         scenarios.length === 7 &&
         demoIntact,
@@ -2113,6 +2538,10 @@ async function main(): Promise<number> {
       ),
       `I2 scenarios: ${report.i2.passed}/1 passed (exact set: ${i2Exact})`,
       ...i2Scenarios.map(
+        (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
+      ),
+      `I3 scenarios: ${report.i3.passed}/6 passed (exact set: ${i3Exact})`,
+      ...i3Scenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
       `demo intact: ${demoIntact}`,

@@ -108,3 +108,106 @@ button:disabled {
   font-size: 0.9rem;
   color: #aaa;
 }
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+label {
+  font-size: 0.95rem;
+}
+
+input[type="text"],
+select {
+  font: inherit;
+  min-height: 2.75rem;
+  width: 100%;
+  border: 1px solid #3a3a3a;
+  border-radius: 0.5rem;
+  background: #141414;
+  color: inherit;
+  padding: 0.6rem 0.75rem;
+}
+
+input[type="radio"] {
+  width: 1.25rem;
+  height: 1.25rem;
+  accent-color: #fff;
+}
+
+button {
+  min-height: 2.75rem;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 3px solid #8ecae6;
+  outline-offset: 2px;
+}
+
+.device-card {
+  border: 1px solid #2c2c2c;
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.device-title {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.badge {
+  border: 1px solid #666;
+  border-radius: 999px;
+  padding: 0.1rem 0.5rem;
+  font-size: 0.8rem;
+}
+
+.danger {
+  background: #5a1f1f;
+  color: #ffd9d9;
+}
+
+.confirm-block {
+  border: 1px solid #6b3a3a;
+  border-radius: 0.75rem;
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.button-row button {
+  flex: 1 1 auto;
+}
+
+.card-message {
+  margin: 0;
+}
+
+@media (max-width: 420px) {
+  .panel {
+    padding: 1rem 0.75rem 1.5rem;
+  }
+
+  .row {
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+}

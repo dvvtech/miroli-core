@@ -34,6 +34,7 @@ export default tseslint.config(
       "apps/display/src/**/*.{ts,vue}",
       "apps/display/test/**/*.ts",
       "apps/control-panel/src/**/*.{ts,vue}",
+      "apps/control-panel/test/**/*.ts",
       "widgets/**/*.{ts,vue}",
     ],
     languageOptions: {
@@ -44,11 +45,25 @@ export default tseslint.config(
         console: "readonly",
         setTimeout: "readonly",
         clearTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
+        Event: "readonly",
+        HTMLInputElement: "readonly",
         HTMLElement: "readonly",
         HTMLParagraphElement: "readonly",
         requestAnimationFrame: "readonly",
         cancelAnimationFrame: "readonly",
       },
+    },
+  },
+  {
+    // Prettier is the formatter of record for the control panel markup;
+    // its void-element and indentation styles conflict with the
+    // vue/html-self-closing and vue/html-indent defaults.
+    files: ["apps/control-panel/src/**/*.vue"],
+    rules: {
+      "vue/html-self-closing": "off",
+      "vue/html-indent": "off",
     },
   },
   {
