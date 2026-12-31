@@ -279,8 +279,12 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       return;
     }
     limitedRequests.add(request);
+    reply.raw.once("close", () => {
+      if (limitedRequests.delete(request)) accessLimiter.release();
+    });
   };
   let notifyAccessChanged: (reason: AccessChangedPayload["reason"]) => void = () => undefined;
+  let inviteExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   let transferExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   const scheduleTransferExpiryNotify = (expiresAt: string): void => {
     if (transferExpiryTimer !== undefined) clearTimeout(transferExpiryTimer);
@@ -336,7 +340,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     const status = accessService.getStatus();
     const authenticated = principal.kind === "device";
     const transfer = status.ownershipTransfer;
+    const remote = normalizeIpAddress(request.socket.remoteAddress);
+    const devDisplayEligible =
+      remote !== undefined && devDisplayIps.some((ip) => normalizeIpAddress(ip) === remote);
     return {
+      ...(devDisplayEligible ? { devDisplayEligible: true } : {}),
       state: status.state,
       protectionEnabled: status.protectionEnabled,
       hasOwner: status.hasOwner,
@@ -400,11 +408,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         result.error.code === "invalid-pin" &&
         result.error.attemptsRemaining === 0
       ) {
+        if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
+        notifyAccessChanged("invite-changed");
         void broadcastAccessSetup();
       }
       if (sendServiceError(reply, result)) return;
       reply.header("Set-Cookie", sessionCookieValue(result.value.sessionSecret));
       reply.header("Cache-Control", "no-store");
+      if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
       accessService.recordActivity(result.value.sessionSecret);
       void broadcastAccessSetup();
       return {
@@ -521,6 +532,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       reply.header("Cache-Control", "no-store");
       void broadcastAccessSetup();
       notifyAccessChanged("invite-changed");
+      if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
+      inviteExpiryTimer = setTimeout(
+        () => {
+          inviteExpiryTimer = undefined;
+          notifyAccessChanged("invite-changed");
+        },
+        Math.max(0, Date.parse(result.value.expiresAt) - Date.now() + 100),
+      );
+      inviteExpiryTimer.unref?.();
       return { invite: result.value };
     },
   );
@@ -536,6 +556,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
       void broadcastAccessSetup();
+      if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
       notifyAccessChanged("invite-changed");
       return { cancelled: true };
     },
@@ -605,6 +626,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       );
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
+      if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
       if (transferExpiryTimer !== undefined) {
         clearTimeout(transferExpiryTimer);
         transferExpiryTimer = undefined;
@@ -829,10 +851,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       clearTimeout(setupTimer);
       setupTimer = undefined;
     }
+    const visible = expiresAt !== null;
     expiresAt ??= accessService.getStatus().pinLockoutUntil;
     if (expiresAt === null || deliveryClosing || pinSockets.size === 0) return;
     const generation = setupGeneration;
-    const delay = Math.max(0, Date.parse(expiresAt) - Date.now() + 100);
+    const delay = Math.min(
+      visible ? 5000 : Infinity,
+      Math.max(0, Date.parse(expiresAt) - Date.now() + 100),
+    );
     setupTimer = setTimeout(() => {
       setupTimer = undefined;
       if (generation !== setupGeneration) return;
@@ -962,6 +988,21 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       connection.once("close", () => sessions.delete(id));
     });
 
+    const canReceivePanelEvents = (
+      client: Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
+    ): boolean => {
+      if (client.data.clientKind !== "control-panel" || !client.data.deviceId) return false;
+      const engineId = sessionIds.get(client.request);
+      const principal = accessService.authenticate(
+        engineId ? sessions.get(engineId)?.secret : undefined,
+      );
+      return (
+        principal.kind === "device" &&
+        principal.deviceId === client.data.deviceId &&
+        accessService.hasPermission(principal, "devices.list")
+      );
+    };
+
     // Access-change fan-out (MC-003I2): revoked devices lose their
     // sockets immediately, guest panels lose theirs when protection is
     // enabled or storage blocks, and surviving panels re-read state.
@@ -995,7 +1036,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           client.disconnect(true);
           continue;
         }
-        if (deviceId !== undefined && client.data.clientKind === "control-panel") {
+        if (canReceivePanelEvents(client)) {
           client.emit(SOCKET_EVENTS.accessChanged, { reason: event.type });
         }
       }
@@ -1015,9 +1056,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     notifyAccessChanged = (reason) => {
       if (deliveryClosing) return;
       for (const client of io.sockets.sockets.values()) {
-        if (client.data.clientKind !== "control-panel") continue;
-        const deviceId = client.data.deviceId;
-        if (deviceId === undefined) continue;
+        if (!canReceivePanelEvents(client)) continue;
         client.emit(SOCKET_EVENTS.accessChanged, { reason });
       }
     };
@@ -1145,7 +1184,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         cleanupCommands?.();
         cleanupDelivery?.();
         cleanupDiagnostics?.();
-        pinSockets.delete(socket);
+        if (pinSockets.delete(socket) && pinSockets.size === 0 && setupTimer !== undefined) {
+          clearTimeout(setupTimer);
+          setupTimer = undefined;
+        }
         displayDeliveryChecks.delete(socket);
         if (principal?.kind === "device") {
           accessService.setDeviceConnected(principal.deviceId, false, socket.id);
@@ -1181,6 +1223,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
       unsubscribeAccess?.();
+      if (inviteExpiryTimer !== undefined) clearTimeout(inviteExpiryTimer);
       if (transferExpiryTimer !== undefined) {
         clearTimeout(transferExpiryTimer);
         transferExpiryTimer = undefined;

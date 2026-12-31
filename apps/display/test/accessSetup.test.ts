@@ -360,3 +360,77 @@ describe("MC-003I2-R1 revocation while disconnected", () => {
     r.client.stop();
   }, 15_000);
 });
+
+it("bounds pending admission and ignores late denial after timeout", async () => {
+  vi.useFakeTimers();
+  let resolveFirst!: (result: DisplayAdmission) => void;
+  let checks = 0;
+  const revoked = vi.fn();
+  const sockets: AdmissionFakeSocket[] = [];
+  const client = createDisplaySyncClient({
+    environment: {
+      checkDisplayAdmission: async () =>
+        ++checks === 1
+          ? new Promise<DisplayAdmission>((resolve) => {
+              resolveFirst = resolve;
+            })
+          : "admitted",
+    },
+    createSocket: () => {
+      const socket = new AdmissionFakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    onAccessRevoked: revoked,
+  });
+  try {
+    client.start();
+    await vi.advanceTimersByTimeAsync(11500);
+    expect(sockets).toHaveLength(1);
+    resolveFirst("denied");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(revoked).not.toHaveBeenCalled();
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("retains a dev-listed LAN screen on reconnect without a device cookie", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("fetch", async () => ({
+    ok: true,
+    json: async () => ({
+      state: "closed",
+      authenticated: false,
+      device: null,
+      devDisplayEligible: true,
+    }),
+  }));
+  const sockets: AdmissionFakeSocket[] = [];
+  const revoked = vi.fn();
+  const client = createDisplaySyncClient({
+    url: "http://192.0.2.10:3000",
+    environment: { requestFrame: (cb) => setTimeout(cb, 0), isHidden: () => false },
+    createSocket: () => {
+      const socket = new AdmissionFakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    onAccessRevoked: revoked,
+  });
+  try {
+    client.start();
+    sockets[0]!.fire(SOCKET_EVENTS.displayState, ready());
+    await vi.advanceTimersByTimeAsync(1);
+    expect(client.getSnapshot().hasShownPage).toBe(true);
+    sockets[0]!.fire("disconnect");
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(revoked).not.toHaveBeenCalled();
+    expect(sockets).toHaveLength(2);
+  } finally {
+    client.stop();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});

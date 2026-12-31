@@ -263,6 +263,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   #lastShownAt: number | undefined;
   #failures = 0;
   #connectTimer: unknown;
+  #admissionAbort: AbortController | undefined;
   #snapshotTimer: unknown;
   #retryTimer: unknown;
   #frameHandle: unknown;
@@ -365,7 +366,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#confirmAccessDenied(payload.reason);
   };
 
-  async #checkAdmission(): Promise<DisplayAdmission> {
+  async #checkAdmission(signal: AbortSignal): Promise<DisplayAdmission> {
     const injected = this.#env.checkDisplayAdmission;
     if (injected !== undefined) {
       try {
@@ -382,18 +383,28 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     if (base === undefined) return "unknown";
     try {
       const response = await fetchFn(`${base.replace(/\/$/, "")}/api/v1/access/session`, {
+        signal,
         credentials: "include",
         cache: "no-store",
         headers: { Accept: "application/json" },
       });
       if (!response.ok) return "unknown";
       const body = (await response.json()) as {
+        state?: unknown;
         authenticated?: unknown;
+        devDisplayEligible?: unknown;
         device?: { role?: unknown } | null;
       };
-      return body?.authenticated === true && body?.device?.role === "display"
-        ? "admitted"
-        : "denied";
+      if (body?.devDisplayEligible === true) return "admitted";
+      if (
+        body?.authenticated === false &&
+        body.device === null &&
+        ["ready", "setup-pending", "closed", "blocked"].includes(String(body.state))
+      )
+        return "denied";
+      if (body?.authenticated !== true || body.state !== "ready") return "unknown";
+      if (body.device?.role === "display") return "admitted";
+      return body.device?.role === "panel" || body.device?.role === "owner" ? "denied" : "unknown";
     } catch {
       return "unknown";
     }
@@ -721,8 +732,15 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
       connectSocket();
       return;
     }
-    void this.#checkAdmission().then((admission) => {
+    const controller = new AbortController();
+    this.#admissionAbort = controller;
+    this.#connectTimer = this.#env.setTimeout(() => {
+      if (this.#running && generation === this.#generation) this.#failAttempt(generation);
+    }, DISPLAY_CONNECT_TIMEOUT_MS);
+    void this.#checkAdmission(controller.signal).then((admission) => {
       if (!this.#running || generation !== this.#generation) return;
+      this.#admissionAbort = undefined;
+      this.#clearConnectTimer();
       if (admission === "denied") {
         this.#confirmAccessDenied("revoked");
         return;
@@ -939,6 +957,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   }
 
   #clearConnectTimer(): void {
+    this.#admissionAbort?.abort();
+    this.#admissionAbort = undefined;
     if (this.#connectTimer !== undefined) this.#env.clearTimeout(this.#connectTimer);
     this.#connectTimer = undefined;
   }

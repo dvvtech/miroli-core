@@ -37,6 +37,8 @@ export interface AccessSafeTransfer {
  * for the authenticated device they belong to.
  */
 export interface AccessSessionResponse {
+  /** Development-only reconnect hint. Socket admission remains independent. */
+  devDisplayEligible?: boolean;
   state: "not-opened" | "setup-pending" | "ready" | "closed" | "blocked" | "destroyed";
   protectionEnabled: boolean | null;
   hasOwner: boolean;

@@ -850,3 +850,28 @@ it("access:init refuses a previously prepared directory after store loss", async
   expect(await runAccessInit(options)).toBe(1);
   expect(await storage.read()).toEqual({ status: "missing" });
 });
+
+it("never delivers panel management events to a display profile", async () => {
+  const dir = await tempDir();
+  const secret = await ownerSession(dir);
+  const { address } = await start(dir);
+  const invite = () =>
+    call(address, "/api/v1/access/invites", { secret, body: { role: "display" } });
+  await invite();
+  const screen = await redeem(address, await internalPin(), "Screen");
+  const events: unknown[] = [];
+  await connectSocket(address, "control-panel", screen.secret, ["websocket"], (socket) => {
+    socket.on(SOCKET_EVENTS.accessChanged, (data) => events.push(data));
+  });
+  expect((await invite()).status).toBe(200);
+  expect(
+    (
+      await call(address, "/api/v1/access/protection", {
+        secret,
+        body: { protectionEnabled: false },
+      })
+    ).status,
+  ).toBe(200);
+  await settle();
+  expect(events).toEqual([]);
+});

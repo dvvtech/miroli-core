@@ -103,6 +103,7 @@ async function retryConfig(): Promise<void> {
       const body = (await response
         .json()
         .catch(() => null)) as ConfigurationActionErrorResponse | null;
+      if (token !== configSeq || !authorized.value) return;
       const inProgress = body?.code === "retry-in-progress";
       // Re-read the status; the other attempt (if any) owns the outcome.
       await loadConfigStatus();
@@ -124,7 +125,7 @@ async function retryConfig(): Promise<void> {
       "Не удалось выполнить повторную загрузку. Обновите состояние, чтобы проверить результат.";
   } finally {
     retrying.value = false;
-    if (refreshAfterRetry) {
+    if (refreshAfterRetry && authorized.value) {
       refreshAfterRetry = false;
       void loadConfigStatus();
     }
@@ -139,31 +140,52 @@ function sendTest(): void {
 // Sequence guard for access loads: a slow earlier response must never
 // resurrect a stale authorization after a newer one decided otherwise.
 let accessSeq = 0;
+let retryAccessTimer: ReturnType<typeof setTimeout> | undefined;
 
-async function loadAccess(): Promise<boolean> {
+function cancelAccessRetry(): void {
+  if (retryAccessTimer !== undefined) clearTimeout(retryAccessTimer);
+  retryAccessTimer = undefined;
+}
+
+async function loadAccess(): Promise<boolean | undefined> {
+  cancelAccessRetry();
   const token = ++accessSeq;
   try {
     const response = await fetch("/api/v1/access/session", {
       headers: { Accept: "application/json" },
       cache: "no-store",
     });
-    if (token !== accessSeq) return authorized.value;
+    if (token !== accessSeq) return undefined;
     if (!response.ok) {
+      if (response.status !== 401 && response.status !== 403) return undefined;
       access.value = null;
       return false;
     }
-    access.value = (await response.json()) as AccessSessionResponse;
-    if (token !== accessSeq) return authorized.value;
+    const session = (await response.json()) as AccessSessionResponse;
+    if (token !== accessSeq) return undefined;
+    access.value = session;
     return authorized.value;
   } catch {
-    if (token !== accessSeq) return authorized.value;
-    return false;
+    return undefined;
   }
 }
 
 /** Re-read access; when it is gone, drop stale UI data and stop the socket. */
 async function refreshAccessAndData(): Promise<void> {
-  const allowed = await loadAccess();
+  const pending = loadAccess();
+  const token = accessSeq;
+  const allowed = await pending;
+  if (token !== accessSeq) return;
+  if (allowed === undefined) {
+    if (socket?.connected) {
+      connectionState.value = "connecting";
+      retryAccessTimer = setTimeout(() => {
+        retryAccessTimer = undefined;
+        if (token === accessSeq && socket?.connected) void refreshAccessAndData();
+      }, 2000);
+    }
+    return;
+  }
   if (!allowed) {
     configSeq += 1;
     configStatus.value = null;
@@ -175,6 +197,7 @@ async function refreshAccessAndData(): Promise<void> {
     connectionState.value = "disconnected";
     return;
   }
+  if (socket?.connected) connectionState.value = "connected";
   await refreshAll();
 }
 
@@ -195,7 +218,7 @@ function connectSocket(): void {
     reconnectionDelayMax: 5000,
   });
   socket.on("connect", () => {
-    connectionState.value = "connected";
+    connectionState.value = "connecting";
     // Reconnect (initial or after a drop) re-verifies access first: a
     // revocation or protection change during the outage must not keep
     // showing the old management state.
@@ -204,11 +227,32 @@ function connectSocket(): void {
   socket.on(SOCKET_EVENTS.accessChanged, () => {
     void refreshAccessAndData();
   });
-  socket.on(SOCKET_EVENTS.accessRevoked, () => {
-    void refreshAccessAndData();
+  function invalidatePanel(): void {
+    cancelAccessRetry();
+    accessSeq += 1;
+    access.value = null;
+    configSeq += 1;
+    configStatus.value = null;
+    retryNotice.value = null;
+    refreshAfterRetry = false;
+    lastSentAt.value = null;
+    health.value = null;
+  }
+  socket.on(SOCKET_EVENTS.accessRevoked, invalidatePanel);
+  socket.on("connect_error", (error) => {
+    // A failed transport is not an access decision. Probe only when
+    // Engine.IO actually answered the polling handshake with a refusal.
+    const status = (error as { context?: { status?: number } }).context?.status;
+    if (status === 400 || status === 401 || status === 403) void refreshAccessAndData();
   });
-  socket.on("disconnect", () => {
+  socket.on("disconnect", (reason) => {
     connectionState.value = "disconnected";
+    cancelAccessRetry();
+    accessSeq += 1;
+    if (reason === "io server disconnect") {
+      invalidatePanel();
+      void loadAccess();
+    }
   });
   socket.io.on("reconnect_attempt", () => {
     connectionState.value = "connecting";
@@ -218,6 +262,10 @@ function connectSocket(): void {
 }
 
 onBeforeUnmount(() => {
+  cancelAccessRetry();
+  accessSeq += 1;
+  configSeq += 1;
+  socket?.removeAllListeners();
   socket?.disconnect();
   socket = undefined;
 });
