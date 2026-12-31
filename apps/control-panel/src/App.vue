@@ -11,7 +11,12 @@ import {
 } from "@miroli/shared";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { io, type Socket } from "socket.io-client";
-import { AccessApiError, accessErrorMessage, createAccessApi } from "./access/accessApi";
+import {
+  type AccessFetch,
+  AccessApiError,
+  accessErrorMessage,
+  createAccessApi,
+} from "./access/accessApi";
 import {
   browserSuggestedName,
   canRenameDevice,
@@ -35,7 +40,15 @@ type AccessDeviceEntry = {
   connected: boolean;
 };
 
-const api = createAccessApi();
+const lifetime = new window.AbortController();
+const panelFetch: AccessFetch = (url, init) => {
+  const signal = window.AbortSignal.any([
+    lifetime.signal,
+    init?.signal ?? window.AbortSignal.timeout(10_000),
+  ]);
+  return fetch(url, { ...init, signal });
+};
+const api = createAccessApi(panelFetch);
 const connectionState = ref<ConnectionState>("connecting");
 const health = ref<HealthResponse | null>(null);
 const healthError = ref<string | null>(null);
@@ -122,6 +135,8 @@ function clearPrivateData(): void {
   confirmLogout.value = false;
   confirmProtectionOff.value = false;
   confirmTransfer.value = false;
+  transferTargetId.value = "";
+  inviteNotice.value = null;
   actionError.value = null;
   inviteBaselineCount = null;
 }
@@ -135,14 +150,17 @@ function focusTestId(testId: string): void {
 }
 
 async function loadHealth(): Promise<void> {
+  const epoch = sessionEpoch;
   healthError.value = null;
   try {
-    const response = await fetch("/api/v1/health");
+    const response = await panelFetch("/api/v1/health");
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
-    health.value = (await response.json()) as HealthResponse;
+    const data = (await response.json()) as HealthResponse;
+    if (epoch === sessionEpoch) health.value = data;
   } catch (error) {
+    if (epoch !== sessionEpoch) return;
     health.value = null;
     healthError.value = error instanceof Error ? error.message : "Неизвестная ошибка";
   }
@@ -151,7 +169,7 @@ async function loadHealth(): Promise<void> {
 async function loadConfigStatus(): Promise<void> {
   const token = ++configSeq;
   try {
-    const response = await fetch("/api/v1/configuration/status", {
+    const response = await panelFetch("/api/v1/configuration/status", {
       headers: { Accept: "application/json" },
       cache: "no-store",
     });
@@ -186,7 +204,7 @@ async function retryConfig(): Promise<void> {
   retryNotice.value = null;
   configError.value = null;
   try {
-    const response = await fetch("/api/v1/configuration/retry", {
+    const response = await panelFetch("/api/v1/configuration/retry", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Miroli-Action": "retry" },
       body: "{}",
@@ -199,6 +217,7 @@ async function retryConfig(): Promise<void> {
       if (token !== configSeq || epoch !== sessionEpoch || !authorized.value) return;
       const inProgress = body?.code === "retry-in-progress";
       await loadConfigStatus();
+      if (epoch !== sessionEpoch || !authorized.value) return;
       retryNotice.value = inProgress
         ? "Загрузка уже выполняется. Обновите состояние после её завершения."
         : "Повторная загрузка сейчас недоступна.";
@@ -217,7 +236,7 @@ async function retryConfig(): Promise<void> {
       "Не удалось выполнить повторную загрузку. Обновите состояние, чтобы проверить результат.";
   } finally {
     retrying.value = false;
-    if (refreshAfterRetry && authorized.value) {
+    if (refreshAfterRetry && authorized.value && !lifetime.signal.aborted) {
       refreshAfterRetry = false;
       void loadConfigStatus();
     }
@@ -254,7 +273,13 @@ async function loadAccess(): Promise<boolean | undefined> {
     if (token !== accessSeq) return undefined;
     const previous = access.value;
     if (previous !== null && !sameDeviceIdentity(previous.device, session.device)) {
-      sessionEpoch += 1;
+      clearPrivateData();
+      // A role change on the same device keeps its transport. A different
+      // browser session (including a guest) needs a fresh handshake.
+      if (previous.device?.id !== session.device?.id) {
+        dropSocket();
+        connectionState.value = "connecting";
+      }
     }
     access.value = session;
     accessLoadState.value = "ready";
@@ -341,8 +366,9 @@ async function enterAuthorized(): Promise<void> {
   }
   ensureSocket();
   if (socket?.connected) connectionState.value = "connected";
+  const epoch = sessionEpoch;
   await loadDevices();
-  await refreshAll();
+  if (epoch === sessionEpoch && authorized.value) await refreshAll();
 }
 
 /** Re-read access; when it is gone, drop stale UI data and stop the socket. */
@@ -382,8 +408,7 @@ async function refreshAccessAndData(): Promise<void> {
 
 async function retryAccessNow(): Promise<void> {
   lastBackgroundCheckAt = Date.now();
-  const allowed = await loadAccess();
-  if (allowed || sessionIsDisplay()) await enterAuthorized();
+  await refreshAccessAndData();
 }
 
 function connectSocket(): void {
@@ -425,7 +450,8 @@ function connectSocket(): void {
     accessSeq += 1;
     if (reason === "io server disconnect") {
       invalidatePanel();
-      void loadAccess();
+      dropSocket();
+      void refreshAccessAndData();
     }
   });
   socket.io.on("reconnect_attempt", () => {
@@ -485,13 +511,6 @@ function redeemErrorFor(error: unknown): string {
   return message;
 }
 
-async function afterRedeemVerified(): Promise<void> {
-  // Swap the (possibly guest) socket for one carrying the new cookie.
-  dropSocket();
-  connectionState.value = "connecting";
-  await refreshAccessAndData();
-}
-
 async function submitRedeem(): Promise<void> {
   if (redeeming.value) return;
   if (pin.value.length !== 6) {
@@ -507,39 +526,28 @@ async function submitRedeem(): Promise<void> {
   redeemError.value = null;
   const epoch = sessionEpoch;
   try {
-    await api.redeem(pin.value, name.value);
+    let uncertain = false;
+    try {
+      await api.redeem(pin.value, name.value);
+    } catch (error) {
+      if (!(error instanceof AccessApiError && error.uncertain)) throw error;
+      uncertain = true;
+    }
     if (epoch !== sessionEpoch) return;
-    // Verify the actual role from the server before trusting the UI.
-    const allowed = await loadAccess();
-    if (epoch !== sessionEpoch && access.value?.device === null) return;
-    if (sessionIsDisplay()) {
-      redirectToDisplay();
-      return;
-    }
-    if (allowed && access.value?.device !== null) {
-      await afterRedeemVerified();
-    } else if (allowed) {
-      await enterAuthorized();
-    } else {
-      redeemError.value = "Подключение не подтверждено. Обновите страницу и повторите.";
-    }
+    // A lost response may have installed the cookie. Verify once, without
+    // repeating the mutation or relying on a second read to start the socket.
+    const pending = loadAccess();
+    const token = accessSeq;
+    const allowed = await pending;
+    if (token !== accessSeq) return;
+    if (sessionIsDisplay() || allowed) await enterAuthorized();
+    if (token !== accessSeq || access.value?.device) return;
+    redeemError.value =
+      uncertain || allowed === undefined
+        ? "Не удалось подтвердить результат подключения. Проверьте связь с зеркалом и обновите страницу."
+        : "Подключение не подтверждено. Обновите страницу и повторите.";
   } catch (error) {
-    if (error instanceof AccessApiError && error.uncertain) {
-      // The mutation may have committed: verify server state, never
-      // repeat the redeem automatically.
-      const allowed = await loadAccess();
-      if (sessionIsDisplay()) {
-        redirectToDisplay();
-        return;
-      }
-      if (allowed && access.value?.device !== null) {
-        await afterRedeemVerified();
-        return;
-      }
-      redeemError.value =
-        "Не удалось подтвердить результат подключения. Проверено текущее состояние: устройство не подключено. Если код уже использован, попросите владельца перевыпустить приглашение.";
-      return;
-    }
+    if (epoch !== sessionEpoch) return;
     redeemError.value = redeemErrorFor(error);
     if (
       error instanceof AccessApiError &&
@@ -570,8 +578,8 @@ async function runMutation(action: string, fn: () => Promise<unknown>): Promise<
     if (epoch !== sessionEpoch) return "failed";
     if (error instanceof AccessApiError && error.uncertain) {
       await refreshAccessAndData();
-      actionError.value =
-        "Не удалось подтвердить результат действия. Показано актуальное состояние с зеркала.";
+      if (epoch !== sessionEpoch) return "failed";
+      actionError.value = "Не удалось подтвердить результат действия. Проверьте состояние зеркала.";
       return "uncertain";
     }
     const code = error instanceof AccessApiError ? error.code : "network";
@@ -606,19 +614,9 @@ async function confirmRevokeOthers(): Promise<void> {
 
 async function submitLogout(): Promise<void> {
   confirmLogout.value = false;
-  const outcome = await runMutation("logout", () => api.logout());
-  if (outcome === "ok" || outcome === "uncertain") {
-    clearPrivateData();
-    configSeq += 1;
-    configStatus.value = null;
-    retryNotice.value = null;
-    health.value = null;
-    lastSentAt.value = null;
-    dropSocket();
-    connectionState.value = "disconnected";
-    access.value = null;
-    await loadAccess();
-  }
+  // runMutation reconciles both success and lost responses with the server.
+  // Never tear down a session the server just confirmed is still active.
+  await runMutation("logout", () => api.logout());
 }
 
 async function submitInvite(): Promise<void> {
@@ -738,6 +736,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  lifetime.abort();
   cancelAccessRetry();
   if (tickTimer !== undefined) clearInterval(tickTimer);
   if (backgroundTimer !== undefined) clearInterval(backgroundTimer);

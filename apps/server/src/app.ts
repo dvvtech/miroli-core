@@ -790,6 +790,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     facts: SocketTransportFacts;
     secret: string | undefined;
     deviceId: string | undefined;
+    /** Admitted at handshake as an open-mode guest (no trusted device). */
+    guest: boolean;
   }
   const sessions = new Map<string, StoredSocketSession>();
   const pinSockets = new Set<
@@ -940,9 +942,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           // swapped mid-connection, and a revoked device loses transport.
           if (first.secret !== secret) return deny();
           if (secret !== undefined) {
-            if (principal?.kind !== "device") return deny();
-            if (first.deviceId !== undefined && first.deviceId !== principal.deviceId)
+            if (principal?.kind !== "device") {
+              // Continuity for a stale (revoked/expired) secret admitted
+              // at handshake as an open-mode guest: it stays a guest
+              // only, and only while protection remains off. Duplicate
+              // or malformed cookies never reach this branch (denied
+              // above), so this grants nothing an omitted cookie lacks.
+              if (!(first.guest && accessService.getStatus().protectionEnabled === false)) {
+                return deny();
+              }
+            } else if (first.deviceId !== undefined && first.deviceId !== principal.deviceId) {
               return deny();
+            }
           }
         } else if (network) {
           // A network peer reaches Socket.IO with a trusted device session
@@ -955,11 +966,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           } else if (
             kinds.length === 1 &&
             kinds[0] === "control-panel" &&
-            accessService.getStatus().protectionEnabled === false &&
-            secret === undefined
+            accessService.getStatus().protectionEnabled === false
           ) {
-            // Guest panel in open mode; enabling protection (or blocking
-            // storage) disconnects it in the access-change handler.
+            // (The first branch already excluded trusted devices, so
+            // reaching this branch means an unknown principal: no
+            // cookie, or a stale revoked/expired secret.)
+            // Guest panel in open mode — with no cookie or with a stale
+            // (revoked/expired) one: unknown principals are guests over
+            // HTTP too, so both transports must agree. Enabling
+            // protection (or blocking storage) disconnects it in the
+            // access-change handler below.
           } else {
             return deny();
           }
@@ -984,6 +1000,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         facts: transportFacts(connection.request),
         secret,
         deviceId: principal?.kind === "device" ? principal.deviceId : undefined,
+        guest:
+          principal?.kind !== "device" && accessService.getStatus().protectionEnabled === false,
       });
       connection.once("close", () => sessions.delete(id));
     });
@@ -1159,8 +1177,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         // rights right now, and each target display must currently be
         // deliverable (local or trusted-network) — never role-only.
         const sender = secret === undefined ? undefined : accessService.authenticate(secret);
+        // An unknown principal (no cookie, or a stale revoked/expired
+        // secret admitted as an open-mode guest) may manage only while
+        // protection is off — exactly the HTTP guest rule above. A
+        // trusted device must still match its own socket binding.
         const senderMay =
-          !(secret !== undefined && sender?.kind !== "device") &&
           accessService.hasPermission(sender ?? { kind: "unknown" }, "ordinary.manage") &&
           (sender?.kind !== "device" || sender.deviceId === socket.data.deviceId);
         if (socket.data.clientKind !== "control-panel" || !senderMay) {

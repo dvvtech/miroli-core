@@ -628,4 +628,107 @@ describe("MC-003I3 control panel access UI", () => {
     await sleep(50);
     expect(server.calls.length).toBe(callsAfterUnmount);
   });
+
+  it("reconnects a guest after a server disconnect and a new open-mode verdict", async () => {
+    server.protectionEnabled = false;
+    server.inviteAvailable = false;
+    mountPanel();
+    await flushUi();
+    const old = socketRegistry.sockets[0]!;
+    server.protectionEnabled = true;
+    old.fire("disconnect", "io server disconnect");
+    await flushUi();
+    expect(root.textContent).toContain("Защита включена");
+    server.protectionEnabled = false;
+    window.dispatchEvent(new Event("focus"));
+    await flushUi();
+    expect(root.textContent).toContain("Гостевой режим");
+    expect(socketRegistry.sockets).toHaveLength(2);
+    const fresh = socketRegistry.sockets[1]!;
+    fresh.connected = true;
+    fresh.fire("connect");
+    await flushUi();
+    expect((byTestId("screen-test") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps the confirmed panel connection when logout never reached the backend", async () => {
+    server.asPanel();
+    const original = server.fetch;
+    const logout = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    server.fetch = (url, init) => (url.endsWith("/logout") ? logout() : original(url, init));
+    mountPanel();
+    await flushUi();
+    const socket = socketRegistry.sockets[0]!;
+    socket.connected = true;
+    socket.fire("connect");
+    await flushUi();
+    byTestId("logout").click();
+    await flushUi();
+    byTestId("logout-confirm").click();
+    await flushUi();
+    expect(logout).toHaveBeenCalledTimes(1);
+    expect(socket.disconnectCalls).toBe(0);
+    expect(byTestId("devices-section").textContent).toContain("Панель дома");
+    expect((byTestId("screen-test") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("does not start a session check or create a socket after unmount during redeem", async () => {
+    let reject!: (error: Error) => void;
+    server.redeemGate = () =>
+      new Promise<Response>((_, fail) => {
+        reject = fail;
+      });
+    mountPanel();
+    await flushUi();
+    await setInput(byTestId("access-pin") as HTMLInputElement, "012345");
+    byTestId("redeem-submit").click();
+    await flushUi();
+    app!.unmount();
+    app = undefined;
+    const calls = server.calls.length;
+    server.asOwner();
+    reject(new Error("lost response"));
+    await flushUi();
+    expect(server.calls).toHaveLength(calls);
+    expect(socketRegistry.sockets).toHaveLength(0);
+  });
+
+  it("uses the verified role even if a redundant second check would fail", async () => {
+    mountPanel();
+    await flushUi();
+    server.redeemGate = async () => {
+      server.asOwner();
+      server.sessionGate = async () => {
+        server.failNextSession = true;
+        return jsonResponse(server.session());
+      };
+      throw new Error("lost response");
+    };
+    await setInput(byTestId("access-pin") as HTMLInputElement, "012345");
+    byTestId("redeem-submit").click();
+    await flushUi();
+    expect(server.calls.filter((c) => c.url.endsWith("/redeem"))).toHaveLength(1);
+    expect(socketRegistry.sockets).toHaveLength(1);
+    expect(byTestId("security-section")).toBeDefined();
+  });
+
+  it("aborts pending session reads on unmount", async () => {
+    let signal: AbortSignal | null | undefined;
+    server.fetch = (_, init) => {
+      signal = init?.signal;
+      return new Promise<Response>((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("cancelled")));
+      });
+    };
+    mountPanel();
+    await flushUi();
+    expect(signal?.aborted).toBe(false);
+    app!.unmount();
+    app = undefined;
+    expect(signal?.aborted).toBe(true);
+    await flushUi();
+    expect(socketRegistry.sockets).toHaveLength(0);
+  });
 });

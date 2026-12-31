@@ -692,6 +692,7 @@ async function main(): Promise<number> {
   const h5Scenarios: ScenarioResult[] = [];
   const i2Scenarios: ScenarioResult[] = [];
   const i3Scenarios: ScenarioResult[] = [];
+  const i3rScenarios: ScenarioResult[] = [];
   const tempDirs: string[] = [];
   const backends = new Set<Backend>();
   let browser: Browser | undefined;
@@ -762,6 +763,32 @@ async function main(): Promise<number> {
       const detail =
         err === timeout ? `${base} at step ${currentStep}` : `${base} (step ${currentStep})`;
       i3Scenarios.push({ name, pass: false, durationMs: Date.now() - started, detail });
+      console.log(`FAIL ${name}: ${detail}`);
+      if (err === timeout) throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function i3rScenario(
+    name: string,
+    fn: (step: (label: string) => void) => Promise<string>,
+  ): Promise<void> {
+    const started = Date.now();
+    let currentStep = "start";
+    const timeout = new Error(name + ": scenario deadline exceeded");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeout), 240_000);
+      });
+      const detail = await Promise.race([fn((label) => (currentStep = label)), deadline]);
+      i3rScenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      const base = err instanceof Error ? err.message : String(err);
+      const detail =
+        err === timeout ? `${base} at step ${currentStep}` : `${base} (step ${currentStep})`;
+      i3rScenarios.push({ name, pass: false, durationMs: Date.now() - started, detail });
       console.log(`FAIL ${name}: ${detail}`);
       if (err === timeout) throw err;
     } finally {
@@ -2177,15 +2204,24 @@ async function main(): Promise<number> {
           await world.ownerPage
             .locator('[data-testid="devices-section"]')
             .waitFor({ state: "visible", timeout: 20_000 });
-          step("restart backend on the same data dir and port");
-          const port = world.backend.port;
+          step("restart backend on the same data dir: close pages");
+          // Close the pages first (cookies stay in the contexts): the
+          // backend close otherwise waits on live Socket.IO clients
+          // that keep reconnecting to the dying listener.
+          await world.ownerPage.close().catch(() => undefined);
+          await world.displayPage.close().catch(() => undefined);
+          step("restart backend on the same data dir: stop");
           await stopBackend(world.backend);
-          const restarted = await trackBackend(world.dir, port, {
+          step("restart backend on the same data dir: start");
+          const restarted = await trackBackend(world.dir, 0, {
             host: "0.0.0.0",
             panelAddress: world.lanAddress,
           });
           world.backend = restarted;
-          await world.ownerPage.reload({ waitUntil: "domcontentloaded" });
+          world.ownerPage = await world.ownerCtx.newPage();
+          await world.ownerPage.goto(`http://${world.lanAddress}:${restarted.port}/`, {
+            waitUntil: "domcontentloaded",
+          });
           await world.ownerPage
             .locator('[data-testid="devices-section"]')
             .waitFor({ state: "visible", timeout: 20_000 });
@@ -2420,6 +2456,109 @@ async function main(): Promise<number> {
       }
     });
 
+    await i3rScenario(
+      "I3R-01 revoked panel with protection off degrades to guest only, then loses guest on protection-on",
+      async (step) => {
+        const world = await startI3World(step);
+        let panelCtx: I3World["ownerCtx"] | undefined;
+        try {
+          step("owner turns protection off");
+          await world.ownerPage.locator('[data-testid="protection-off"]').click();
+          await world.ownerPage.locator('[data-testid="protection-off-confirm"]').click();
+          await world.ownerPage
+            .locator('[data-testid="protection-on"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          step("enrol a trusted panel while protection is off");
+          const pin = await createInviteViaUi(world, "panel");
+          panelCtx = (await redeemViaForm(world.panelOrigin, pin, "Панель R1", false)).ctx;
+          const panelPage = panelCtx.pages()[0]!;
+          await world.ownerPage
+            .locator("article", { hasText: "Панель R1" })
+            .waitFor({ state: "visible", timeout: 20_000 });
+
+          step("owner revokes the panel; its browser keeps the stale cookie");
+          const card = world.ownerPage.locator("article", { hasText: "Панель R1" });
+          await card.locator('[data-testid^="revoke-"]').first().click();
+          await card.locator('[data-testid^="revoke-confirm-"]').click();
+
+          step("revoked panel becomes a plain guest: banner, no devices, working screen test");
+          await panelPage
+            .locator('[data-testid="guest-banner"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await panelPage.waitForFunction(
+            () => {
+              const btn = document.querySelector<HTMLButtonElement>('[data-testid="screen-test"]');
+              return btn !== null && !btn.disabled;
+            },
+            undefined,
+            { timeout: 20_000 },
+          );
+          assert(
+            (await panelPage.locator('[data-testid="devices-section"]').count()) === 0,
+            "guest view still shows the devices section",
+          );
+          await panelPage.locator('[data-testid="screen-test"]').click();
+          await panelPage
+            .locator("text=Запрос отправлен, проверьте Display.")
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const consistency = await panelPage.evaluate(async () => {
+            const sessionRes = await fetch("/api/v1/access/session", { cache: "no-store" });
+            const session = (await sessionRes.json()) as {
+              authenticated: boolean;
+              protectionEnabled: boolean;
+              device: unknown;
+            };
+            const statusRes = await fetch("/api/v1/configuration/status", {
+              cache: "no-store",
+            });
+            const devicesRes = await fetch("/api/v1/access/devices", { cache: "no-store" });
+            return {
+              authenticated: session.authenticated,
+              protectionEnabled: session.protectionEnabled,
+              device: session.device,
+              statusCode: statusRes.status,
+              devicesCode: devicesRes.status,
+            };
+          });
+          assert(
+            consistency.authenticated === false &&
+              consistency.device === null &&
+              consistency.protectionEnabled === false &&
+              consistency.statusCode === 200 &&
+              consistency.devicesCode === 403,
+            `HTTP guest consistency broken: ${JSON.stringify(consistency)}`,
+          );
+
+          step("guest rights survive a page reload with the stale cookie");
+          await panelPage.reload({ waitUntil: "domcontentloaded" });
+          await panelPage
+            .locator('[data-testid="guest-banner"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+
+          step("owner re-enables protection; guest management stops at once");
+          await world.ownerPage.locator('[data-testid="protection-on"]').click();
+          await panelPage
+            .locator('[data-testid="guest-banner"]')
+            .waitFor({ state: "hidden", timeout: 20_000 });
+          await panelPage
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          assert(
+            (await panelPage.locator('[data-testid="screen-test"]').count()) === 0,
+            "guest screen test still present after protection-on",
+          );
+          await panelPage.reload({ waitUntil: "domcontentloaded" });
+          await panelPage
+            .locator('[data-testid="check-invite"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          return "with protection off the revoked panel degraded to ordinary guest management over HTTP and Socket.IO (screen test worked, devices stayed 403/absent, reload kept guest rights only); re-enabling protection removed guest rights immediately";
+        } finally {
+          await panelCtx?.close().catch(() => undefined);
+          await world.close();
+        }
+      },
+    );
+
     /* --------------------------- H5 scenarios ------------------------------ */
     {
       const rig: H5Rig = {
@@ -2478,6 +2617,10 @@ async function main(): Promise<number> {
       i3Scenarios.length === 6 &&
       new Set(i3Ids).size === 6 &&
       ["I3-01", "I3-02", "I3-03", "I3-04", "I3-05", "I3-06"].every((id) => i3Ids.includes(id));
+    const failedI3r = i3rScenarios.filter((s) => !s.pass);
+    const i3rIds = i3rScenarios.map((s) => s.name.split(" ")[0]);
+    const i3rExact =
+      i3rScenarios.length === 1 && new Set(i3rIds).size === 1 && i3rIds.includes("I3R-01");
     const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
     const h5Exact =
       h5Scenarios.length === 6 &&
@@ -2511,15 +2654,23 @@ async function main(): Promise<number> {
         exactSet: i3Exact,
         scenarios: i3Scenarios,
       },
+      i3r: {
+        total: i3rScenarios.length,
+        passed: i3rScenarios.length - failedI3r.length,
+        exactSet: i3rExact,
+        scenarios: i3rScenarios,
+      },
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
         failedH5.length === 0 &&
         failedI2.length === 0 &&
         failedI3.length === 0 &&
+        failedI3r.length === 0 &&
         h5Exact &&
         i2Exact &&
         i3Exact &&
+        i3rExact &&
         cases.length === 72 &&
         scenarios.length === 7 &&
         demoIntact,
@@ -2542,6 +2693,10 @@ async function main(): Promise<number> {
       ),
       `I3 scenarios: ${report.i3.passed}/6 passed (exact set: ${i3Exact})`,
       ...i3Scenarios.map(
+        (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
+      ),
+      `I3R scenarios: ${report.i3r.passed}/1 passed (exact set: ${i3rExact})`,
+      ...i3rScenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
       `demo intact: ${demoIntact}`,

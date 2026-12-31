@@ -90,6 +90,10 @@ export function createAccessApi(
           uncertain: false,
         });
       }
+      // A 2xx header alone cannot confirm a write if the JSON stream broke.
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
+        throw new Error("Missing access response");
+      }
       return body as T;
     } catch (error) {
       if (error instanceof AccessApiError) throw error;

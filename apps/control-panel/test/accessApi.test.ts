@@ -63,4 +63,10 @@ describe("MC-003I3 access API client", () => {
     expect((error as AccessApiError).uncertain).toBe(true);
     expect(vi).toBeDefined();
   });
+
+  it("rejects a truncated 200 body and marks only writes uncertain", async () => {
+    const api = createAccessApi(async () => new Response("{", { status: 200 }));
+    await expect(api.getSession()).rejects.toMatchObject({ uncertain: false });
+    await expect(api.logout()).rejects.toMatchObject({ uncertain: true });
+  });
 });

@@ -828,6 +828,84 @@ describe("MC-003I2 Socket.IO session binding", () => {
     });
     expect(spoofed).toBe(403);
   });
+
+  it("LAN R1: a revoked panel secret degrades to an open-mode guest on HTTP and Socket.IO alike", async (ctx) => {
+    const lan = lanAddress();
+    if (lan === undefined) return ctx.skip();
+    const dir = await tempDir();
+    const ownerSecret = await ownerSession(dir);
+    const { address, port } = await start(dir);
+    await built!.close();
+    built = await buildApp({ logger: false, dataDir: dir });
+    await built.app.listen({ host: "0.0.0.0", port });
+    const lanBase = `http://${lan}:${port}`;
+
+    await call(address, "/api/v1/access/invites", {
+      body: { role: "panel" },
+      secret: ownerSecret,
+    });
+    const panel = await redeem(address, await internalPin(), "Панель R1");
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: false },
+      secret: ownerSecret,
+    });
+    await call(address, `/api/v1/access/devices/${panel.deviceId}/revoke`, {
+      body: {},
+      secret: ownerSecret,
+    });
+
+    // HTTP: the stale cookie is an unknown principal — guest rights only.
+    const session = await call(lanBase, "/api/v1/access/session", { secret: panel.secret });
+    expect(session.body).toMatchObject({
+      authenticated: false,
+      protectionEnabled: false,
+      device: null,
+    });
+    expect(
+      (await call(lanBase, "/api/v1/configuration/status", { secret: panel.secret })).status,
+    ).toBe(200);
+    expect((await call(lanBase, "/api/v1/access/devices", { secret: panel.secret })).status).toBe(
+      403,
+    );
+
+    // Socket.IO: the same stale secret is admitted as an open-mode guest
+    // panel on websocket and polling, with screenTest but no display:state.
+    const guestStates: unknown[] = [];
+    const guest = await connectSocket(
+      lanBase,
+      "control-panel",
+      panel.secret,
+      ["websocket"],
+      (socket) => {
+        socket.on(SOCKET_EVENTS.displayState, (p: unknown) => guestStates.push(p));
+      },
+    );
+    const guestPolling = await connectSocket(lanBase, "control-panel", panel.secret, ["polling"]);
+    guestPolling.disconnect();
+    const localDisplay = await connectSocket(address, "display");
+    const testSeen = onceEvent<{ requestedAt: number }>(localDisplay, SOCKET_EVENTS.screenTest);
+    guest.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: 43 });
+    await expect(testSeen).resolves.toEqual({ requestedAt: 43 });
+    await settle(200);
+    expect(guestStates).toEqual([]);
+
+    // Re-enabling protection drops the stale-secret guest socket at once,
+    // and the same secret is then refused on reconnect.
+    const guestGone = onceEvent(guest, "disconnect");
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: true },
+      secret: ownerSecret,
+    });
+    await guestGone;
+    await expect(connectSocket(lanBase, "control-panel", panel.secret)).rejects.toThrow();
+
+    // In open mode the stale secret still buys no display stream.
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: false },
+      secret: ownerSecret,
+    });
+    await expect(connectSocket(lanBase, "display", panel.secret)).rejects.toThrow();
+  });
 });
 
 function rawGet(port: number, path: string, headers: Record<string, string>): Promise<number> {
