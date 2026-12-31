@@ -213,7 +213,8 @@ export class AccessService {
 
   #transfer: ActiveTransfer | null = null;
 
-  readonly #connected = new Set<string>();
+  readonly #connected = new Map<string, Set<string>>();
+  readonly #issued = new WeakSet<AccessPrincipal>();
   /** Heartbeat overlay: activity never writes the disk per beat. */
   readonly #lastActivity = new Map<string, string>();
   readonly #listeners = new Set<AccessListener>();
@@ -246,7 +247,11 @@ export class AccessService {
    * access (`closed`) instead of opening first assignment; only a
    * correctly prepared `new` document yields `setup-pending`.
    */
-  async open(): Promise<AccessStatusView> {
+  open(): Promise<AccessStatusView> {
+    return this.#enqueue(() => this.#open());
+  }
+
+  async #open(): Promise<AccessStatusView> {
     if (this.#destroyed) return this.getStatus();
     if (this.#blocked) return this.getStatus();
     if (this.#document !== null) return this.getStatus();
@@ -323,7 +328,14 @@ export class AccessService {
   getPrincipal(sessionSecret: unknown): AccessPrincipal {
     const device = this.#deviceBySecret(sessionSecret);
     if (device === null) return { kind: "unknown" };
-    return { kind: "device", deviceId: device.id, name: device.name, role: device.role };
+    const principal: AccessPrincipal = Object.freeze({
+      kind: "device",
+      deviceId: device.id,
+      name: device.name,
+      role: device.role,
+    });
+    this.#issued.add(principal);
+    return principal;
   }
 
   /** Alias kept explicit for transport code in I2. */
@@ -343,9 +355,16 @@ export class AccessService {
     if (principal.kind === "unknown") {
       return this.#document.protectionEnabled === false && permission === "ordinary.manage";
     }
-    switch (principal.role) {
+    if (!this.#issued.has(principal)) return false;
+    const current = this.#document.devices.find((d) => d.id === principal.deviceId);
+    if (!current || current.role !== principal.role) return false;
+    switch (current.role) {
       case "owner":
-        return permission !== "ownership.transfer.accept" && permission !== "display.view";
+        return (
+          permission !== "device.logoutOwn" &&
+          permission !== "ownership.transfer.accept" &&
+          permission !== "display.view"
+        );
       case "panel":
         return (
           permission === "ordinary.manage" ||
@@ -369,10 +388,13 @@ export class AccessService {
   }
 
   /** Connection registry for safe device views (driven by I2 transport). */
-  setDeviceConnected(deviceId: string, connected: boolean): boolean {
+  setDeviceConnected(deviceId: string, connected: boolean, connectionId = "default"): boolean {
     if (this.#destroyed || this.#blocked || this.#document === null) return false;
     if (!this.#document.devices.some((d) => d.id === deviceId)) return false;
-    if (connected) this.#connected.add(deviceId);
+    const live = this.#connected.get(deviceId) ?? new Set<string>();
+    if (connected) live.add(connectionId);
+    else live.delete(connectionId);
+    if (live.size) this.#connected.set(deviceId, live);
     else this.#connected.delete(deviceId);
     return true;
   }
@@ -507,7 +529,7 @@ export class AccessService {
       const invite = this.#invite;
       const candidate = typeof pin === "string" ? pin : "";
       const matches =
-        candidate.length === invite.pin.length &&
+        /^\d{6}$/.test(candidate) &&
         timingSafeEqual(Buffer.from(candidate, "utf8"), Buffer.from(invite.pin, "utf8"));
       if (!matches) {
         invite.wrongAttempts += 1;
@@ -541,7 +563,6 @@ export class AccessService {
       const committed = await this.#commit(next);
       if (!committed) return this.#commitFailure();
       this.#clearInvite();
-      this.#connected.add(device.id);
       this.#emit({ type: "device-added", affectedDeviceIds: [device.id] });
       return ok({ sessionSecret, device: this.#deviceView(device, device.id) });
     });
@@ -847,9 +868,9 @@ export class AccessService {
     const delay = Math.max(0, expiresAtMs - this.#now());
     this.#hasInviteTimer = true;
     this.#inviteTimer = this.#setTimer(() => {
-      this.#hasInviteTimer = false;
       if (this.#destroyed || this.#blocked) return;
       if (this.#invite === null || this.#invite.generation !== generation) return;
+      this.#hasInviteTimer = false;
       void this.#enqueue(async () => {
         if (this.#destroyed || this.#blocked) return;
         if (this.#invite === null || this.#invite.generation !== generation) return;

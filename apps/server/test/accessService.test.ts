@@ -809,3 +809,69 @@ describe("storage failures and notifications", () => {
     expect(events).toEqual([]);
   });
 });
+
+describe("I1 lifecycle regressions", () => {
+  it("denies an old principal after revocation", async () => {
+    const h = await makeHarness();
+    const s = await h.preparedService();
+    const owner = await h.enrollOwner(s);
+    const panel = await h.enroll(s, owner.secret, "panel", "Panel");
+    const principal = s.authenticate(panel.secret);
+    expect((await s.revokeDevice(owner.secret, panel.device.id)).ok).toBe(true);
+    expect(s.hasPermission(principal, "devices.list")).toBe(false);
+  });
+
+  it("rejects copied roles and invalidates the former owner's permissions", async () => {
+    const h = await makeHarness();
+    const s = await h.preparedService();
+    const owner = await h.enrollOwner(s);
+    const panel = await h.enroll(s, owner.secret, "panel", "Panel");
+    const old = s.authenticate(owner.secret);
+    const p = await s.proposeOwnershipTransfer(owner.secret, panel.device.id);
+    if (!p.ok) throw new Error("proposal failed");
+    expect((await s.acceptOwnershipTransfer(panel.secret, p.value.proposalId)).ok).toBe(true);
+    expect(s.hasPermission(old, "access.invite")).toBe(false);
+    expect(s.hasPermission({ ...s.authenticate(panel.secret) }, "access.invite")).toBe(false);
+    expect(s.hasPermission(s.authenticate(panel.secret), "access.invite")).toBe(true);
+    expect(s.hasPermission(s.authenticate(panel.secret), "device.logoutOwn")).toBe(false);
+  });
+
+  it("handles non-ASCII input as a failed PIN attempt", async () => {
+    const h = await makeHarness();
+    const s = await h.preparedService();
+    await s.issueSetupPinForLocalDisplay();
+    expect(
+      expectError(await s.redeemInvite("１２３４５６", "Phone"), "invalid-pin").attemptsRemaining,
+    ).toBe(4);
+  });
+
+  it("tracks the last live tab independently of enrolment", async () => {
+    const h = await makeHarness();
+    const s = await h.preparedService();
+    const owner = await h.enrollOwner(s);
+    const id = owner.device.id;
+    const online = () => {
+      const result = s.listDevices(owner.secret);
+      return result.ok && result.value[0]?.connected;
+    };
+    expect(online()).toBe(false);
+    s.setDeviceConnected(id, true, "one");
+    s.setDeviceConnected(id, true, "two");
+    s.setDeviceConnected(id, false, "one");
+    s.setDeviceConnected(id, false, "one");
+    expect(online()).toBe(true);
+    s.setDeviceConnected(id, false, "two");
+    expect(online()).toBe(false);
+  });
+
+  it("a stale timer cannot detach the current timer from cleanup", async () => {
+    const h = await makeHarness();
+    const s = await h.preparedService();
+    await s.issueSetupPinForLocalDisplay();
+    await s.cancelSetupInvite();
+    await s.issueSetupPinForLocalDisplay();
+    h.timers[0]?.callback();
+    s.destroy();
+    expect(h.timers[1]?.cleared).toBe(true);
+  });
+});

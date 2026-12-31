@@ -195,3 +195,12 @@ describe("parseAccessDocument and device names", () => {
     expect(sanitizeAccessDeviceName(42)).toBeUndefined();
   });
 });
+
+it("publishes new state at most once across independent stores", async () => {
+  const path = join(await makeDir(), "access.json");
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () => new AccessStorage(path).prepareNew()),
+  );
+  expect(results.filter((r) => r.status === "saved")).toHaveLength(1);
+  expect(results.filter((r) => r.status === "already-exists")).toHaveLength(7);
+});

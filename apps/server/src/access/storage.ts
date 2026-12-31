@@ -1,3 +1,4 @@
+import { link } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import {
@@ -334,7 +335,15 @@ export class AccessStorage {
     return { status: "ok", value: parsed.value };
   }
 
-  async #runExclusive(operation: () => Promise<AccessWriteResult>): Promise<AccessWriteResult> {
+  #tail: Promise<unknown> = Promise.resolve();
+
+  #runExclusive(operation: () => Promise<AccessWriteResult>): Promise<AccessWriteResult> {
+    const run = this.#tail.then(() => this.#runWrite(operation));
+    this.#tail = run.catch(() => undefined);
+    return run;
+  }
+
+  async #runWrite(operation: () => Promise<AccessWriteResult>): Promise<AccessWriteResult> {
     try {
       return await operation();
     } catch (error) {
@@ -444,13 +453,16 @@ export class AccessStorage {
       throw new AccessWriteFailure("already-exists", "stat", "EEXIST");
     }
     try {
-      await this.#fs.rename(tempPath, this.#filePath);
+      // Atomic create-only publication even if another preparer wins after lstat.
+      if (exclusive) await link(tempPath, this.#filePath);
+      else await this.#fs.rename(tempPath, this.#filePath);
     } catch (error) {
+      if (exclusive && errorCode(error) === "EEXIST") return { status: "already-exists" };
       // A failed rename may still have published (see storage.ts): the
       // caller must treat the outcome as uncertain, never as success.
       throw new AccessWriteFailure("commit-uncertain", "publish", errorCode(error));
     }
-    this.#ownTemps.delete(tempPath);
+    if (!exclusive) this.#ownTemps.delete(tempPath);
     try {
       await this.#fs.syncDirectory(join(this.#filePath, ".."));
     } catch (error) {
