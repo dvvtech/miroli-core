@@ -19,6 +19,7 @@
     "build": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run build --workspace=@miroli/display && npm run build --workspace=@miroli/control-panel && npm run build --workspace=@miroli/server",
     "start": "node apps/server/dist/index.js",
     "config:init": "node apps/server/dist/configInit.js",
+    "access:init": "node apps/server/dist/accessInit.js",
     "test": "npm run widgets:generate && npm run build --workspace=@miroli/shared && npm run test --workspace=@miroli/server && npm run test --workspace=@miroli/display",
     "test:chromium": "tsc -p tools/display/tsconfig.json && node tools/display/dist/tools/display/run.js",
     "lint": "eslint .",

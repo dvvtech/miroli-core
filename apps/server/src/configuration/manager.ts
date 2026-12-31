@@ -107,6 +107,11 @@ export class ConfigurationManager {
     this.#storage = storage;
   }
 
+  /** Data directory of the underlying storage (internal wiring, MC-003I2). */
+  get dataDirectory(): string {
+    return this.#storage.directory;
+  }
+
   #enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.#tail.then(operation);
     this.#tail = result.then(

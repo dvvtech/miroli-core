@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   SOCKET_EVENTS,
+  type AccessSessionResponse,
   type ClientToServerEvents,
   type ConfigurationActionErrorResponse,
   type ConfigurationStatusResponse,
@@ -16,6 +17,17 @@ const connectionState = ref<ConnectionState>("connecting");
 const health = ref<HealthResponse | null>(null);
 const healthError = ref<string | null>(null);
 const lastSentAt = ref<number | null>(null);
+
+// MC-003I2 starter gate: the full PIN form/cards arrive in I3. Until the
+// backend confirms this browser may manage (trusted owner/panel session,
+// or guest access while protection is off) no config requests are made.
+const access = ref<AccessSessionResponse | null>(null);
+const authorized = computed(() => {
+  const current = access.value;
+  if (current === null) return false;
+  if (current.device !== null) return current.device.role !== "display";
+  return current.protectionEnabled === false && current.state === "ready";
+});
 
 const configStatus = ref<ConfigurationStatusResponse | null>(null);
 const configError = ref<string | null>(null);
@@ -124,8 +136,29 @@ function sendTest(): void {
   socket?.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: lastSentAt.value });
 }
 
+async function loadAccess(): Promise<boolean> {
+  try {
+    const response = await fetch("/api/v1/access/session", {
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (!response.ok) return false;
+    access.value = (await response.json()) as AccessSessionResponse;
+    return authorized.value;
+  } catch {
+    return false;
+  }
+}
+
 onMounted(() => {
-  void loadConfigStatus();
+  void (async () => {
+    if (!(await loadAccess())) return;
+    void loadConfigStatus();
+    connectSocket();
+  })();
+});
+
+function connectSocket(): void {
   socket = io({
     query: { kind: "control-panel" },
     reconnection: true,
@@ -145,7 +178,7 @@ onMounted(() => {
   });
   // No "reconnect" handler: socket.io-client emits "connect" again after a
   // successful reconnection, which already refreshes the state above.
-});
+}
 
 onBeforeUnmount(() => {
   socket?.disconnect();
@@ -238,67 +271,81 @@ const recoveryStatus = computed(() =>
   <main class="panel">
     <h1>Miroli</h1>
 
-    <section class="card">
-      <p class="row">
-        <span>Соединение с backend:</span>
-        <span class="status" :data-state="connectionState">{{ statusText() }}</span>
+    <section v-if="access !== null && !authorized" class="card">
+      <h2>Доступ ограничен</h2>
+      <p v-if="access.state === 'closed' || access.state === 'blocked'">
+        Хранилище доступа зеркала недоступно. Управление закрыто до восстановления на самом
+        устройстве.
       </p>
-      <p class="row">
-        <span>Backend:</span>
-        <span v-if="health">ok · v{{ health.version }}</span>
-        <span v-else-if="healthError" class="error">недоступен ({{ healthError }})</span>
-        <span v-else>…</span>
+      <p v-else>
+        Защита включена. Подключите это устройство кодом с экрана зеркала (полная форма входа — в
+        следующем этапе).
       </p>
-      <button type="button" class="secondary" :disabled="retrying" @click="refreshAll">
-        Обновить состояние
-      </button>
     </section>
 
-    <section class="card">
-      <h2>Конфигурация зеркала</h2>
-      <template v-if="readyStatus">
-        <p v-if="readyStatus.source === 'recovery'" class="message">
-          Настройки восстановлены из резервной копии.
-        </p>
-        <p v-else class="message">Настройки загружены.</p>
+    <template v-if="authorized">
+      <section class="card">
         <p class="row">
-          <span>Ревизия:</span>
-          <span>{{ readyStatus.revision }}</span>
+          <span>Соединение с backend:</span>
+          <span class="status" :data-state="connectionState">{{ statusText() }}</span>
         </p>
-        <p v-for="code in notices" :key="`w-${code}`" class="hint">
-          {{ warningMessage(code) }}
+        <p class="row">
+          <span>Backend:</span>
+          <span v-if="health">ok · v{{ health.version }}</span>
+          <span v-else-if="healthError" class="error">недоступен ({{ healthError }})</span>
+          <span v-else>…</span>
         </p>
-        <p v-if="readyStatus.writeObstacles.length > 0" class="error">
-          Настройки загружены, сохранение заблокировано.
-        </p>
-      </template>
-      <p v-else-if="recoveryStatus" class="error">
-        {{ recoveryMessage(recoveryStatus.code) }}
-      </p>
-      <p v-else-if="!configError" class="hint">Получаем состояние конфигурации…</p>
-      <p v-if="configError" class="error">{{ configError }}</p>
-      <p v-if="retryNotice" class="hint">{{ retryNotice }}</p>
-      <button
-        v-if="configStatus?.canRetry"
-        type="button"
-        class="primary"
-        :disabled="retrying"
-        @click="retryConfig"
-      >
-        {{ retrying ? "Загружаем настройки…" : "Повторить загрузку" }}
-      </button>
-    </section>
+        <button type="button" class="secondary" :disabled="retrying" @click="refreshAll">
+          Обновить состояние
+        </button>
+      </section>
 
-    <section class="card">
-      <button
-        type="button"
-        class="primary"
-        :disabled="connectionState !== 'connected'"
-        @click="sendTest"
-      >
-        Проверить экран
-      </button>
-      <p v-if="lastSentAt" class="hint">Запрос отправлен, проверьте Display.</p>
-    </section>
+      <section class="card">
+        <h2>Конфигурация зеркала</h2>
+        <template v-if="readyStatus">
+          <p v-if="readyStatus.source === 'recovery'" class="message">
+            Настройки восстановлены из резервной копии.
+          </p>
+          <p v-else class="message">Настройки загружены.</p>
+          <p class="row">
+            <span>Ревизия:</span>
+            <span>{{ readyStatus.revision }}</span>
+          </p>
+          <p v-for="code in notices" :key="`w-${code}`" class="hint">
+            {{ warningMessage(code) }}
+          </p>
+          <p v-if="readyStatus.writeObstacles.length > 0" class="error">
+            Настройки загружены, сохранение заблокировано.
+          </p>
+        </template>
+        <p v-else-if="recoveryStatus" class="error">
+          {{ recoveryMessage(recoveryStatus.code) }}
+        </p>
+        <p v-else-if="!configError" class="hint">Получаем состояние конфигурации…</p>
+        <p v-if="configError" class="error">{{ configError }}</p>
+        <p v-if="retryNotice" class="hint">{{ retryNotice }}</p>
+        <button
+          v-if="configStatus?.canRetry"
+          type="button"
+          class="primary"
+          :disabled="retrying"
+          @click="retryConfig"
+        >
+          {{ retrying ? "Загружаем настройки…" : "Повторить загрузку" }}
+        </button>
+      </section>
+
+      <section class="card">
+        <button
+          type="button"
+          class="primary"
+          :disabled="connectionState !== 'connected'"
+          @click="sendTest"
+        >
+          Проверить экран
+        </button>
+        <p v-if="lastSentAt" class="hint">Запрос отправлен, проверьте Display.</p>
+      </section>
+    </template>
   </main>
 </template>

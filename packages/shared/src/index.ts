@@ -11,6 +11,7 @@ import type {
   DisplayRestartOfferMessage,
   DisplayRestartResultMessage,
 } from "./displayRestart.js";
+import type { AccessChangedPayload, AccessRevokedPayload, AccessSetupPayload } from "./access.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -92,6 +93,9 @@ export const SOCKET_EVENTS = {
   displayRestartConfirm: "display:restart:confirm",
   displayRestartDecision: "display:restart:decision",
   displayRestartResult: "display:restart:result",
+  accessChanged: "access:changed",
+  accessRevoked: "access:revoked",
+  accessSetup: "access:setup",
 } as const;
 
 export interface ScreenTestRequestPayload {
@@ -119,12 +123,18 @@ export interface ServerToClientEvents {
   [SOCKET_EVENTS.displayDiagnosticsResync]: (payload: DisplayDiagnosticsResyncMessage) => void;
   [SOCKET_EVENTS.displayRestartOffer]: (payload: DisplayRestartOfferMessage) => void;
   [SOCKET_EVENTS.displayRestartDecision]: (payload: DisplayRestartDecisionMessage) => void;
+  [SOCKET_EVENTS.accessChanged]: (payload: AccessChangedPayload) => void;
+  [SOCKET_EVENTS.accessRevoked]: (payload: AccessRevokedPayload) => void;
+  [SOCKET_EVENTS.accessSetup]: (payload: AccessSetupPayload) => void;
 }
 
 export interface SocketData {
   clientKind?: ClientKind | undefined;
+  /** Authenticated device id for this socket (MC-003I2); never a secret. */
+  deviceId?: string | undefined;
 }
 
+export * from "./access.js";
 export * from "./configuration.js";
 export * from "./displayDiagnostics.js";
 export * from "./displayRestart.js";

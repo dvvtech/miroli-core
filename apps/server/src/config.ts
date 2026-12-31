@@ -3,6 +3,8 @@ import { normalizeIpAddress } from "./display/access.js";
 export interface ServerConfig {
   host: string;
   port: number;
+  /** Explicit LAN address for the panel URL/QR; validated against real interfaces in app.ts. */
+  panelAddress?: string | undefined;
 }
 
 /**
@@ -38,5 +40,10 @@ export function parseServerConfig(env: NodeJS.ProcessEnv = process.env): ServerC
     throw new Error(`Invalid PORT "${rawPort}": port must be an integer between 0 and 65535`);
   }
 
-  return { host, port };
+  const panelAddress = env.MIROLI_PANEL_ADDRESS?.trim();
+  if (panelAddress !== undefined && panelAddress !== "" && /\s/.test(panelAddress)) {
+    throw new Error("Invalid MIROLI_PANEL_ADDRESS: address must not contain whitespace");
+  }
+
+  return { host, port, ...(panelAddress ? { panelAddress } : { panelAddress: undefined }) };
 }

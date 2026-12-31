@@ -15,7 +15,8 @@
  * Placement (rotation 0 before the first page). The layer never
  * intercepts input and never resizes the page.
  */
-import type { DisplayRotation } from "@miroli/shared";
+import type { AccessSetupPayload, DisplayRotation } from "@miroli/shared";
+import QRCode from "qrcode";
 import { FONT_FAMILIES, ensureFontFace, fontFamilyStack } from "../fonts/fonts";
 import { canvasTransform, type AvailableSize } from "../placement/widgetPlacement";
 import { computeCanvasGeometry } from "../placement/geometry";
@@ -159,6 +160,13 @@ export interface ServiceLayer {
   showScreenTest(): void;
   /** Rotation of the last page actually handed to Placement (0 before it). */
   setRotation(rotation: DisplayRotation): void;
+  /**
+   * Local setup overlay (MC-003I2): shows the panel URL, its QR and the
+   * one-time PIN above everything else. `null` clears it; stale
+   * generations never resurrect a cleared code. Has priority over the
+   * pre-page splash, recovery caption and screen test while visible.
+   */
+  showAccessSetup(payload: AccessSetupPayload | null): void;
   /** Re-measure and repaint geometry (resize without a Backend included). */
   refreshGeometry(): void;
   /** Idempotent: cancel timers/observers/subscriptions, remove owned DOM. */
@@ -244,6 +252,9 @@ export function createServiceLayer(
   let boundaryTimer: unknown;
   let boundaryGeneration = 0;
   let screenTestUntil: number | undefined;
+  let setupPayload: AccessSetupPayload | null = null;
+  let setupGeneration = -1;
+  let setupQrUrl: string | null = null;
   let current: ServiceLayerDecision = resolveServiceLayerState(undefined, nowFn());
 
   // --- Owned DOM: service > transformed logical canvas > splash/icons. ---
@@ -297,6 +308,28 @@ export function createServiceLayer(
   );
   canvas.append(disconnectedIcon, warningIcon);
 
+  // Setup overlay (MC-003I2): panel URL + local QR + separate PIN text.
+  const setup = doc.createElement("div");
+  setup.className = "display-access-setup";
+  setup.hidden = true;
+  const setupTitle = doc.createElement("p");
+  setupTitle.className = "display-access-setup-title";
+  setupTitle.textContent = "Подключение панели";
+  const setupUrl = doc.createElement("p");
+  setupUrl.className = "display-access-setup-url";
+  const setupQr = doc.createElement("canvas");
+  setupQr.className = "display-access-setup-qr";
+  setupQr.setAttribute("aria-label", "QR-код адреса панели");
+  const setupPinLabel = doc.createElement("p");
+  setupPinLabel.className = "display-access-setup-pin-label";
+  setupPinLabel.textContent = "Код подтверждения";
+  const setupPin = doc.createElement("p");
+  setupPin.className = "display-access-setup-pin";
+  const setupCountdown = doc.createElement("p");
+  setupCountdown.className = "display-access-setup-countdown";
+  setup.append(setupTitle, setupUrl, setupQr, setupPinLabel, setupPin, setupCountdown);
+  canvas.append(setup);
+
   const screenTest = doc.createElement("div");
   screenTest.className = "display-screen-test";
   screenTest.hidden = true;
@@ -305,6 +338,8 @@ export function createServiceLayer(
   screenTestLabel.textContent = "Miroli";
   screenTest.append(screenTestLabel, checkIcon(doc));
   canvas.append(screenTest);
+  // Re-appended last: the setup overlay stays above the screen test.
+  canvas.append(setup);
 
   host.append(root);
 
@@ -328,8 +363,62 @@ export function createServiceLayer(
     /* Font loading must never stop the service layer. */
   }
 
+  function drawSetupQr(url: string): void {
+    if (setupQrUrl === url) return;
+    setupQrUrl = url;
+    try {
+      const qr = QRCode.create(url, { errorCorrectionLevel: "M" });
+      const modules = qr.modules;
+      const quiet = 2;
+      const scale = 8;
+      const size = (modules.size + quiet * 2) * scale;
+      setupQr.width = size;
+      setupQr.height = size;
+      const ctx = setupQr.getContext("2d");
+      if (ctx === null) return;
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, size, size);
+      ctx.fillStyle = "#000000";
+      for (let y = 0; y < modules.size; y++) {
+        for (let x = 0; x < modules.size; x++) {
+          if (modules.data[y * modules.size + x]) {
+            ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+          }
+        }
+      }
+    } catch {
+      // QR drawing is best-effort: the printed URL and PIN stay readable.
+    }
+  }
+
+  function renderSetup(): void {
+    const payload = setupPayload;
+    const visible = payload !== null && payload.pin !== null;
+    setup.hidden = !visible;
+    if (!visible || payload === null || payload.pin === null) return;
+    setupPin.textContent = payload.pin;
+    const expired = payload.expiresAt !== null && Date.now() >= Date.parse(payload.expiresAt);
+    setupPin.hidden = expired;
+    setupCountdown.textContent = expired
+      ? "Код истёк, ожидается новый…"
+      : payload.expiresAt !== null
+        ? `Осталось: ${Math.max(0, Math.ceil((Date.parse(payload.expiresAt) - Date.now()) / 1000))} с`
+        : "";
+    if (payload.panelUrl !== null) {
+      setupUrl.textContent = payload.panelUrl;
+      setupUrl.hidden = false;
+      setupQr.hidden = false;
+      drawSetupQr(payload.panelUrl);
+    } else {
+      setupUrl.textContent = "Адрес панели недоступен";
+      setupUrl.hidden = false;
+      setupQr.hidden = true;
+    }
+  }
+
   function render(decisionState: ServiceLayerDecision): void {
     root.dataset.state = decisionState.kind;
+    renderSetup();
     // During the screen test the splash/recovery screen is visually
     // replaced by the single confirmation; its state keeps updating.
     screenTest.hidden = screenTestUntil === undefined;
@@ -376,11 +465,15 @@ export function createServiceLayer(
     current = resolveServiceLayerState(lastSnapshot, now);
     render(current);
     const boundary = current.nextBoundaryAt;
-    scheduleNext(
-      screenTestUntil === undefined || (boundary !== undefined && boundary < screenTestUntil)
-        ? boundary
-        : screenTestUntil,
-    );
+    let next: number | undefined = boundary;
+    if (screenTestUntil !== undefined && (next === undefined || screenTestUntil < next)) {
+      next = screenTestUntil;
+    }
+    if (setupPayload?.pin !== null && setupPayload?.expiresAt != null) {
+      const setupBoundary = nowFn() + Math.max(0, Date.parse(setupPayload.expiresAt) - Date.now());
+      if (next === undefined || setupBoundary < next) next = setupBoundary;
+    }
+    scheduleNext(next);
   }
 
   function updateGeometry(): void {
@@ -456,6 +549,14 @@ export function createServiceLayer(
     showScreenTest() {
       if (destroyed) return;
       screenTestUntil = nowFn() + SCREEN_TEST_VISIBLE_MS;
+      refresh();
+    },
+    showAccessSetup(payload) {
+      if (destroyed) return;
+      if (payload !== null && payload.generation < setupGeneration) return;
+      if (payload !== null) setupGeneration = payload.generation;
+      setupPayload = payload !== null && payload.pin === null ? null : payload;
+      if (setupPayload === null) setupQrUrl = null;
       refresh();
     },
     setRotation(nextRotation) {

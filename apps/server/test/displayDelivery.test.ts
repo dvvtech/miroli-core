@@ -14,6 +14,7 @@ import {
 import { io as clientIo, type Socket } from "socket.io-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 import {
   ConfigurationManager,
   ConfigurationStorage,
@@ -29,6 +30,7 @@ const PAGE_B = "83bf1634-35fe-4fd7-9523-65b0617d0187";
 const WIDGET = "c07ad522-7a8a-4043-829d-e40c4e6d2234";
 
 let apps: BuiltApp[] = [];
+let ownerSecret: string | undefined;
 const clients: Socket[] = [];
 const tempDirs: string[] = [];
 
@@ -92,6 +94,7 @@ async function startApp(
   } else if (config) {
     await writeFile(join(dir, PRIMARY_FILE_NAME), JSON.stringify(config));
   }
+  ownerSecret = await prepareOwnerAccess(dir);
   const built = await buildApp({ logger: false, dataDir: dir, ...buildOptions });
   apps.push(built);
   const address = await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -148,6 +151,14 @@ interface ConnectOptions {
 }
 
 async function connectTracked(origin: string, options: ConnectOptions = {}): Promise<Tracked> {
+  const extraHeaders: Record<string, string> = { ...(options.extraHeaders ?? {}) };
+  if (
+    options.kind === "control-panel" &&
+    ownerSecret !== undefined &&
+    extraHeaders.Cookie === undefined
+  ) {
+    extraHeaders.Cookie = sessionCookieHeader(ownerSecret);
+  }
   const socket = clientIo(origin, {
     autoConnect: false,
     reconnection: options.reconnection ?? false,
@@ -156,7 +167,7 @@ async function connectTracked(origin: string, options: ConnectOptions = {}): Pro
     timeout: 5000,
     transports: options.transports ?? ["websocket"],
     ...(options.kind !== undefined ? { query: { kind: options.kind } } : {}),
-    ...(options.extraHeaders ? { extraHeaders: options.extraHeaders } : {}),
+    ...(Object.keys(extraHeaders).length > 0 ? { extraHeaders } : {}),
   });
   clients.push(socket);
   const tracked = track(socket);
@@ -204,7 +215,12 @@ async function saveEdit(
 async function postRetry(address: string): Promise<{ status: number; body: unknown }> {
   const response = await fetch(`${address}/api/v1/configuration/retry`, {
     method: "POST",
-    headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+    headers: {
+      "content-type": "application/json",
+      "x-miroli-action": "retry",
+      ...(ownerSecret !== undefined ? { Cookie: sessionCookieHeader(ownerSecret) } : {}),
+      Origin: new URL(address).origin,
+    },
     body: "{}",
   });
   return { status: response.status, body: await response.json() };

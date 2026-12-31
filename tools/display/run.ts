@@ -583,6 +583,69 @@ async function main(): Promise<number> {
   const serverMod = (await import(pathToFileURL(SERVER_DIST).href)) as { buildApp: BuildAppFn };
   buildApp = serverMod.buildApp;
 
+  // MC-003I2 fixtures: prepare/enrol through the real access modules of
+  // the built server, then use ordinary HTTP sessions (no bypass).
+  const accessMod = (await import(
+    pathToFileURL(join(REPO_ROOT, "apps", "server", "dist", "access", "index.js")).href
+  )) as {
+    AccessStorage: new (path: string) => {
+      prepareNew(): Promise<{ status: string }>;
+    };
+    AccessService: new (options: { storage: unknown }) => {
+      open(): Promise<unknown>;
+      issueSetupPinForLocalDisplay(): Promise<unknown>;
+      readActivePinForLocalDisplay(): Promise<{
+        ok: boolean;
+        value?: { pin: string } | undefined;
+      }>;
+      redeemInvite(
+        pin: unknown,
+        name: unknown,
+      ): Promise<{ ok: boolean; value?: { sessionSecret: string }; error?: { code: string } }>;
+      destroy(): void;
+    };
+  };
+  async function prepareAccess(dir: string): Promise<void> {
+    const storage = new accessMod.AccessStorage(join(dir, "access", "access.json"));
+    const result = await storage.prepareNew();
+    assert(
+      result.status === "saved" || result.status === "already-exists",
+      `access prepare -> ${result.status}`,
+    );
+  }
+  async function enrolOwnerSecret(dir: string): Promise<string> {
+    const storage = new accessMod.AccessStorage(join(dir, "access", "access.json"));
+    const service = new accessMod.AccessService({ storage });
+    try {
+      await service.open();
+      await service.issueSetupPinForLocalDisplay();
+      const pinResult = await service.readActivePinForLocalDisplay();
+      assert(pinResult.ok && pinResult.value !== undefined, "no setup PIN for fixture enrolment");
+      const redeemed = await service.redeemInvite(pinResult.value!.pin, "Владелец (Chromium)");
+      assert(redeemed.ok && redeemed.value !== undefined, "fixture enrolment redeem failed");
+      return redeemed.value!.sessionSecret;
+    } finally {
+      service.destroy();
+    }
+  }
+  async function redeemOwnerSecret(origin: string, builtApp: BuiltApp): Promise<string> {
+    const pinResult = await builtApp.accessService.readActivePinForLocalDisplay();
+    assert(pinResult.ok && pinResult.value !== undefined, "no setup PIN on live backend");
+    const res = await fetch(`${origin}/api/v1/access/redeem`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Miroli-Action": "access",
+        Origin: origin,
+      },
+      body: JSON.stringify({ pin: pinResult.value!.pin, name: "Владелец (Chromium)" }),
+    });
+    assert(res.status === 200, `owner redeem -> ${res.status} ${await res.text()}`);
+    const match = /miroli_session=([^;]+)/.exec(res.headers.get("set-cookie") ?? "");
+    assert(match?.[1], "owner redeem set no cookie");
+    return match![1]!;
+  }
+
   const demoBefore = createHash("sha256")
     .update(await readFile(DEMO_PATH))
     .digest("hex");
@@ -620,6 +683,7 @@ async function main(): Promise<number> {
   const cases: CaseResult[] = [];
   const scenarios: ScenarioResult[] = [];
   const h5Scenarios: ScenarioResult[] = [];
+  const i2Scenarios: ScenarioResult[] = [];
   const tempDirs: string[] = [];
   const backends = new Set<Backend>();
   let browser: Browser | undefined;
@@ -648,6 +712,22 @@ async function main(): Promise<number> {
         detail: err instanceof Error ? err.message : String(err),
       });
       console.log(`FAIL ${name}: ${scenarios[scenarios.length - 1]!.detail}`);
+    }
+  }
+  async function i2Scenario(name: string, fn: () => Promise<string>): Promise<void> {
+    const started = Date.now();
+    try {
+      const detail = await fn();
+      i2Scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      i2Scenarios.push({
+        name,
+        pass: false,
+        durationMs: Date.now() - started,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      console.log(`FAIL ${name}: ${i2Scenarios[i2Scenarios.length - 1]!.detail}`);
     }
   }
   async function h5Scenario(name: string, fn: () => Promise<string>): Promise<void> {
@@ -1332,7 +1412,9 @@ async function main(): Promise<number> {
       "5.3 forced disconnect, backend stop (30s grey icon), restarts, recovery+retry, real panel screen test",
       async () => {
         const dir = await freshDataDir(tempDirs);
+        await prepareAccess(dir);
         let backend = await trackBackend(dir);
+        const ownerSecret = await redeemOwnerSecret(backend.origin, backend.built);
         const ctx = await browser!.newContext({ viewport: { width: 1920, height: 1080 } });
         const page = await ctx.newPage();
         const tracker = attachTracker(page, backend.origin);
@@ -1498,7 +1580,9 @@ async function main(): Promise<number> {
           unknown
         >;
         assert(health.status === "ok", "health not ok in recovery");
-        const statusRes = await fetch(`${backend.origin}/api/v1/configuration/status`);
+        const statusRes = await fetch(`${backend.origin}/api/v1/configuration/status`, {
+          headers: { Cookie: `miroli_session=${ownerSecret}` },
+        });
         const statusBody = (await statusRes.json()) as Record<string, unknown>;
         assert(
           statusBody.status === "recovery",
@@ -1521,6 +1605,7 @@ async function main(): Promise<number> {
         await page2.screenshot({ path: join(shotsDir, "recovery-fresh-tab.png") });
 
         // Real control panel screen-test over recovery (also resets no state).
+        await ctx.addCookies([{ name: "miroli_session", value: ownerSecret, url: backend.origin }]);
         const panel = await ctx.newPage();
         const panelTracker = attachTracker(panel, backend.origin);
         await panel.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
@@ -1591,7 +1676,12 @@ async function main(): Promise<number> {
         const streamRec = backend.built.displayStateService.getSnapshot().streamId;
         const retryRes = await fetch(`${backend.origin}/api/v1/configuration/retry`, {
           method: "POST",
-          headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+          headers: {
+            "content-type": "application/json",
+            "x-miroli-action": "retry",
+            Cookie: `miroli_session=${ownerSecret}`,
+            Origin: backend.origin,
+          },
           body: "{}",
         });
         const retryBody = (await retryRes.json()) as Record<string, unknown>;
@@ -1656,6 +1746,8 @@ async function main(): Promise<number> {
 
     await scenario("npm start smoke (built server entry, fresh temp copy)", async () => {
       const dir = await freshDataDir(tempDirs);
+      await prepareAccess(dir);
+      const smokeOwnerSecret = await enrolOwnerSecret(dir);
       const port = await new Promise<number>((resolve, reject) => {
         const srv = createServer();
         srv.once("error", reject);
@@ -1701,8 +1793,15 @@ async function main(): Promise<number> {
           health !== null && health.status === "ok",
           `no health from npm-start entry: ${out.slice(0, 400)}`,
         );
+        assert(
+          (await (await fetch(`${origin}/api/v1/configuration/status`)).json()).code ===
+            "forbidden",
+          "unauthenticated status was not refused by the npm-start entry",
+        );
         const status = (await (
-          await fetch(`${origin}/api/v1/configuration/status`)
+          await fetch(`${origin}/api/v1/configuration/status`, {
+            headers: { Cookie: `miroli_session=${smokeOwnerSecret}` },
+          })
         ).json()) as Record<string, unknown>;
         assert(
           status.status === "ready" && status.revision === 1,
@@ -1726,6 +1825,187 @@ async function main(): Promise<number> {
       }
       return "node apps/server/dist/index.js (the npm start entry) served health/status/display";
     });
+
+    /* --------------------------- I2 scenarios ------------------------------ */
+    await i2Scenario(
+      "I2-01 local setup screen, redeem from another context, invite + revoke",
+      async () => {
+        const dir = await freshDataDir(tempDirs);
+        await prepareAccess(dir);
+        const backend = await trackBackend(dir);
+        const displayCtx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+        const displayPage = await displayCtx.newPage();
+        const displayTracker = attachTracker(displayPage, backend.origin);
+        await displayPage.goto(`${backend.origin}/display/`, { waitUntil: "domcontentloaded" });
+
+        const readSetup = (): Promise<{
+          pin: string | null;
+          url: string | null;
+          hidden: boolean;
+        }> =>
+          displayPage.evaluate(() => {
+            const el = document.querySelector<HTMLElement>(".display-access-setup");
+            return {
+              pin: document.querySelector(".display-access-setup-pin")?.textContent ?? null,
+              url: document.querySelector(".display-access-setup-url")?.textContent ?? null,
+              hidden: el?.hidden ?? true,
+            };
+          });
+        const waitSetup = async (
+          label: string,
+          pred: (s: { pin: string | null; url: string | null; hidden: boolean }) => boolean,
+        ) => {
+          const deadline = Date.now() + 15_000;
+          let last = await readSetup();
+          while (Date.now() <= deadline) {
+            last = await readSetup();
+            if (!last.hidden && pred(last)) return last;
+            await sleep(150);
+          }
+          throw new Error(`timeout waiting setup ${label}: ${JSON.stringify(last)}`);
+        };
+        const first = await waitSetup(
+          "primary PIN",
+          (s) => s.pin !== null && /^\d{6}$/.test(s.pin!),
+        );
+        const primaryPin = first.pin!;
+        assert(first.url === null || first.url.startsWith("http://"), `panel url ${first.url}`);
+        if (first.url !== null && !first.url.includes("недоступен")) {
+          const decoded = await displayPage.evaluate(async () => {
+            const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
+            if (canvas === null) return null;
+            const Detector = (window as unknown as Record<string, unknown>).BarcodeDetector as
+              | (new (opts: { formats: string[] }) => {
+                  detect(s: CanvasImageSource): Promise<Array<{ rawValue: string }>>;
+                })
+              | undefined;
+            if (Detector === undefined) return null;
+            try {
+              const results = await new Detector({ formats: ["qr_code"] }).detect(canvas);
+              return results[0]?.rawValue ?? null;
+            } catch {
+              return null;
+            }
+          });
+          if (decoded !== null) {
+            assert(decoded === first.url, `QR decoded ${decoded} != ${first.url}`);
+          }
+          const darkPixels = await displayPage.evaluate(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
+            if (canvas === null) return 0;
+            const ctx = canvas.getContext("2d");
+            if (ctx === null) return 0;
+            const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+            let dark = 0;
+            for (let i = 0; i < data.length; i += 4) if ((data[i] ?? 255) < 128) dark++;
+            return dark;
+          });
+          assert(darkPixels > 100, `QR canvas looks blank (${darkPixels} dark px)`);
+        }
+        await displayPage.screenshot({ path: join(shotsDir, "i2-setup.png") });
+
+        // A separate browser context redeems the PIN over ordinary HTTP.
+        const panelCtx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
+        const panelPage = await panelCtx.newPage();
+        await panelPage.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+        const redeem = await panelPage.evaluate(async (pin: string) => {
+          const res = await fetch("/api/v1/access/redeem", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Miroli-Action": "access" },
+            body: JSON.stringify({ pin, name: "Панель Chromium" }),
+          });
+          return { status: res.status, body: await res.text() };
+        }, primaryPin);
+        assert(redeem.status === 200, `redeem -> ${redeem.status} ${redeem.body}`);
+        const session = await panelPage.evaluate(async () => {
+          const res = await fetch("/api/v1/access/session", { cache: "no-store" });
+          return res.json() as Promise<Record<string, unknown>>;
+        });
+        assert(session.authenticated === true, `session ${JSON.stringify(session)}`);
+        const ownerDevice = session.device as { id: string } | null;
+        assert(ownerDevice !== null, "no owner device in session");
+
+        // The code hides on the mirror screen after successful redemption.
+        const hideDeadline = Date.now() + 15_000;
+        let hidden = false;
+        while (Date.now() <= hideDeadline) {
+          if ((await readSetup()).hidden) {
+            hidden = true;
+            break;
+          }
+          await sleep(150);
+        }
+        assert(hidden, "setup layer still visible after redeem");
+
+        // The authorized panel UI becomes usable in that same context.
+        await panelPage.reload({ waitUntil: "domcontentloaded" });
+        await panelPage
+          .getByRole("button", { name: "Проверить экран" })
+          .waitFor({ state: "visible", timeout: 15_000 });
+
+        // Owner creates a second invite; the new code appears on the mirror.
+        const invitePinBefore = primaryPin;
+        const created = await panelPage.evaluate(async () => {
+          const res = await fetch("/api/v1/access/invites", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Miroli-Action": "access" },
+            body: JSON.stringify({ role: "panel" }),
+          });
+          return { status: res.status, text: await res.text() };
+        });
+        assert(
+          created.status === 200 && !created.text.includes("pin"),
+          `invite -> ${created.status} ${created.text}`,
+        );
+        const second = await waitSetup(
+          "second PIN",
+          (s) => s.pin !== null && s.pin !== invitePinBefore,
+        );
+        assert(/^\d{6}$/.test(second.pin!), `second pin ${second.pin}`);
+
+        // Redeem in a third context, then revoke it from the owner panel.
+        const guestCtx = await browser!.newContext({ viewport: { width: 800, height: 600 } });
+        const guestPage = await guestCtx.newPage();
+        await guestPage.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+        const guestRedeem = await guestPage.evaluate(async (pin: string) => {
+          const res = await fetch("/api/v1/access/redeem", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Miroli-Action": "access" },
+            body: JSON.stringify({ pin, name: "Гость Chromium" }),
+          });
+          const body = (await res.json().catch(() => ({}))) as { device?: { id: string } };
+          return { status: res.status, deviceId: body.device?.id ?? null };
+        }, second.pin!);
+        assert(
+          guestRedeem.status === 200 && guestRedeem.deviceId !== null,
+          `guest redeem ${JSON.stringify(guestRedeem)}`,
+        );
+        const revoked = await panelPage.evaluate(async (deviceId: string) => {
+          const res = await fetch(`/api/v1/access/devices/${deviceId}/revoke`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Miroli-Action": "access" },
+            body: "{}",
+          });
+          return res.status;
+        }, guestRedeem.deviceId);
+        assert(revoked === 200, `revoke -> ${revoked}`);
+        const guestSession = await guestPage.evaluate(async () => {
+          const res = await fetch("/api/v1/access/session", { cache: "no-store" });
+          return res.json() as Promise<Record<string, unknown>>;
+        });
+        assert(
+          guestSession.authenticated === false,
+          `guest session after revoke ${JSON.stringify(guestSession)}`,
+        );
+
+        assertTrackerClean(displayTracker, "I2-01 display");
+        await guestCtx.close();
+        await panelCtx.close();
+        await displayCtx.close();
+        await stopBackend(backend);
+        return "setup PIN+QR shown only on local display, redeemed from separate contexts, hidden after use, second invite shown, revoked guest lost access";
+      },
+    );
 
     /* --------------------------- H5 scenarios ------------------------------ */
     {
@@ -1775,6 +2055,10 @@ async function main(): Promise<number> {
     const failedCases = cases.filter((c) => !c.pass);
     const failedScenarios = scenarios.filter((s) => !s.pass);
     const failedH5 = h5Scenarios.filter((s) => !s.pass);
+    const failedI2 = i2Scenarios.filter((s) => !s.pass);
+    const i2Ids = i2Scenarios.map((s) => s.name.split(" ")[0]);
+    const i2Exact =
+      i2Scenarios.length === 1 && new Set(i2Ids).size === 1 && i2Ids.includes("I2-01");
     const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
     const h5Exact =
       h5Scenarios.length === 6 &&
@@ -1796,11 +2080,19 @@ async function main(): Promise<number> {
         exactSet: h5Exact,
         scenarios: h5Scenarios,
       },
+      i2: {
+        total: i2Scenarios.length,
+        passed: i2Scenarios.length - failedI2.length,
+        exactSet: i2Exact,
+        scenarios: i2Scenarios,
+      },
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
         failedH5.length === 0 &&
+        failedI2.length === 0 &&
         h5Exact &&
+        i2Exact &&
         cases.length === 72 &&
         scenarios.length === 7 &&
         demoIntact,
@@ -1815,6 +2107,10 @@ async function main(): Promise<number> {
       ),
       `H5 scenarios: ${report.h5.passed}/6 passed (exact set: ${h5Exact})`,
       ...h5Scenarios.map(
+        (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
+      ),
+      `I2 scenarios: ${report.i2.passed}/1 passed (exact set: ${i2Exact})`,
+      ...i2Scenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
       `demo intact: ${demoIntact}`,

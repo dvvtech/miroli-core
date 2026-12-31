@@ -1,7 +1,14 @@
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import fastifyStatic from "@fastify/static";
-import type { ConfigurationActionErrorResponse, HealthResponse } from "@miroli/shared";
+import type {
+  AccessErrorCode as AccessHttpErrorCode,
+  AccessErrorResponse,
+  AccessSessionResponse,
+  ConfigurationActionErrorResponse,
+  HealthResponse,
+} from "@miroli/shared";
 import {
   SOCKET_EVENTS,
   type ClientToServerEvents,
@@ -11,7 +18,30 @@ import {
 } from "@miroli/shared";
 import Fastify, { type FastifyInstance, type FastifyRequest, type FastifyReply } from "fastify";
 import { Server, type Socket } from "socket.io";
-import { matchesSocketSession, type SocketTransportFacts } from "./display/access.js";
+import {
+  matchesSocketSession,
+  normalizeIpAddress,
+  type SocketTransportFacts,
+} from "./display/access.js";
+import {
+  ACCESS_FILE_NAME,
+  AccessService,
+  AccessStorage,
+  type AccessPermission,
+  type AccessResult,
+} from "./access/index.js";
+import {
+  ACCESS_ACTION_VALUE,
+  RedeemThrottle,
+  clearSessionCookieValue,
+  evaluateHttpTransport,
+  isDirectLocalSocket,
+  isNetworkSocketTransport,
+  readSessionCookie,
+  selectPanelUrl,
+  sessionCookieValue,
+  type HttpTransportFacts,
+} from "./access/transport.js";
 import packageJson from "../package.json" with { type: "json" };
 import {
   ConfigurationManager,
@@ -52,6 +82,10 @@ export interface BuildAppOptions {
    * `parseDevDisplayIps()` (empty outside `NODE_ENV=development`).
    */
   devDisplayIps?: readonly string[];
+  /** Explicit access store path; defaults to `<dataDir>/access/access.json`. */
+  accessStoragePath?: string;
+  /** Explicit LAN address for the panel URL shown on the local screen. */
+  panelAddress?: string | undefined;
 }
 
 export interface BuiltApp {
@@ -65,6 +99,9 @@ export interface BuiltApp {
   displayDiagnostics: DisplayDiagnosticsStore;
   /** Internal targeted widget restarts (MC-003H4); no network entry point. */
   displayCommands: DisplayCommands;
+  /** The one access service of this instance (MC-003I2, internal). */
+  accessService: AccessService;
+  accessStoragePath: string;
   close: () => Promise<void>;
 }
 
@@ -82,6 +119,7 @@ const ACTION_ERRORS = {
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
   const version = options.version ?? packageJson.version;
   const app = Fastify({
+    bodyLimit: 16_384,
     // Fastify logs incoming requests before the handler can reject query parameters.
     logger:
       options.logger === false
@@ -98,6 +136,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   const configurationManager =
     options.configurationManager ??
     new ConfigurationManager(new ConfigurationStorage(options.dataDir ?? resolveDataDir()));
+
+  // One access service per instance (MC-003I2), opened before any request
+  // is admitted. Its store lives in a dedicated `access/` subdirectory of
+  // the data directory — never the configuration document itself — and an
+  // injected manager or temporary dataDir therefore never reads any
+  // owner profile outside that explicit location.
+  const accessStoragePath =
+    options.accessStoragePath ??
+    join(options.dataDir ?? configurationManager.dataDirectory, "access", ACCESS_FILE_NAME);
+  const accessService = new AccessService({
+    storage: new AccessStorage(accessStoragePath),
+  });
+  await accessService.open();
+  const getBackendPort = (): number | undefined => {
+    const address = app.server.address();
+    return address !== null && typeof address === "object" ? address.port : undefined;
+  };
 
   // Configuration routes never leak exception text, stacks or file data.
   const configurationError: NonNullable<Parameters<typeof app.setErrorHandler>[0]> = (
@@ -121,14 +176,419 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   let retryInProgress = false;
   let activeRetry: Promise<void> | undefined;
 
+  // ---------------------------------------------------------- access (I2)
+  const redeemThrottle = new RedeemThrottle();
+  const headerCount = (request: FastifyRequest, name: string): number => {
+    const distinct = request.raw.headersDistinct?.[name];
+    if (distinct !== undefined) return distinct.length;
+    return request.headers[name] === undefined ? 0 : 1;
+  };
+  const httpFacts = (request: FastifyRequest): HttpTransportFacts => ({
+    remoteAddress: request.socket.remoteAddress,
+    localAddress: request.socket.localAddress,
+    host: request.headers.host,
+    origin: request.headers.origin,
+    backendPort: getBackendPort(),
+    hostCount: headerCount(request, "host"),
+    originCount: headerCount(request, "origin"),
+  });
+  const sessionSecretOf = (request: FastifyRequest): string | undefined =>
+    readSessionCookie(request.headers.cookie);
+  const hasAccess = (request: FastifyRequest, permission: AccessPermission): boolean =>
+    accessService.hasPermission(accessService.authenticate(sessionSecretOf(request)), permission);
+  const accessErrorStatus: Record<string, number> = {
+    forbidden: 403,
+    "access-unavailable": 503,
+    "unsupported-media-type": 415,
+    "invalid-body": 400,
+    "not-opened": 503,
+    closed: 503,
+    "storage-blocked": 503,
+    destroyed: 503,
+    "sole-owner": 409,
+    "not-found": 404,
+    "invalid-name": 400,
+    "invalid-target": 409,
+    "invite-unavailable": 409,
+    "invite-expired": 409,
+    "invite-already-active": 409,
+    "invalid-pin": 401,
+    "pin-rate-limited": 429,
+    "device-limit": 409,
+    "storage-not-committed": 503,
+    "transfer-already-pending": 409,
+    "transfer-unavailable": 409,
+  };
+  const sendAccessError = (
+    reply: FastifyReply,
+    code: AccessHttpErrorCode,
+    extra: Partial<AccessErrorResponse> = {},
+  ): FastifyReply => {
+    reply.header("Cache-Control", "no-store");
+    const body: AccessErrorResponse = { code, ...extra };
+    return reply.status(accessErrorStatus[code] ?? 500).send(body);
+  };
+  const sendServiceError = <T>(
+    reply: FastifyReply,
+    result: AccessResult<T>,
+  ): result is Extract<AccessResult<T>, { ok: false }> => {
+    if (result.ok) return false;
+    const { code, attemptsRemaining, lockoutUntil, expiresAt } = result.error;
+    const mapped: Record<string, AccessErrorResponse["code"]> = {
+      "not-opened": "access-unavailable",
+      closed: "access-unavailable",
+      "storage-blocked": "access-unavailable",
+      destroyed: "access-unavailable",
+    };
+    sendAccessError(reply, mapped[code] ?? (code as AccessErrorResponse["code"]), {
+      ...(attemptsRemaining !== undefined ? { attemptsRemaining } : {}),
+      ...(lockoutUntil !== undefined ? { lockoutUntil } : {}),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    });
+    return true;
+  };
+  const isExactBody = (body: unknown, keys: readonly string[]): body is Record<string, unknown> =>
+    typeof body === "object" &&
+    body !== null &&
+    !Array.isArray(body) &&
+    Object.keys(body).length === keys.length &&
+    keys.every((key) => Object.hasOwn(body, key));
+  const hasNoQuery = (request: FastifyRequest): boolean =>
+    request.query !== null &&
+    typeof request.query === "object" &&
+    Object.keys(request.query).length === 0;
+  /** Transport + CSRF gate for state-changing access routes (runs before parsing). */
+  const mutationGate =
+    (actionValue: string) =>
+    async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+      reply.header("Cache-Control", "no-store");
+      if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: true }).allowed) {
+        void sendAccessError(reply, "forbidden");
+        return;
+      }
+      if (
+        headerCount(request, "x-miroli-action") !== 1 ||
+        request.headers["x-miroli-action"] !== actionValue
+      ) {
+        void sendAccessError(reply, "forbidden");
+        return;
+      }
+      const mediaType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
+      if (mediaType !== "application/json") {
+        void sendAccessError(reply, "unsupported-media-type");
+        return;
+      }
+    };
+  const readGate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    reply.header("Cache-Control", "no-store");
+    if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: false }).allowed) {
+      void sendAccessError(reply, "forbidden");
+    }
+  };
+  /** Assigned once Socket.IO exists below; HTTP handlers run only after that. */
+  let broadcastAccessSetup: () => Promise<void> = async () => undefined;
+  const sessionResponseOf = (request: FastifyRequest): AccessSessionResponse => {
+    const principal = accessService.authenticate(sessionSecretOf(request));
+    const status = accessService.getStatus();
+    const authenticated = principal.kind === "device";
+    const transfer = status.ownershipTransfer;
+    return {
+      state: status.state,
+      protectionEnabled: status.protectionEnabled,
+      hasOwner: status.hasOwner,
+      authenticated,
+      device: authenticated
+        ? { id: principal.deviceId, name: principal.name, role: principal.role }
+        : null,
+      inviteAvailable: status.invite !== null,
+      invite: authenticated && principal.role === "owner" ? status.invite : null,
+      ownershipTransfer:
+        authenticated &&
+        transfer !== null &&
+        (transfer.fromDeviceId === principal.deviceId || transfer.toDeviceId === principal.deviceId)
+          ? transfer
+          : null,
+    };
+  };
+
   app.get("/api/v1/health", async (): Promise<HealthResponse> => {
     return { status: "ok", version };
   });
 
   app.get(
+    "/api/v1/access/session",
+    { errorHandler: configurationError, onRequest: readGate },
+    async (request, reply) => {
+      if (!hasNoQuery(request)) return sendAccessError(reply, "invalid-body");
+      const secret = sessionSecretOf(request);
+      const principal = accessService.authenticate(secret);
+      if (principal.kind === "device" && secret !== undefined) {
+        // Sliding renewal for an active trusted device.
+        reply.header("Set-Cookie", sessionCookieValue(secret));
+        accessService.recordActivity(secret);
+      }
+      reply.header("Cache-Control", "no-store");
+      return sessionResponseOf(request);
+    },
+  );
+
+  app.post(
+    "/api/v1/access/redeem",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (!hasNoQuery(request) || !isExactBody(request.body, ["pin", "name"])) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      if (typeof request.body.pin !== "string" || typeof request.body.name !== "string") {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const current = accessService.authenticate(sessionSecretOf(request));
+      if (current.kind === "device") {
+        // Never overwrite a live session of this profile by re-redeeming.
+        reply.header("Cache-Control", "no-store");
+        return { device: { id: current.deviceId, name: current.name, role: current.role } };
+      }
+      const remoteKey = normalizeIpAddress(request.socket.remoteAddress) ?? "unknown";
+      if (!redeemThrottle.allow(remoteKey)) return sendAccessError(reply, "pin-rate-limited");
+      const result = await accessService.redeemInvite(request.body.pin, request.body.name);
+      if (sendServiceError(reply, result)) return;
+      reply.header("Set-Cookie", sessionCookieValue(result.value.sessionSecret));
+      reply.header("Cache-Control", "no-store");
+      accessService.recordActivity(result.value.sessionSecret);
+      void broadcastAccessSetup();
+      return {
+        device: {
+          id: result.value.device.id,
+          name: result.value.device.name,
+          role: result.value.device.role,
+        },
+      };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/logout",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (!hasNoQuery(request) || !isExactBody(request.body, [])) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const secret = sessionSecretOf(request);
+      const result = await accessService.logoutOwnDevice(secret);
+      if (sendServiceError(reply, result)) return;
+      reply.header("Set-Cookie", clearSessionCookieValue());
+      reply.header("Cache-Control", "no-store");
+      return { loggedOut: true };
+    },
+  );
+
+  app.get(
+    "/api/v1/access/devices",
+    { errorHandler: configurationError, onRequest: readGate },
+    async (request, reply) => {
+      if (!hasNoQuery(request)) return sendAccessError(reply, "invalid-body");
+      if (!hasAccess(request, "devices.list")) return sendAccessError(reply, "forbidden");
+      const result = accessService.listDevices(sessionSecretOf(request));
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return { devices: result.value };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/devices/:deviceId/rename",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["name"]) ||
+        typeof request.body.name !== "string"
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.renameDevice(
+        sessionSecretOf(request),
+        (request.params as { deviceId: string }).deviceId,
+        request.body.name,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return {
+        device: {
+          id: result.value.id,
+          name: result.value.name,
+          role: result.value.role,
+        },
+      };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/devices/:deviceId/revoke",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (!hasNoQuery(request) || !isExactBody(request.body, [])) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.revokeDevice(
+        sessionSecretOf(request),
+        (request.params as { deviceId: string }).deviceId,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return { revoked: true };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/revoke-others",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (!hasNoQuery(request) || !isExactBody(request.body, [])) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.revokeOtherDevices(sessionSecretOf(request));
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return { revokedDeviceIds: result.value.revokedDeviceIds };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/invites",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["role"]) ||
+        (request.body.role !== "panel" && request.body.role !== "display")
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.createInvite(sessionSecretOf(request), request.body.role);
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      void broadcastAccessSetup();
+      return { invite: result.value };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/invites/cancel",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (!hasNoQuery(request) || !isExactBody(request.body, [])) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.cancelInvite(sessionSecretOf(request));
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      void broadcastAccessSetup();
+      return { cancelled: true };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/protection",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["protectionEnabled"]) ||
+        typeof request.body.protectionEnabled !== "boolean"
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.setProtectionEnabled(
+        sessionSecretOf(request),
+        request.body.protectionEnabled,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return {
+        protectionEnabled: result.value.protectionEnabled,
+        state: result.value.state,
+      };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/ownership/propose",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["targetDeviceId"]) ||
+        typeof request.body.targetDeviceId !== "string"
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.proposeOwnershipTransfer(
+        sessionSecretOf(request),
+        request.body.targetDeviceId,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return { ownershipTransfer: result.value };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/ownership/accept",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["proposalId"]) ||
+        typeof request.body.proposalId !== "string"
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.acceptOwnershipTransfer(
+        sessionSecretOf(request),
+        request.body.proposalId,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      void broadcastAccessSetup();
+      return { ownershipTransfer: result.value };
+    },
+  );
+
+  app.post(
+    "/api/v1/access/ownership/cancel",
+    { errorHandler: configurationError, onRequest: mutationGate(ACCESS_ACTION_VALUE) },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["proposalId"]) ||
+        typeof request.body.proposalId !== "string"
+      ) {
+        return sendAccessError(reply, "invalid-body");
+      }
+      const result = await accessService.cancelOwnershipTransfer(
+        sessionSecretOf(request),
+        request.body.proposalId,
+      );
+      if (sendServiceError(reply, result)) return;
+      reply.header("Cache-Control", "no-store");
+      return { cancelled: true };
+    },
+  );
+
+  app.get(
     "/api/v1/configuration/status",
-    { errorHandler: configurationError },
-    async (_request, reply) => {
+    { errorHandler: configurationError, onRequest: readGate },
+    async (request, reply) => {
+      if (!hasNoQuery(request)) {
+        reply.header("Cache-Control", "no-store");
+        return reply.status(400).send({ code: ACTION_ERRORS.invalidBody.code });
+      }
+      // Ordinary management: owner/panel, or a guest while protection is off.
+      if (!hasAccess(request, "ordinary.manage")) {
+        reply.header("Cache-Control", "no-store");
+        return reply.status(403).send({ code: ACTION_ERRORS.forbidden.code });
+      }
       reply.header("Cache-Control", "no-store");
       return toConfigurationStatusResponse(configurationManager.getSnapshot());
     },
@@ -139,7 +599,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     // Check access and media type before the default Fastify JSON parser runs.
     onRequest: async (request: FastifyRequest, reply: FastifyReply) => {
       reply.header("Cache-Control", "no-store");
-      if (request.headers["x-miroli-action"] !== "retry")
+      // Permission before any side effect (including the retry itself):
+      // exact Origin transport, ordinary-manage right, action header, JSON.
+      if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: true }).allowed)
+        return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
+      if (!hasAccess(request, "ordinary.manage"))
+        return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
+      if (
+        headerCount(request, "x-miroli-action") !== 1 ||
+        request.headers["x-miroli-action"] !== "retry"
+      )
         return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
       const mediaType = (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase();
       if (mediaType !== "application/json")
@@ -228,11 +697,92 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     process.env.NODE_ENV === "development"
       ? [...(options.devDisplayIps ?? parseDevDisplayIps())]
       : [];
-  const getBackendPort = (): number | undefined => {
-    const address = app.server.address();
-    return address !== null && typeof address === "object" ? address.port : undefined;
+  interface StoredSocketSession {
+    facts: SocketTransportFacts;
+    secret: string | undefined;
+    deviceId: string | undefined;
+  }
+  const sessions = new Map<string, StoredSocketSession>();
+  const pinSockets = new Set<
+    Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>
+  >();
+  const displayDeliveryChecks = new Map<
+    Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
+    () => boolean
+  >();
+  const lastActivityAt = new Map<string, number>();
+  const recordActivityThrottled = (
+    secret: string | undefined,
+    deviceId: string | undefined,
+  ): void => {
+    if (secret === undefined || deviceId === undefined) return;
+    const now = Date.now();
+    const last = lastActivityAt.get(deviceId) ?? 0;
+    if (now - last < 60_000) return;
+    lastActivityAt.set(deviceId, now);
+    accessService.recordActivity(secret);
   };
-  const sessions = new Map<string, SocketTransportFacts>();
+
+  // Local-screen setup channel (MC-003I2): only direct-local display
+  // sockets (added in the connection handler) ever receive a PIN. The
+  // payload rides its own `access:setup` event — never display:state,
+  // diagnostics or a broadcast. Generations stop stale refreshes from
+  // resurrecting a cleared code.
+  let setupGeneration = 0;
+  let setupTimer: ReturnType<typeof setTimeout> | undefined;
+  const computeSetupPayload = async (): Promise<{
+    generation: number;
+    pin: string | null;
+    role: "owner" | "panel" | "display" | null;
+    panelUrl: string | null;
+    expiresAt: string | null;
+  }> => {
+    const panelUrl =
+      selectPanelUrl({ explicitAddress: options.panelAddress, port: getBackendPort() }) ?? null;
+    const result = await accessService.readActivePinForLocalDisplay();
+    const view = result.ok ? result.value : undefined;
+    if (view === undefined) {
+      return { generation: setupGeneration, pin: null, role: null, panelUrl, expiresAt: null };
+    }
+    return {
+      generation: setupGeneration,
+      pin: view.pin,
+      role: view.role,
+      panelUrl,
+      expiresAt: view.expiresAt,
+    };
+  };
+  const scheduleSetupRefresh = (expiresAt: string | null): void => {
+    if (setupTimer !== undefined) {
+      clearTimeout(setupTimer);
+      setupTimer = undefined;
+    }
+    if (expiresAt === null) return;
+    const generation = setupGeneration;
+    const delay = Math.max(0, Date.parse(expiresAt) - Date.now() + 100);
+    setupTimer = setTimeout(() => {
+      setupTimer = undefined;
+      if (generation !== setupGeneration) return;
+      void broadcastAccessSetup();
+    }, delay);
+    setupTimer.unref?.();
+  };
+  broadcastAccessSetup = async (): Promise<void> => {
+    setupGeneration += 1;
+    const payload = await computeSetupPayload();
+    for (const target of pinSockets) {
+      if (target.connected) target.emit(SOCKET_EVENTS.accessSetup, payload);
+    }
+    scheduleSetupRefresh(payload.expiresAt);
+  };
+  const sendSetupTo = async (
+    target: Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
+  ): Promise<void> => {
+    const payload = await computeSetupPayload();
+    if (target.connected) target.emit(SOCKET_EVENTS.accessSetup, payload);
+    scheduleSetupRefresh(payload.expiresAt);
+  };
+
   const transportFacts = (request: IncomingMessage): SocketTransportFacts => ({
     remoteAddress: request.socket.remoteAddress,
     localAddress: request.socket.localAddress,
@@ -244,6 +794,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   let deliveryClosing = false;
 
   let io: Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
+  let unsubscribeAccess: (() => void) | undefined;
   try {
     io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(
       app.server,
@@ -270,19 +821,46 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         if (deliveryClosing) return next(new Error("socket transport is closing"));
         const facts = transportFacts(request);
         const deny = () => next(new Error("socket transport forbidden"));
-        if (!evaluateSocketTransport(facts).allowed) return deny();
+        const network = !evaluateSocketTransport(facts).allowed && isNetworkSocketTransport(facts);
+        if (!evaluateSocketTransport(facts).allowed && !network) return deny();
         // Node may collapse repeated Host headers in request.headers.
         const headers = request.headersDistinct;
         if (headers.host?.length !== 1 || (headers.origin?.length ?? 0) > 1) return deny();
+        if ((headers.cookie?.length ?? 0) > 1) return deny();
         let ids: string[];
+        let kinds: string[];
         try {
-          ids = new URL(request.url ?? "", "http://internal.invalid").searchParams.getAll("sid");
+          const url = new URL(request.url ?? "", "http://internal.invalid");
+          ids = url.searchParams.getAll("sid");
+          kinds = url.searchParams.getAll("kind");
         } catch {
           return deny();
         }
+        const secret = readSessionCookie(request.headers.cookie);
+        const principal = secret === undefined ? undefined : accessService.authenticate(secret);
         if (ids.length > 0) {
           const first = ids.length === 1 && ids[0] ? sessions.get(ids[0]) : undefined;
-          if (!first || !matchesSocketSession(first, facts)) return deny();
+          if (!first || !matchesSocketSession(first.facts, facts)) return deny();
+          // Session continuity: the profile bound at handshake cannot be
+          // swapped mid-connection, and a revoked device loses transport.
+          if (first.secret !== secret) return deny();
+          if (secret !== undefined) {
+            if (principal?.kind !== "device") return deny();
+            if (first.deviceId !== undefined && first.deviceId !== principal.deviceId)
+              return deny();
+          }
+        } else if (network) {
+          // A network peer reaches Socket.IO only with a trusted device
+          // session (panel or additional display); guests stay on loopback
+          // or wait for protection to be switched off explicitly.
+          if (principal?.kind !== "device") return deny();
+          if (
+            kinds.includes("display") &&
+            principal.role !== "display" &&
+            principal.role !== "owner" &&
+            principal.role !== "panel"
+          )
+            return deny();
         }
         next();
       },
@@ -293,42 +871,129 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (deliveryClosing) return;
       const id = sessionIds.get(connection.request);
       if (!id) return;
-      sessions.set(id, transportFacts(connection.request));
+      const secret = readSessionCookie(connection.request.headers.cookie);
+      const principal = secret === undefined ? undefined : accessService.authenticate(secret);
+      sessions.set(id, {
+        facts: transportFacts(connection.request),
+        secret,
+        deviceId: principal?.kind === "device" ? principal.deviceId : undefined,
+      });
       connection.once("close", () => sessions.delete(id));
+    });
+
+    // Access-change fan-out (MC-003I2): revoked devices lose their
+    // sockets immediately, guest panels lose theirs when protection is
+    // enabled or storage blocks, and surviving panels re-read state.
+    unsubscribeAccess = accessService.subscribeAccessChange((event) => {
+      const affected = new Set(event.affectedDeviceIds);
+      for (const client of [...io.sockets.sockets.values()]) {
+        const deviceId = client.data.deviceId;
+        if (
+          (event.type === "device-revoked" || event.type === "devices-revoked") &&
+          deviceId !== undefined &&
+          affected.has(deviceId)
+        ) {
+          client.emit(SOCKET_EVENTS.accessRevoked, { reason: "revoked" });
+          client.disconnect(true);
+          continue;
+        }
+        if (event.type === "storage-blocked" && deviceId !== undefined) {
+          client.emit(SOCKET_EVENTS.accessRevoked, { reason: "storage-blocked" });
+          client.disconnect(true);
+          continue;
+        }
+        if (
+          (event.type === "storage-blocked" ||
+            (event.type === "protection-changed" && event.protectionEnabled)) &&
+          deviceId === undefined &&
+          client.data.clientKind === "control-panel"
+        ) {
+          client.disconnect(true);
+          continue;
+        }
+        if (deviceId !== undefined && client.data.clientKind === "control-panel") {
+          client.emit(SOCKET_EVENTS.accessChanged, { reason: event.type });
+        }
+      }
+      if (
+        event.type === "device-added" ||
+        event.type === "device-revoked" ||
+        event.type === "devices-revoked" ||
+        event.type === "ownership-transferred" ||
+        event.type === "storage-blocked"
+      ) {
+        void broadcastAccessSetup();
+      }
     });
 
     io.on("connection", (socket) => {
       const kind = resolveClientKind(socket.handshake.query.kind, socket.request.url);
       socket.data.clientKind = kind;
+      const engineId = sessionIds.get(socket.request);
+      const stored = engineId ? sessions.get(engineId) : undefined;
+      const secret = stored?.secret;
+      const principal = secret === undefined ? undefined : accessService.authenticate(secret);
+      if (principal?.kind === "device") {
+        socket.data.deviceId = principal.deviceId;
+        accessService.setDeviceConnected(principal.deviceId, true, socket.id);
+        recordActivityThrottled(secret, principal.deviceId);
+      }
       app.log.info({ socketId: socket.id, clientKind: socket.data.clientKind }, "socket connected");
 
       // Display delivery is admitted separately from role recognition and
       // re-evaluated against the original handshake facts before every
       // emission (first snapshot included). Non-display and ineligible
-      // sockets get no subscription at all.
+      // sockets get no subscription at all. Three distinct rights:
+      // local/dev delivery (with H3/H4), network trusted-display view
+      // (delivery only), and the local PIN screen (direct local only).
       let cleanupDelivery: (() => void) | undefined;
       let cleanupDiagnostics: (() => void) | undefined;
       let cleanupCommands: (() => void) | undefined;
       if (kind === "display") {
-        const id = sessionIds.get(socket.request);
-        const canDeliver = (): boolean => {
-          const facts = id ? sessions.get(id) : undefined;
+        const id = engineId;
+        const localFacts = (): SocketTransportFacts | undefined => {
+          const entry = id ? sessions.get(id) : undefined;
+          return entry ? { ...entry.facts, backendPort: getBackendPort() } : undefined;
+        };
+        const canDeliverLocal = (): boolean => {
+          const facts = localFacts();
           return (
             !deliveryClosing &&
             socket.connected &&
             facts !== undefined &&
-            evaluateSocketTransport({ ...facts, backendPort: getBackendPort() }).displayEligible
+            evaluateSocketTransport(facts).displayEligible
           );
         };
-        if (canDeliver()) {
+        const canDeliverNetwork = (): boolean => {
+          if (deliveryClosing || !socket.connected || secret === undefined) return false;
+          const facts = localFacts();
+          if (facts === undefined || !isNetworkSocketTransport(facts)) return false;
+          const fresh = accessService.authenticate(secret);
+          return (
+            fresh.kind === "device" &&
+            fresh.role === "display" &&
+            socket.data.deviceId === fresh.deviceId &&
+            accessService.hasPermission(fresh, "display.view")
+          );
+        };
+        const canDeliver = (): boolean => canDeliverLocal() || canDeliverNetwork();
+        displayDeliveryChecks.set(socket, canDeliver);
+        const directLocal =
+          stored !== undefined &&
+          isDirectLocalSocket({ ...stored.facts, backendPort: getBackendPort() });
+        if (directLocal) {
+          pinSockets.add(socket);
+          void sendSetupTo(socket);
+        }
+        if (canDeliverLocal()) {
           // Diagnostics reception is installed before the first state
           // emission (H-D6): the connection exists, its handlers are
           // bound, and only then does delivery synchronously install
           // the expected pair before every send.
           const diagnosticsConnection = displayDiagnostics.createConnection({
-            canParticipate: canDeliver,
+            canParticipate: canDeliverLocal,
             sendResync: (payload) => {
-              if (!canDeliver()) return;
+              if (!canDeliverLocal()) return;
               socket.emit(SOCKET_EVENTS.displayDiagnosticsResync, payload);
             },
           });
@@ -346,11 +1011,23 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
             onBeforeSend: (state) => diagnosticsConnection.noteSent(state),
             onSendFailed: (state) => diagnosticsConnection.noteSentFailed(state),
           });
+        } else if (canDeliverNetwork()) {
+          // Trusted network display: current page only — no diagnostics,
+          // no restart participation, no PIN screen, no admin actions.
+          cleanupDelivery = attachDisplayDelivery(socket, displayStateService, canDeliver);
         }
       }
 
       socket.on(SOCKET_EVENTS.screenTestRequest, (payload: ScreenTestRequestPayload) => {
-        if (socket.data.clientKind !== "control-panel") {
+        // Both sides are re-checked: the sender needs ordinary-manage
+        // rights right now, and each target display must currently be
+        // deliverable (local or trusted-network) — never role-only.
+        const sender = secret === undefined ? undefined : accessService.authenticate(secret);
+        const senderMay =
+          !(secret !== undefined && sender?.kind !== "device") &&
+          accessService.hasPermission(sender ?? { kind: "unknown" }, "ordinary.manage") &&
+          (sender?.kind !== "device" || sender.deviceId === socket.data.deviceId);
+        if (socket.data.clientKind !== "control-panel" || !senderMay) {
           app.log.info(
             { socketId: socket.id, clientKind: socket.data.clientKind },
             "ignored screen test",
@@ -361,9 +1038,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           requestedAt: typeof payload?.requestedAt === "number" ? payload.requestedAt : Date.now(),
         };
         for (const client of io.sockets.sockets.values()) {
-          if (client.data.clientKind === "display") {
-            client.emit(SOCKET_EVENTS.screenTest, packet);
-          }
+          if (client.data.clientKind !== "display") continue;
+          if (displayDeliveryChecks.get(client)?.() !== true) continue;
+          client.emit(SOCKET_EVENTS.screenTest, packet);
         }
       });
 
@@ -371,6 +1048,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         cleanupCommands?.();
         cleanupDelivery?.();
         cleanupDiagnostics?.();
+        pinSockets.delete(socket);
+        displayDeliveryChecks.delete(socket);
+        if (principal?.kind === "device") {
+          accessService.setDeviceConnected(principal.deviceId, false, socket.id);
+        }
         app.log.info(
           { socketId: socket.id, clientKind: socket.data.clientKind },
           "socket disconnected",
@@ -378,6 +1060,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       });
     });
   } catch (error) {
+    unsubscribeAccess?.();
+    if (setupTimer !== undefined) clearTimeout(setupTimer);
+    accessService.destroy();
     displayCommands.destroy();
     displayDiagnostics.destroy();
     displayStateService.destroy();
@@ -395,6 +1080,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // manager subscription and every per-socket listener exactly once,
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
+      unsubscribeAccess?.();
+      if (setupTimer !== undefined) {
+        clearTimeout(setupTimer);
+        setupTimer = undefined;
+      }
+      pinSockets.clear();
+      displayDeliveryChecks.clear();
+      lastActivityAt.clear();
+      redeemThrottle.clear();
       sessions.clear();
       displayCommands.destroy();
       displayDiagnostics.destroy();
@@ -404,6 +1098,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (activeRetry) await activeRetry.catch(() => undefined);
       await new Promise<void>((resolve) => io.close(() => resolve()));
       await app.close();
+      // In-flight access writes were awaited by app.close above.
+      accessService.destroy();
     })();
     return closing;
   };
@@ -416,6 +1112,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     displayStateService,
     displayDiagnostics,
     displayCommands,
+    accessService,
+    accessStoragePath,
     close,
   };
 }

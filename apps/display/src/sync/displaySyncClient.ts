@@ -18,6 +18,8 @@ import { io, type Socket } from "socket.io-client";
 import {
   SOCKET_EVENTS,
   parseDisplayState,
+  type AccessRevokedPayload,
+  type AccessSetupPayload,
   type ClientToServerEvents,
   type DisplayReadyState,
   type DisplayState,
@@ -108,6 +110,16 @@ export interface DisplaySyncClientOptions {
   onStateChange?: (snapshot: DisplaySyncSnapshot) => void;
   /** Called for each `screen:test` event on the live connection. */
   onScreenTest?: (payload: ScreenTestPayload) => void;
+  /**
+   * Local-screen setup channel (MC-003I2): PIN/URL updates arrive only
+   * on the verified direct-local display socket. `pin: null` clears.
+   */
+  onAccessSetup?: (payload: AccessSetupPayload) => void;
+  /**
+   * This display's own session was revoked (MC-003I2): the consumer
+   * clears the shown page. A plain network loss never fires this.
+   */
+  onAccessRevoked?: (payload: AccessRevokedPayload) => void;
   /**
    * Local diagnostics source (MC-003H3): when present, the client
    * publishes the applied page's diagnostics on its own socket.
@@ -203,6 +215,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   readonly #onPage: DisplaySyncClientOptions["onPage"];
   readonly #onStateChange: DisplaySyncClientOptions["onStateChange"];
   readonly #onScreenTest: DisplaySyncClientOptions["onScreenTest"];
+  readonly #onAccessSetup: DisplaySyncClientOptions["onAccessSetup"];
+  readonly #onAccessRevoked: DisplaySyncClientOptions["onAccessRevoked"];
   readonly #diagnostics: DisplayDiagnosticsPublisher | undefined;
   readonly #restart: DisplayRestartCoordinator;
   #currentSocket: DisplaySyncSocketLike | undefined;
@@ -302,6 +316,38 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     }
   };
 
+  readonly #handleAccessSetup: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    if (args.length !== 1) return;
+    const payload = args[0] as Partial<AccessSetupPayload> | null;
+    if (typeof payload !== "object" || payload === null) return;
+    const { generation, pin, role, panelUrl, expiresAt } = payload;
+    if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
+      return;
+    if (pin !== null && (typeof pin !== "string" || !/^\d{6}$/.test(pin))) return;
+    if (role !== null && role !== "owner" && role !== "panel" && role !== "display") return;
+    if (panelUrl !== null && typeof panelUrl !== "string") return;
+    if (expiresAt !== null && typeof expiresAt !== "string") return;
+    if ((pin === null) !== (expiresAt === null)) return;
+    try {
+      this.#onAccessSetup?.({ generation, pin, role, panelUrl, expiresAt });
+    } catch {
+      /* A consumer failure must not disturb synchronisation. */
+    }
+  };
+
+  readonly #handleAccessRevoked: SocketHandler = (...args: unknown[]) => {
+    if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
+    const payload = args[0] as Partial<AccessRevokedPayload> | null;
+    if (typeof payload !== "object" || payload === null) return;
+    if (payload.reason !== "revoked" && payload.reason !== "storage-blocked") return;
+    try {
+      this.#onAccessRevoked?.({ reason: payload.reason });
+    } catch {
+      /* A consumer failure must not disturb synchronisation. */
+    }
+  };
+
   readonly #handleDiagnosticsResync: SocketHandler = (...args: unknown[]) => {
     if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
     try {
@@ -338,6 +384,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#onPage = options.onPage;
     this.#onStateChange = options.onStateChange;
     this.#onScreenTest = options.onScreenTest;
+    this.#onAccessSetup = options.onAccessSetup;
+    this.#onAccessRevoked = options.onAccessRevoked;
     const url = options.url;
     const createSocket = options.createSocket ?? defaultCreateSocket;
     this.#createSocket = () =>
@@ -497,6 +545,8 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     bind("connect_error", this.#handleConnectError);
     bind(SOCKET_EVENTS.displayState, this.#handleDisplayState);
     bind(SOCKET_EVENTS.screenTest, this.#handleScreenTest);
+    bind(SOCKET_EVENTS.accessSetup, this.#handleAccessSetup);
+    bind(SOCKET_EVENTS.accessRevoked, this.#handleAccessRevoked);
     // Installed with the other handlers before connect (H-D7).
     bind(SOCKET_EVENTS.displayDiagnosticsResync, this.#handleDiagnosticsResync);
     // Restart messages likewise, before connect (MC-003H4): an offer

@@ -8,6 +8,7 @@ import { SOCKET_EVENTS, type DisplayState, type ScreenTestPayload } from "@mirol
 import { io as clientIo, type Socket } from "socket.io-client";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 import { createDefaultConfiguration, PRIMARY_FILE_NAME } from "../src/configuration/index.js";
 
 const PAGE_A = "83bf1634-35fe-4fd7-9523-65b0617d0186";
@@ -18,6 +19,7 @@ const PANEL_VITE_PORT = 5173;
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 let built: BuiltApp | undefined;
+let ownerSecret: string | undefined;
 const clients: Socket[] = [];
 let viteChildren: ChildProcess[] = [];
 const tempDirs: string[] = [];
@@ -52,6 +54,7 @@ async function startBackend(): Promise<{ address: string; port: number }> {
     { id: PAGE_B, name: "B", background: { color: "#111111" }, widgets: [] },
   ];
   await writeFile(join(dir, PRIMARY_FILE_NAME), JSON.stringify(config));
+  ownerSecret = await prepareOwnerAccess(dir);
   built = await buildApp({ logger: false, dataDir: dir, devDisplayIps: [] });
   const address = await built.app.listen({ host: "127.0.0.1", port: 0 });
   return { address, port: Number(new URL(address).port) };
@@ -278,6 +281,7 @@ describe("real Vite proxy delivery (D9)", () => {
       const panel = await connectThrough(panelVite.origin, {
         kind: "control-panel",
         transports: ["websocket"],
+        extraHeaders: { Cookie: sessionCookieHeader(ownerSecret!) },
       });
       await waitFor(() => panel.socket.connected, "panel connected through proxy");
       await new Promise((resolve) => setTimeout(resolve, 200));

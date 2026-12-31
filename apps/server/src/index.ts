@@ -18,6 +18,7 @@ async function main(): Promise<void> {
   const config = parseServerConfig();
   const built = await buildApp({
     configurationManager: new ConfigurationManager(new ConfigurationStorage(resolveDataDir())),
+    panelAddress: config.panelAddress,
     logger: true,
     staticDirs: {
       ...(existsSync(controlPanelDir) ? { controlPanelDir } : {}),

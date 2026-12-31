@@ -6,8 +6,11 @@ import { io as clientIo, type Socket } from "socket.io-client";
 import { SOCKET_EVENTS } from "@miroli/shared";
 import packageJson from "../package.json" with { type: "json" };
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 
 let built: BuiltApp | undefined;
+let ownerSecret: string | undefined;
+let lastDataDir: string | undefined;
 const clients: Socket[] = [];
 const tempDirs: string[] = [];
 
@@ -21,8 +24,10 @@ afterEach(async () => {
 });
 
 async function testApp(extra: Parameters<typeof buildApp>[0] = {}): Promise<BuiltApp> {
-  const dir = mkdtempSync(join(tmpdir(), "miroli-app-data-"));
-  tempDirs.push(dir);
+  const dir = extra.dataDir ?? mkdtempSync(join(tmpdir(), "miroli-app-data-"));
+  if (extra.dataDir === undefined) tempDirs.push(dir);
+  ownerSecret = await prepareOwnerAccess(dir);
+  lastDataDir = dir;
   return buildApp({ logger: false, dataDir: dir, ...extra });
 }
 
@@ -36,6 +41,9 @@ function connectClient(origin: string, kind?: string): Promise<Socket> {
     query: kind ? { kind } : {},
     transports: ["websocket"],
     reconnection: false,
+    ...(kind === "control-panel" && ownerSecret !== undefined
+      ? { extraHeaders: { Cookie: sessionCookieHeader(ownerSecret) } }
+      : {}),
   });
   clients.push(socket);
   return new Promise((resolve, reject) => {
@@ -67,6 +75,9 @@ function connectReconnectingClient(origin: string, kind: string): Promise<Socket
     reconnectionAttempts: Infinity,
     reconnectionDelay: 100,
     reconnectionDelayMax: 500,
+    ...(kind === "control-panel" && ownerSecret !== undefined
+      ? { extraHeaders: { Cookie: sessionCookieHeader(ownerSecret) } }
+      : {}),
   });
   clients.push(socket);
   return withTimeout(
@@ -175,7 +186,9 @@ describe("reconnection after backend shutdown", () => {
     await withTimeout(built.close(), 5_000, "repeated backend close (idempotent)");
     built = undefined;
 
-    const restart = await testApp();
+    // Same data directory (and thus the same owner session) across the
+    // simulated restart, like a real backend restart on one mirror.
+    const restart = await testApp({ dataDir: lastDataDir as string });
     built = restart;
     const restartedAddress = await restart.app.listen({ host: "127.0.0.1", port });
     expect(restartedAddress).toBe(`http://127.0.0.1:${port}`);

@@ -12,6 +12,7 @@ import {
 import { io as clientIo, type Socket } from "socket.io-client";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 import {
   createDefaultConfiguration,
   DEFAULT_WIDGET_STYLE,
@@ -33,6 +34,7 @@ const WIDGET = "c07ad522-7a8a-4043-829d-e40c4e6d2234";
 const AT = "2026-01-15T10:00:05.000Z";
 
 let apps: BuiltApp[] = [];
+let ownerSecret: string | undefined;
 const clients: Socket[] = [];
 const syncClients: DisplaySyncClient[] = [];
 const tempDirs: string[] = [];
@@ -82,6 +84,7 @@ async function startApp(): Promise<{ built: BuiltApp; address: string }> {
   const dir = await mkdtemp(join(tmpdir(), "miroli-diag-delivery-"));
   tempDirs.push(dir);
   await writeFile(join(dir, PRIMARY_FILE_NAME), JSON.stringify(baseConfig(8)));
+  ownerSecret = await prepareOwnerAccess(dir);
   const built = await buildApp({ logger: false, dataDir: dir });
   apps.push(built);
   const address = await built.app.listen({ host: "127.0.0.1", port: 0 });
@@ -114,6 +117,9 @@ function connectRaw(address: string, kind?: string): Tracked {
     timeout: 5000,
     transports: ["websocket"],
     ...(kind !== undefined ? { query: { kind } } : {}),
+    ...(kind === "control-panel" && ownerSecret !== undefined
+      ? { extraHeaders: { Cookie: sessionCookieHeader(ownerSecret) } }
+      : {}),
   });
   clients.push(socket);
   const tracked: Tracked = { socket, states: [], resyncs: [], otherDiagnostics: [] };

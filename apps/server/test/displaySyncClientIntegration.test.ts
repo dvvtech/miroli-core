@@ -10,6 +10,7 @@ import {
 import { io as clientIo } from "socket.io-client";
 import { afterEach, describe, expect, it } from "vitest";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 import {
   createDefaultConfiguration,
   DEFAULT_WIDGET_STYLE,
@@ -27,6 +28,7 @@ const PAGE_B = "83bf1634-35fe-4fd7-9523-65b0617d0187";
 const WIDGET = "c07ad522-7a8a-4043-829d-e40c4e6d2234";
 
 const clients: DisplaySyncClient[] = [];
+let ownerSecret: string | undefined;
 const apps: BuiltApp[] = [];
 const tempDirs: string[] = [];
 
@@ -79,6 +81,7 @@ async function startApp(
   dir: string,
   port = 0,
 ): Promise<{ built: BuiltApp; address: string; port: number }> {
+  ownerSecret = await prepareOwnerAccess(dir);
   const built = await buildApp({ logger: false, dataDir: dir });
   apps.push(built);
   const address = await built.app.listen({ host: "127.0.0.1", port });
@@ -133,6 +136,9 @@ async function emitScreenTest(address: string, requestedAt: number): Promise<voi
     reconnection: false,
     transports: ["websocket"],
     query: { kind: "control-panel" },
+    ...(ownerSecret !== undefined
+      ? { extraHeaders: { Cookie: sessionCookieHeader(ownerSecret) } }
+      : {}),
   });
   try {
     panel.connect();
@@ -213,7 +219,12 @@ describe("display sync client against a real backend", () => {
     await writeFile(join(dir, PRIMARY_FILE_NAME), JSON.stringify(baseConfig(8)));
     const response = await fetch(`${address}/api/v1/configuration/retry`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+      headers: {
+        "content-type": "application/json",
+        "x-miroli-action": "retry",
+        ...(ownerSecret !== undefined ? { Cookie: sessionCookieHeader(ownerSecret) } : {}),
+        Origin: new URL(address).origin,
+      },
       body: "{}",
     });
     expect(response.status).toBe(200);

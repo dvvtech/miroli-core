@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { io as clientIo, type Socket } from "socket.io-client";
 import { SOCKET_EVENTS } from "@miroli/shared";
 import { buildApp, type BuiltApp } from "../src/app.js";
+import { prepareOwnerAccess, sessionCookieHeader } from "./accessFixture.js";
 import { runConfigInit } from "../src/configInit.js";
 import {
   ConfigurationManager,
@@ -17,6 +18,11 @@ import {
 } from "../src/configuration/index.js";
 
 let built: BuiltApp | undefined;
+let ownerSecret: string | undefined;
+const ownerHeaders = (): Record<string, string> => ({
+  ...(ownerSecret !== undefined ? { cookie: sessionCookieHeader(ownerSecret) } : {}),
+  origin: "http://localhost:80",
+});
 const clients: Socket[] = [];
 const roots: string[] = [];
 
@@ -75,19 +81,30 @@ async function appWithManager(
   manager: ConfigurationManager,
   extra: Parameters<typeof buildApp>[0] = {},
 ): Promise<BuiltApp> {
+  // Real owner session in the manager's own data directory (the access
+  // store lives in its access/ subdirectory, invisible to config checks).
+  ownerSecret = await prepareOwnerAccess(manager.dataDirectory);
   built = await buildApp({ logger: false, configurationManager: manager, ...extra });
   return built;
 }
 
 function getStatus(app: BuiltApp) {
-  return app.app.inject({ method: "GET", url: "/api/v1/configuration/status" });
+  return app.app.inject({
+    method: "GET",
+    url: "/api/v1/configuration/status",
+    headers: { ...ownerHeaders() },
+  });
 }
 
 function postRetry(app: BuiltApp, url = "/api/v1/configuration/retry") {
   return app.app.inject({
     method: "POST",
     url,
-    headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+    headers: {
+      "content-type": "application/json",
+      "x-miroli-action": "retry",
+      ...ownerHeaders(),
+    },
     payload: "{}",
   });
 }
@@ -122,13 +139,15 @@ describe("startup on a new/missing data directory", () => {
       role: "primary",
       stage: "stat",
     });
-    expect(await exists(dir)).toBe(false);
+    // Only the access/ subdirectory exists now; no configuration file is created.
+    expect(await exists(paths(dir).primary)).toBe(false);
 
     const retry = await postRetry(app);
     expect(retry.statusCode).toBe(200);
     expect(retry.headers["cache-control"]).toBe("no-store");
     expect(retry.json()).toMatchObject({ status: "recovery", code: "initialization-not-allowed" });
-    expect(await exists(dir)).toBe(false);
+    // Only the access/ subdirectory exists now; no configuration file is created.
+    expect(await exists(paths(dir).primary)).toBe(false);
 
     await app.close();
     built = undefined;
@@ -140,7 +159,7 @@ describe("startup on a new/missing data directory", () => {
         errorLog: () => {},
       }),
     ).toBe(0);
-    expect(await readdir(dir)).toEqual([PRIMARY_FILE_NAME]);
+    expect((await readdir(dir)).sort()).toEqual(["access", PRIMARY_FILE_NAME].sort());
     const created = JSON.parse(await readFile(paths(dir).primary, "utf8")) as {
       schemaVersion: number;
       revision: number;
@@ -287,7 +306,9 @@ describe("restart persistence", () => {
     expect(snapshot2.version.generationId).not.toBe(generation1.version.generationId);
     expect(snapshot2.configuration.activePageId).toBe(pageId);
     expect(snapshot2.configuration.device.name).toBe("Прихожая");
-    expect(await readdir(dir)).toEqual([PRIMARY_FILE_NAME, BACKUP_FILE_NAME].sort());
+    expect((await readdir(dir)).sort()).toEqual(
+      ["access", PRIMARY_FILE_NAME, BACKUP_FILE_NAME].sort(),
+    );
   });
 });
 
@@ -388,6 +409,9 @@ describe("recovery failures stay available", () => {
           query: { kind },
           transports: ["websocket"],
           reconnection: false,
+          ...(kind === "control-panel" && ownerSecret !== undefined
+            ? { extraHeaders: { Cookie: sessionCookieHeader(ownerSecret) } }
+            : {}),
         });
         clients.push(socket);
         socket.on("connect", () => resolve(socket));
@@ -609,7 +633,11 @@ describe("API boundaries and confidentiality", () => {
     const wrongType = await app.app.inject({
       method: "POST",
       url: "/api/v1/configuration/retry",
-      headers: { "content-type": "text/plain", "x-miroli-action": "retry" },
+      headers: {
+        "content-type": "text/plain",
+        "x-miroli-action": "retry",
+        ...ownerHeaders(),
+      },
       payload: "{}",
     });
     expect(wrongType.statusCode).toBe(415);
@@ -619,7 +647,11 @@ describe("API boundaries and confidentiality", () => {
       const response = await app.app.inject({
         method: "POST",
         url: "/api/v1/configuration/retry",
-        headers: { "content-type": "application/json", "x-miroli-action": "retry" },
+        headers: {
+          "content-type": "application/json",
+          "x-miroli-action": "retry",
+          ...ownerHeaders(),
+        },
         payload,
       });
       expect(response.statusCode, payload).toBe(400);

@@ -100,6 +100,11 @@ export function mountDisplay(
     resizeTarget: pageContainer,
   });
 
+  let lastPageId: string | undefined;
+  let lastLocale = "ru-RU";
+  let lastTimeZone = "UTC";
+  let lastRotation: 0 | 90 | 180 | 270 = 0;
+
   const createSync = dependencies.createSyncClient ?? createDisplaySyncClient;
   const client: DisplaySyncClient = createSync({
     ...dependencies.syncOptions,
@@ -114,6 +119,10 @@ export function mountDisplay(
     },
     onPage: (ready) => {
       if (destroyed) return;
+      lastPageId = ready.page.id;
+      lastLocale = ready.language;
+      lastTimeZone = ready.timeZone;
+      lastRotation = ready.rotation;
       // Only a page actually handed over here may turn the service
       // layer: rotation of a pending/cancelled frame never applies.
       service.setRotation(ready.rotation);
@@ -132,6 +141,32 @@ export function mountDisplay(
     onScreenTest: () => {
       if (destroyed) return;
       service.showScreenTest();
+    },
+    // MC-003I2: local setup overlay only (server sends it solely to the
+    // verified direct-local display socket); widgets/page untouched.
+    onAccessSetup: (payload) => {
+      if (destroyed) return;
+      service.showAccessSetup(payload);
+    },
+    // Explicit revocation clears the shown page and frees its widgets;
+    // an ordinary network loss keeps them (handled by G4/G6 paths).
+    onAccessRevoked: () => {
+      if (destroyed) return;
+      service.showAccessSetup(null);
+      try {
+        layer.apply({
+          page: {
+            id: lastPageId ?? "00000000-0000-0000-0000-000000000000",
+            background: { color: "#000000" },
+            widgets: [],
+          },
+          locale: lastLocale,
+          timeZone: lastTimeZone,
+          rotation: lastRotation,
+        });
+      } catch {
+        /* Teardown of the revoked page never breaks the screen. */
+      }
     },
     // H3: the applied page's Runtime diagnostics go out on this same
     // socket, only after `layer.apply` above succeeded for the pair.

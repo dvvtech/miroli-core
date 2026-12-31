@@ -380,7 +380,12 @@ export class ConfigurationStorage {
       return { status: "error", stage: "stat", code: "ENOTDIR" };
     }
     try {
-      return { status: "ok", entries: await this.#fs.readdir(this.#directory) };
+      // The separate access store (MC-003I2) lives in the `access/`
+      // subdirectory and is invisible to configuration emptiness checks.
+      const entries = (await this.#fs.readdir(this.#directory)).filter(
+        (entry) => entry !== "access",
+      );
+      return { status: "ok", entries };
     } catch (error) {
       const code = errorCode(error);
       return { status: "error", stage: "read", ...(code ? { code } : {}) };
