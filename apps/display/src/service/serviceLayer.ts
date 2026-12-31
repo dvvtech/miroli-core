@@ -375,7 +375,11 @@ export function createServiceLayer(
       setupQr.width = size;
       setupQr.height = size;
       const ctx = setupQr.getContext("2d");
-      if (ctx === null) return;
+      if (ctx === null) {
+        setupQr.width = 0;
+        setupQr.height = 0;
+        return;
+      }
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, size, size);
       ctx.fillStyle = "#000000";
@@ -387,23 +391,31 @@ export function createServiceLayer(
         }
       }
     } catch {
-      // QR drawing is best-effort: the printed URL and PIN stay readable.
+      // QR drawing is best-effort: the printed URL and PIN stay readable,
+      // but a stale drawing from a previous URL is always removed.
+      setupQr.width = 0;
+      setupQr.height = 0;
     }
   }
 
   function renderSetup(): void {
     const payload = setupPayload;
-    const visible = payload !== null && payload.pin !== null;
+    const visible =
+      payload?.pin != null &&
+      payload.expiresAt !== null &&
+      Date.parse(payload.expiresAt) > Date.now();
     setup.hidden = !visible;
-    if (!visible || payload === null || payload.pin === null) return;
+    if (!visible || !payload?.pin || !payload.expiresAt) {
+      setupPayload = null;
+      setupPin.textContent = "";
+      setupCountdown.textContent = "";
+      setupUrl.textContent = "";
+      setupQrUrl = null;
+      setupQr.width = 0;
+      return;
+    }
     setupPin.textContent = payload.pin;
-    const expired = payload.expiresAt !== null && Date.now() >= Date.parse(payload.expiresAt);
-    setupPin.hidden = expired;
-    setupCountdown.textContent = expired
-      ? "Код истёк, ожидается новый…"
-      : payload.expiresAt !== null
-        ? `Осталось: ${Math.max(0, Math.ceil((Date.parse(payload.expiresAt) - Date.now()) / 1000))} с`
-        : "";
+    setupCountdown.textContent = `Осталось: ${Math.max(1, Math.ceil((Date.parse(payload.expiresAt) - Date.now()) / 1000))} с`;
     if (payload.panelUrl !== null) {
       setupUrl.textContent = payload.panelUrl;
       setupUrl.hidden = false;
@@ -470,7 +482,8 @@ export function createServiceLayer(
       next = screenTestUntil;
     }
     if (setupPayload?.pin !== null && setupPayload?.expiresAt != null) {
-      const setupBoundary = nowFn() + Math.max(0, Date.parse(setupPayload.expiresAt) - Date.now());
+      const setupBoundary =
+        now + Math.min(1000, Math.max(1, Date.parse(setupPayload.expiresAt) - Date.now()));
       if (next === undefined || setupBoundary < next) next = setupBoundary;
     }
     scheduleNext(next);
@@ -543,6 +556,10 @@ export function createServiceLayer(
   return {
     update(snapshot) {
       if (destroyed) return;
+      if (snapshot.status === "disconnected") {
+        setupGeneration = -1;
+        setupPayload = null;
+      }
       lastSnapshot = snapshot;
       refresh();
     },

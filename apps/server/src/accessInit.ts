@@ -1,4 +1,5 @@
-import { join, resolve } from "node:path";
+import { mkdir, readdir, lstat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ACCESS_FILE_NAME, AccessStorage } from "./access/index.js";
 import { resolveDataDir } from "./configuration/index.js";
@@ -23,11 +24,25 @@ export async function runAccessInit(deps: AccessInitDependencies = {}): Promise<
   let storage = deps.storage;
   if (storage === undefined) {
     try {
+      if (!process.env.MIROLI_DATA_DIR?.trim()) throw new Error("Missing explicit directory");
       storage = new AccessStorage(join(resolveDataDir(), "access", ACCESS_FILE_NAME));
     } catch {
       errorLog("Invalid data directory for access preparation.");
       return 1;
     }
+  }
+  // Reserve the access directory once. Losing just the file never reopens setup.
+  const accessDir = dirname(storage.filePath);
+  const root = dirname(accessDir);
+  try {
+    if (!(await lstat(root)).isDirectory() || (await readdir(root)).length !== 0) {
+      errorLog("Use a new empty isolated data directory.");
+      return 1;
+    }
+    await mkdir(accessDir, { mode: 0o700 });
+  } catch {
+    errorLog("Could not reserve a new isolated access directory.");
+    return 1;
   }
   const result = await storage.prepareNew();
   switch (result.status) {

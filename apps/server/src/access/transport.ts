@@ -43,26 +43,45 @@ export type HttpTransportDecision =
   | { allowed: false; reason: "remote-address" | "host" | "origin" | "port" };
 
 /**
- * Reads the single session cookie. Duplicate `miroli_session` cookies or
- * a malformed Cookie header yield `undefined` (fail closed: a duplicated
- * cookie never picks a winner).
+ * Tri-state session cookie parse (MC-003I2-R1): absent, present with a
+ * single well-formed secret, or ambiguous/invalid (duplicate name,
+ * malformed part, empty or whitespace-bearing value). Ambiguous is a
+ * hard failure — it must never silently degrade to "no cookie" (guest).
  */
-export function readSessionCookie(header: string | string[] | undefined): string | undefined {
-  if (typeof header !== "string" || header === "") return undefined;
+export type SessionCookieParse =
+  { state: "absent" } | { state: "present"; secret: string } | { state: "invalid" };
+
+export function parseSessionCookie(header: string | string[] | undefined): SessionCookieParse {
+  if (Array.isArray(header))
+    return header.length === 0 ? { state: "absent" } : { state: "invalid" };
+  const secret = readSessionCookieRaw(header);
+  if (secret === null) return { state: "absent" };
+  if (secret === "") return { state: "invalid" };
+  return { state: "present", secret };
+}
+
+function readSessionCookieRaw(header: string | undefined): string | null {
+  if (header === undefined || header === "") return null;
   let found: string | undefined;
   for (const part of header.split(";")) {
     const trimmed = part.trim();
     if (trimmed === "") continue;
     const eq = trimmed.indexOf("=");
-    if (eq <= 0) return undefined;
+    if (eq <= 0) return "";
     const name = trimmed.slice(0, eq).trim();
     const value = trimmed.slice(eq + 1).trim();
     if (name !== SESSION_COOKIE_NAME) continue;
-    if (found !== undefined) return undefined;
-    if (value === "" || /[\s;,]/.test(value)) return undefined;
+    if (found !== undefined) return "";
+    if (value === "" || /[\s;,]/.test(value)) return "";
     found = value;
   }
-  return found;
+  return found ?? null;
+}
+
+/** Legacy single-secret read: ambiguous cookies read as absent here; callers needing the distinction use parseSessionCookie. */
+export function readSessionCookie(header: string | string[] | undefined): string | undefined {
+  const parsed = parseSessionCookie(header);
+  return parsed.state === "present" ? parsed.secret : undefined;
 }
 
 export function sessionCookieValue(secret: string): string {
@@ -114,9 +133,35 @@ export function evaluateHttpTransport(
     if (host.port !== facts.backendPort) return deny("port");
   }
 
+  // Loopback dev allowance (MC-003I2-R1): the Vite /api proxy rewrites
+  // Host to the backend authority while Origin keeps the dev-server
+  // authority. Both loopback (backend or known Vite port) is accepted;
+  // the proxy never rewrites Origin itself, and a network peer gets no
+  // such allowance (loopback branch only).
+  const loopbackDevOrigin =
+    loopback &&
+    facts.origin !== undefined &&
+    (() => {
+      const origin = parseOriginAuthority(facts.origin);
+      if (origin === undefined || !["127.0.0.1", "localhost", "::1"].includes(origin.hostname)) {
+        return false;
+      }
+      const devPorts = [CONTROL_PANEL_VITE_PORT, DISPLAY_VITE_PORT];
+      if (facts.backendPort !== undefined) devPorts.push(facts.backendPort);
+      return devPorts.includes(origin.port) && devPorts.includes(host.port);
+    })();
   if (options.requireOrigin) {
-    if (facts.origin === undefined || !originMatchesHost(facts.origin, host)) return deny("origin");
-  } else if (facts.origin !== undefined && !originMatchesHost(facts.origin, host)) {
+    if (
+      facts.origin === undefined ||
+      (!originMatchesHost(facts.origin, host) && !loopbackDevOrigin)
+    ) {
+      return deny("origin");
+    }
+  } else if (
+    facts.origin !== undefined &&
+    !originMatchesHost(facts.origin, host) &&
+    !loopbackDevOrigin
+  ) {
     return deny("origin");
   }
   return { allowed: true, loopback };
@@ -168,7 +213,7 @@ export function localNetworkAddresses(
 
 /**
  * Panel URL for the QR/local screen: the explicit address when it really
- * belongs to a local interface, else the first LAN address, else
+ * belongs to a local interface, else the sole LAN address, else
  * `undefined` (the screen then reports the address as unavailable —
  * never a loopback, wildcard or client-supplied substitute).
  */
@@ -176,18 +221,66 @@ export function selectPanelUrl(args: {
   interfaces?: InterfaceMap;
   explicitAddress?: string | undefined;
   port: number | undefined;
+  /** Actual bound address (`app.server.address().address`); undefined before listen. */
+  bindAddress?: string | undefined;
 }): string | undefined {
   if (args.port === undefined || args.port < 1) return undefined;
-  const addresses = localNetworkAddresses(args.interfaces);
+  const bind = args.bindAddress === undefined ? undefined : normalizeIpAddress(args.bindAddress);
+  if (args.bindAddress !== undefined && bind === undefined) return undefined;
+  // A loopback-only listener can never serve the QR LAN address.
+  if (bind !== undefined && isLoopbackIp(bind)) return undefined;
+  let addresses: string[];
+  try {
+    addresses = localNetworkAddresses(args.interfaces);
+  } catch {
+    return undefined;
+  }
   let chosen: string | undefined;
   if (args.explicitAddress !== undefined) {
     const explicit = normalizeIpAddress(args.explicitAddress);
     if (explicit === undefined || !addresses.includes(explicit)) return undefined;
+    // The explicit address must also be reachable through this listener:
+    // a specific bind pins the choice, a wildcard bind permits any LAN IP.
+    if (bind !== undefined && bind !== "0.0.0.0" && bind !== "::" && bind !== explicit) {
+      return undefined;
+    }
     chosen = explicit;
+  } else if (bind !== undefined && bind !== "0.0.0.0" && bind !== "::") {
+    if (!addresses.includes(bind)) return undefined;
+    chosen = bind;
   } else {
+    if (addresses.length !== 1) return undefined;
     chosen = addresses[0];
   }
   return chosen === undefined ? undefined : `http://${chosen}:${args.port}/`;
+}
+
+/** Bounded in-flight access operations (MC-003I2-R1): overload is a clean 429, slots always freed. */
+export class ConcurrencyLimiter {
+  readonly #max: number;
+  #active = 0;
+
+  constructor(max: number) {
+    this.#max = max;
+  }
+
+  tryAcquire(): boolean {
+    if (this.#active >= this.#max) return false;
+    this.#active += 1;
+    return true;
+  }
+
+  release(): void {
+    if (this.#active > 0) this.#active -= 1;
+  }
+
+  get active(): number {
+    return this.#active;
+  }
+
+  clear(): void {
+    this.#active = 0;
+  }
 }
 
 /** Bounded per-address redeem throttle on top of the service pause (I1). */

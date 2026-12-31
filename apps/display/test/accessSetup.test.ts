@@ -7,9 +7,16 @@ import {
   type DisplayReadyState,
   type DisplayWidget,
 } from "@miroli/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createServiceLayer } from "../src/service/serviceLayer";
 import { mountDisplay, type MountedDisplay } from "../src/displayApp";
-import type { DisplaySyncClient, DisplaySyncClientOptions } from "../src/sync/displaySyncClient";
+import {
+  createDisplaySyncClient,
+  type DisplayAdmission,
+  type DisplaySyncClient,
+  type DisplaySyncClientOptions,
+  type DisplaySyncSocketLike,
+} from "../src/sync/displaySyncClient";
 import { createWidgetRuntime } from "../src/runtime/runtime";
 import type { WidgetDefinition } from "../src/runtime/contracts";
 
@@ -188,6 +195,19 @@ describe("MC-003I2 local setup screen and revocation", () => {
     options.onAccessSetup?.(payload({ generation: 1 }));
     expect(setup.hidden).toBe(true);
 
+    options.onAccessSetup?.(payload({ generation: 4 }));
+    options.onStateChange?.({
+      ...fakeClient.getSnapshot(),
+      status: "disconnected",
+      connected: false,
+    });
+    expect(setup.hidden).toBe(true);
+    expect(root.textContent).not.toContain("123456");
+    options.onStateChange?.(fakeClient.getSnapshot());
+    options.onAccessSetup?.(payload({ generation: 0, pin: "654321" }));
+    expect(setup.hidden).toBe(false);
+    expect(root.textContent).toContain("654321");
+
     // Revocation clears the shown page and frees the widget instance.
     options.onAccessRevoked?.({ reason: "revoked" });
     await flush();
@@ -195,4 +215,148 @@ describe("MC-003I2 local setup screen and revocation", () => {
     expect(root.querySelector("[data-instance-id]")).toBeNull();
     expect(SOCKET_EVENTS.accessSetup).toBe("access:setup");
   });
+});
+
+it("ticks each second and removes expired PIN without a zero-delay loop", () => {
+  vi.useFakeTimers();
+  const host = document.createElement("div");
+  const layer = createServiceLayer(host, {
+    now: Date.now,
+    ensureFonts: () => {},
+    observeResize: false,
+  });
+  try {
+    layer.showAccessSetup({
+      generation: 1,
+      pin: "123456",
+      role: "owner",
+      panelUrl: null,
+      expiresAt: new Date(Date.now() + 3000).toISOString(),
+    });
+    vi.advanceTimersByTime(1000);
+    expect(host.textContent).toContain("Осталось: 2 с");
+    vi.advanceTimersByTime(2000);
+    expect(host.textContent).not.toContain("123456");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    layer.destroy();
+    vi.useRealTimers();
+  }
+});
+
+type Handler = (...args: unknown[]) => void;
+
+class AdmissionFakeSocket implements DisplaySyncSocketLike {
+  readonly listeners = new Map<string, Set<Handler>>();
+  on(event: string, listener: Handler): void {
+    const set = this.listeners.get(event) ?? new Set<Handler>();
+    set.add(listener);
+    this.listeners.set(event, set);
+  }
+  off(event: string, listener: Handler): void {
+    this.listeners.get(event)?.delete(listener);
+  }
+  emit(): void {}
+  connect(): void {
+    this.fire("connect");
+  }
+  disconnect(): void {}
+  fire(event: string, ...args: unknown[]): void {
+    for (const listener of [...(this.listeners.get(event) ?? [])]) listener(...args);
+  }
+}
+
+describe("MC-003I2-R1 revocation while disconnected", () => {
+  function rig(admission: () => DisplayAdmission) {
+    const sockets: AdmissionFakeSocket[] = [];
+    const pages: DisplayReadyState[] = [];
+    const revoked: string[] = [];
+    let hidden = false;
+    let visibilityCb: (() => void) | undefined;
+    const client = createDisplaySyncClient({
+      url: "http://192.0.2.10:3000",
+      createSocket: () => {
+        const socket = new AdmissionFakeSocket();
+        sockets.push(socket);
+        return socket;
+      },
+      environment: {
+        checkDisplayAdmission: async () => admission(),
+        requestFrame: (cb) => setTimeout(cb, 0),
+        cancelFrame: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+        isHidden: () => hidden,
+        onVisibilityChange: (cb) => {
+          visibilityCb = cb;
+          return () => undefined;
+        },
+      },
+      onPage: (page) => pages.push(page),
+      onAccessRevoked: (p) => revoked.push(p.reason),
+    });
+    return {
+      client,
+      sockets,
+      pages,
+      revoked,
+      setHidden: (v: boolean) => {
+        hidden = v;
+      },
+      show: () => visibilityCb?.(),
+    };
+  }
+
+  async function waitSocket(
+    r: ReturnType<typeof rig>,
+    index: number,
+  ): Promise<AdmissionFakeSocket> {
+    for (let i = 0; i < 50 && r.sockets[index] === undefined; i++) await flush();
+    return r.sockets[index]!;
+  }
+
+  it("confirmed denial after a hidden-tab pending frame clears it and never delivers the stale page", async () => {
+    let admission: DisplayAdmission = "admitted";
+    const r = rig(() => admission);
+    r.setHidden(true);
+    r.client.start();
+    const socket = await waitSocket(r, 0);
+    socket.fire(SOCKET_EVENTS.displayState, ready());
+    await flush();
+    expect(r.pages).toEqual([]); // frame pending in the hidden tab
+
+    // The screen drops offline; the revocation event is lost with it.
+    socket.fire("disconnect");
+    admission = "denied";
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+
+    expect(r.revoked).toEqual(["revoked"]);
+    expect(r.client.getSnapshot().hasShownPage).toBe(false);
+    r.setHidden(false);
+    r.show();
+    await flush();
+    expect(r.pages).toEqual([]); // stale generation never paints
+    r.client.stop();
+  }, 15_000);
+
+  it("unknown admission (plain network loss) keeps the shown page and retries (G6)", async () => {
+    let admission: DisplayAdmission = "admitted";
+    const r = rig(() => admission);
+    r.client.start();
+    const socket = await waitSocket(r, 0);
+    socket.fire(SOCKET_EVENTS.displayState, ready());
+    await flush();
+    expect(r.pages).toHaveLength(1);
+
+    socket.fire("disconnect");
+    admission = "unknown";
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+
+    expect(r.revoked).toEqual([]);
+    expect(r.client.getSnapshot().hasShownPage).toBe(true);
+    expect(r.sockets.length).toBeGreaterThanOrEqual(2); // retry created a new attempt
+    const next = r.sockets[r.sockets.length - 1]!;
+    next.fire(SOCKET_EVENTS.displayState, { ...ready(), sequence: 2 });
+    await flush();
+    expect(r.pages).toHaveLength(2);
+    r.client.stop();
+  }, 15_000);
 });

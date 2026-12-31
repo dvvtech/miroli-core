@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import fastifyStatic from "@fastify/static";
 import type {
+  AccessChangedPayload,
   AccessErrorCode as AccessHttpErrorCode,
   AccessErrorResponse,
   AccessSessionResponse,
@@ -37,7 +38,8 @@ import {
   evaluateHttpTransport,
   isDirectLocalSocket,
   isNetworkSocketTransport,
-  readSessionCookie,
+  ConcurrencyLimiter,
+  parseSessionCookie,
   selectPanelUrl,
   sessionCookieValue,
   type HttpTransportFacts,
@@ -192,8 +194,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     hostCount: headerCount(request, "host"),
     originCount: headerCount(request, "origin"),
   });
-  const sessionSecretOf = (request: FastifyRequest): string | undefined =>
-    readSessionCookie(request.headers.cookie);
+  const cookieOf = (request: FastifyRequest) => parseSessionCookie(request.headers.cookie);
+  const sessionSecretOf = (request: FastifyRequest): string | undefined => {
+    const parsed = cookieOf(request);
+    return parsed.state === "present" ? parsed.secret : undefined;
+  };
+  const hasInvalidCookie = (request: FastifyRequest): boolean =>
+    cookieOf(request).state === "invalid";
   const hasAccess = (request: FastifyRequest, permission: AccessPermission): boolean =>
     accessService.hasPermission(accessService.authenticate(sessionSecretOf(request)), permission);
   const accessErrorStatus: Record<string, number> = {
@@ -218,6 +225,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     "storage-not-committed": 503,
     "transfer-already-pending": 409,
     "transfer-unavailable": 409,
+    "too-many-requests": 429,
   };
   const sendAccessError = (
     reply: FastifyReply,
@@ -257,11 +265,42 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     request.query !== null &&
     typeof request.query === "object" &&
     Object.keys(request.query).length === 0;
+  // Bounded concurrent access operations (MC-003I2-R1): the service
+  // queue is serial, so overload must be shed at the gate with a clean
+  // 429 instead of growing the queue. Slots release on response.
+  const accessLimiter = new ConcurrencyLimiter(16);
+  const limitedRequests = new WeakSet<object>();
+  app.addHook("onResponse", async (request) => {
+    if (limitedRequests.delete(request)) accessLimiter.release();
+  });
+  const limitGate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    if (!accessLimiter.tryAcquire()) {
+      void sendAccessError(reply, "too-many-requests");
+      return;
+    }
+    limitedRequests.add(request);
+  };
+  let notifyAccessChanged: (reason: AccessChangedPayload["reason"]) => void = () => undefined;
+  let transferExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleTransferExpiryNotify = (expiresAt: string): void => {
+    if (transferExpiryTimer !== undefined) clearTimeout(transferExpiryTimer);
+    const delay = Math.max(0, Date.parse(expiresAt) - Date.now() + 50);
+    transferExpiryTimer = setTimeout(() => {
+      transferExpiryTimer = undefined;
+      notifyAccessChanged("transfer-changed");
+    }, delay);
+    transferExpiryTimer.unref?.();
+  };
+
   /** Transport + CSRF gate for state-changing access routes (runs before parsing). */
   const mutationGate =
     (actionValue: string) =>
     async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
       reply.header("Cache-Control", "no-store");
+      if (hasInvalidCookie(request)) {
+        void sendAccessError(reply, "forbidden");
+        return;
+      }
       if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: true }).allowed) {
         void sendAccessError(reply, "forbidden");
         return;
@@ -278,9 +317,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         void sendAccessError(reply, "unsupported-media-type");
         return;
       }
+      await limitGate(request, reply);
     };
   const readGate = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
     reply.header("Cache-Control", "no-store");
+    if (hasInvalidCookie(request)) {
+      void sendAccessError(reply, "forbidden");
+      return;
+    }
     if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: false }).allowed) {
       void sendAccessError(reply, "forbidden");
     }
@@ -317,7 +361,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   app.get(
     "/api/v1/access/session",
-    { errorHandler: configurationError, onRequest: readGate },
+    { errorHandler: configurationError, onRequest: [readGate, limitGate] },
     async (request, reply) => {
       if (!hasNoQuery(request)) return sendAccessError(reply, "invalid-body");
       const secret = sessionSecretOf(request);
@@ -351,6 +395,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       const remoteKey = normalizeIpAddress(request.socket.remoteAddress) ?? "unknown";
       if (!redeemThrottle.allow(remoteKey)) return sendAccessError(reply, "pin-rate-limited");
       const result = await accessService.redeemInvite(request.body.pin, request.body.name);
+      if (
+        !result.ok &&
+        result.error.code === "invalid-pin" &&
+        result.error.attemptsRemaining === 0
+      ) {
+        void broadcastAccessSetup();
+      }
       if (sendServiceError(reply, result)) return;
       reply.header("Set-Cookie", sessionCookieValue(result.value.sessionSecret));
       reply.header("Cache-Control", "no-store");
@@ -384,7 +435,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   app.get(
     "/api/v1/access/devices",
-    { errorHandler: configurationError, onRequest: readGate },
+    { errorHandler: configurationError, onRequest: [readGate, limitGate] },
     async (request, reply) => {
       if (!hasNoQuery(request)) return sendAccessError(reply, "invalid-body");
       if (!hasAccess(request, "devices.list")) return sendAccessError(reply, "forbidden");
@@ -469,6 +520,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
       void broadcastAccessSetup();
+      notifyAccessChanged("invite-changed");
       return { invite: result.value };
     },
   );
@@ -484,6 +536,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
       void broadcastAccessSetup();
+      notifyAccessChanged("invite-changed");
       return { cancelled: true };
     },
   );
@@ -529,6 +582,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       );
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
+      notifyAccessChanged("transfer-changed");
+      scheduleTransferExpiryNotify(result.value.expiresAt);
       return { ownershipTransfer: result.value };
     },
   );
@@ -550,6 +605,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       );
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
+      if (transferExpiryTimer !== undefined) {
+        clearTimeout(transferExpiryTimer);
+        transferExpiryTimer = undefined;
+      }
       void broadcastAccessSetup();
       return { ownershipTransfer: result.value };
     },
@@ -572,6 +631,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       );
       if (sendServiceError(reply, result)) return;
       reply.header("Cache-Control", "no-store");
+      if (transferExpiryTimer !== undefined) {
+        clearTimeout(transferExpiryTimer);
+        transferExpiryTimer = undefined;
+      }
+      notifyAccessChanged("transfer-changed");
       return { cancelled: true };
     },
   );
@@ -602,6 +666,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // Permission before any side effect (including the retry itself):
       // exact Origin transport, ordinary-manage right, action header, JSON.
       if (!evaluateHttpTransport(httpFacts(request), { requireOrigin: true }).allowed)
+        return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
+      if (hasInvalidCookie(request))
         return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
       if (!hasAccess(request, "ordinary.manage"))
         return reply.code(403).send({ code: ACTION_ERRORS.forbidden.code });
@@ -638,6 +704,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     ) {
       return fail(ACTION_ERRORS.invalidBody);
     }
+    if (!hasAccess(request, "ordinary.manage")) return fail(ACTION_ERRORS.forbidden);
     const current = toConfigurationStatusResponse(configurationManager.getSnapshot());
     if (!current.canRetry) return fail(ACTION_ERRORS.retryNotAllowed);
     if (retryInProgress) return fail(ACTION_ERRORS.retryInProgress);
@@ -737,8 +804,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     panelUrl: string | null;
     expiresAt: string | null;
   }> => {
+    const bound = app.server.address();
     const panelUrl =
-      selectPanelUrl({ explicitAddress: options.panelAddress, port: getBackendPort() }) ?? null;
+      selectPanelUrl({
+        explicitAddress: options.panelAddress,
+        port: getBackendPort(),
+        bindAddress: bound !== null && typeof bound === "object" ? bound.address : undefined,
+      }) ?? null;
     const result = await accessService.readActivePinForLocalDisplay();
     const view = result.ok ? result.value : undefined;
     if (view === undefined) {
@@ -757,7 +829,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       clearTimeout(setupTimer);
       setupTimer = undefined;
     }
-    if (expiresAt === null) return;
+    expiresAt ??= accessService.getStatus().pinLockoutUntil;
+    if (expiresAt === null || deliveryClosing || pinSockets.size === 0) return;
     const generation = setupGeneration;
     const delay = Math.max(0, Date.parse(expiresAt) - Date.now() + 100);
     setupTimer = setTimeout(() => {
@@ -768,21 +841,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     setupTimer.unref?.();
   };
   broadcastAccessSetup = async (): Promise<void> => {
-    setupGeneration += 1;
+    if (deliveryClosing || pinSockets.size === 0) return;
+    const generation = ++setupGeneration;
     const payload = await computeSetupPayload();
+    if (generation !== setupGeneration || deliveryClosing) return;
     for (const target of pinSockets) {
       if (target.connected) target.emit(SOCKET_EVENTS.accessSetup, payload);
     }
     scheduleSetupRefresh(payload.expiresAt);
   };
-  const sendSetupTo = async (
-    target: Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
-  ): Promise<void> => {
-    const payload = await computeSetupPayload();
-    if (target.connected) target.emit(SOCKET_EVENTS.accessSetup, payload);
-    scheduleSetupRefresh(payload.expiresAt);
-  };
-
   const transportFacts = (request: IncomingMessage): SocketTransportFacts => ({
     remoteAddress: request.socket.remoteAddress,
     localAddress: request.socket.localAddress,
@@ -836,7 +903,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         } catch {
           return deny();
         }
-        const secret = readSessionCookie(request.headers.cookie);
+        const cookie = parseSessionCookie(request.headers.cookie);
+        if (cookie.state === "invalid") return deny();
+        const secret = cookie.state === "present" ? cookie.secret : undefined;
         const principal = secret === undefined ? undefined : accessService.authenticate(secret);
         if (ids.length > 0) {
           const first = ids.length === 1 && ids[0] ? sessions.get(ids[0]) : undefined;
@@ -850,17 +919,28 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
               return deny();
           }
         } else if (network) {
-          // A network peer reaches Socket.IO only with a trusted device
-          // session (panel or additional display); guests stay on loopback
-          // or wait for protection to be switched off explicitly.
-          if (principal?.kind !== "device") return deny();
-          if (
-            kinds.includes("display") &&
-            principal.role !== "display" &&
-            principal.role !== "owner" &&
-            principal.role !== "panel"
-          )
+          // A network peer reaches Socket.IO with a trusted device session
+          // (panel or additional display), or — only while protection is
+          // off — as a guest control-panel with ordinary rights alone.
+          // Guest displays never join: no display:state, no PIN, no admin.
+          if (principal?.kind === "device") {
+            // Any trusted role may connect; per-kind rights are enforced
+            // again on delivery and on every action below.
+          } else if (
+            kinds.length === 1 &&
+            kinds[0] === "control-panel" &&
+            accessService.getStatus().protectionEnabled === false &&
+            secret === undefined
+          ) {
+            // Guest panel in open mode; enabling protection (or blocking
+            // storage) disconnects it in the access-change handler.
+          } else {
             return deny();
+          }
+        } else if (secret !== undefined) {
+          // Loopback with an undecodable-to-device secret: still bound by
+          // continuity above for existing sessions; a fresh handshake with
+          // a revoked secret gains nothing but also loses nothing local.
         }
         next();
       },
@@ -871,7 +951,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       if (deliveryClosing) return;
       const id = sessionIds.get(connection.request);
       if (!id) return;
-      const secret = readSessionCookie(connection.request.headers.cookie);
+      const cookie = parseSessionCookie(connection.request.headers.cookie);
+      const secret = cookie.state === "present" ? cookie.secret : undefined;
       const principal = secret === undefined ? undefined : accessService.authenticate(secret);
       sessions.set(id, {
         facts: transportFacts(connection.request),
@@ -886,6 +967,9 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     // enabled or storage blocks, and surviving panels re-read state.
     unsubscribeAccess = accessService.subscribeAccessChange((event) => {
       const affected = new Set(event.affectedDeviceIds);
+      if (event.type === "device-revoked" || event.type === "devices-revoked") {
+        for (const id of affected) lastActivityAt.delete(id);
+      }
       for (const client of [...io.sockets.sockets.values()]) {
         const deviceId = client.data.deviceId;
         if (
@@ -926,6 +1010,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       }
     });
 
+    // In-memory changes (invites, transfer proposals, tab connect/disconnect)
+    // have no I1 write event; notify permitted panels to re-read their state.
+    notifyAccessChanged = (reason) => {
+      if (deliveryClosing) return;
+      for (const client of io.sockets.sockets.values()) {
+        if (client.data.clientKind !== "control-panel") continue;
+        const deviceId = client.data.deviceId;
+        if (deviceId === undefined) continue;
+        client.emit(SOCKET_EVENTS.accessChanged, { reason });
+      }
+    };
+
     io.on("connection", (socket) => {
       const kind = resolveClientKind(socket.handshake.query.kind, socket.request.url);
       socket.data.clientKind = kind;
@@ -937,6 +1033,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         socket.data.deviceId = principal.deviceId;
         accessService.setDeviceConnected(principal.deviceId, true, socket.id);
         recordActivityThrottled(secret, principal.deviceId);
+        notifyAccessChanged("device-connection-changed");
       }
       app.log.info({ socketId: socket.id, clientKind: socket.data.clientKind }, "socket connected");
 
@@ -983,7 +1080,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
           isDirectLocalSocket({ ...stored.facts, backendPort: getBackendPort() });
         if (directLocal) {
           pinSockets.add(socket);
-          void sendSetupTo(socket);
+          void broadcastAccessSetup();
         }
         if (canDeliverLocal()) {
           // Diagnostics reception is installed before the first state
@@ -1052,6 +1149,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         displayDeliveryChecks.delete(socket);
         if (principal?.kind === "device") {
           accessService.setDeviceConnected(principal.deviceId, false, socket.id);
+          notifyAccessChanged("device-connection-changed");
         }
         app.log.info(
           { socketId: socket.id, clientKind: socket.data.clientKind },
@@ -1061,6 +1159,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     });
   } catch (error) {
     unsubscribeAccess?.();
+    if (transferExpiryTimer !== undefined) clearTimeout(transferExpiryTimer);
+    accessLimiter.clear();
     if (setupTimer !== undefined) clearTimeout(setupTimer);
     accessService.destroy();
     displayCommands.destroy();
@@ -1081,6 +1181,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       // so a retry finishing after this point cannot revive delivery.
       deliveryClosing = true;
       unsubscribeAccess?.();
+      if (transferExpiryTimer !== undefined) {
+        clearTimeout(transferExpiryTimer);
+        transferExpiryTimer = undefined;
+      }
+      accessLimiter.clear();
       if (setupTimer !== undefined) {
         clearTimeout(setupTimer);
         setupTimer = undefined;

@@ -89,7 +89,17 @@ export interface DisplaySyncSocketOptions {
   reconnection: false;
 }
 
+export type DisplayAdmission = "admitted" | "denied" | "unknown";
+
 export interface DisplaySyncEnvironment {
+  /**
+   * Admission re-check before a network-display attempt (MC-003I2-R1).
+   * `denied` is a confirmed refusal (revoked/expired session) and clears
+   * the page; `unknown` is a plain transport failure and keeps it (G6).
+   * Defaults: loopback targets are admitted locally; network targets
+   * consult `GET /api/v1/access/session` with the profile cookie.
+   */
+  checkDisplayAdmission?: () => Promise<DisplayAdmission>;
   now?: () => number;
   setTimeout?: (callback: () => void, delayMs: number) => unknown;
   clearTimeout?: (handle: unknown) => void;
@@ -145,6 +155,13 @@ type Listener = (snapshot: DisplaySyncSnapshot) => void;
 type SocketHandler = (...args: unknown[]) => void;
 
 interface GlobalLike {
+  fetch?: (
+    input: string,
+    init?: Record<string, unknown>,
+  ) => Promise<{
+    ok: boolean;
+    json(): Promise<unknown>;
+  }>;
   location?: { origin?: string; hostname?: string };
   document?: {
     hidden?: boolean;
@@ -211,12 +228,16 @@ function defaultCreateSocket(options: DisplaySyncSocketOptions): DisplaySyncSock
 class DisplaySyncClientImpl implements DisplaySyncClient {
   readonly #createSocket: () => DisplaySyncSocketLike;
   #releaseSocket: (() => void) | undefined;
-  readonly #env: Required<DisplaySyncEnvironment>;
+  readonly #env: Required<Omit<DisplaySyncEnvironment, "checkDisplayAdmission">> & {
+    checkDisplayAdmission: DisplaySyncEnvironment["checkDisplayAdmission"];
+  };
   readonly #onPage: DisplaySyncClientOptions["onPage"];
   readonly #onStateChange: DisplaySyncClientOptions["onStateChange"];
   readonly #onScreenTest: DisplaySyncClientOptions["onScreenTest"];
   readonly #onAccessSetup: DisplaySyncClientOptions["onAccessSetup"];
   readonly #onAccessRevoked: DisplaySyncClientOptions["onAccessRevoked"];
+  readonly #targetUrl: string | undefined;
+  #revocationNotified = false;
   readonly #diagnostics: DisplayDiagnosticsPublisher | undefined;
   readonly #restart: DisplayRestartCoordinator;
   #currentSocket: DisplaySyncSocketLike | undefined;
@@ -341,12 +362,101 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     const payload = args[0] as Partial<AccessRevokedPayload> | null;
     if (typeof payload !== "object" || payload === null) return;
     if (payload.reason !== "revoked" && payload.reason !== "storage-blocked") return;
-    try {
-      this.#onAccessRevoked?.({ reason: payload.reason });
-    } catch {
-      /* A consumer failure must not disturb synchronisation. */
-    }
+    this.#confirmAccessDenied(payload.reason);
   };
+
+  async #checkAdmission(): Promise<DisplayAdmission> {
+    const injected = this.#env.checkDisplayAdmission;
+    if (injected !== undefined) {
+      try {
+        return await injected();
+      } catch {
+        return "unknown";
+      }
+    }
+    // Local/dev screens never need a cookie and are never cleared here.
+    if (isLoopbackHostname(hostnameOf(this.#targetUrl))) return "admitted";
+    const fetchFn = globalLike.fetch;
+    if (typeof fetchFn !== "function") return "unknown";
+    const base = this.#targetUrl ?? globalLike.location?.origin;
+    if (base === undefined) return "unknown";
+    try {
+      const response = await fetchFn(`${base.replace(/\/$/, "")}/api/v1/access/session`, {
+        credentials: "include",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) return "unknown";
+      const body = (await response.json()) as {
+        authenticated?: unknown;
+        device?: { role?: unknown } | null;
+      };
+      return body?.authenticated === true && body?.device?.role === "display"
+        ? "admitted"
+        : "denied";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  /**
+   * Confirmed refusal (MC-003I2-R1): drop every saved page frame, cancel
+   * any pending delivery of the old generation, tell the consumer once,
+   * and keep re-checking admission on the retry cadence — without ever
+   * resurrecting the revoked page. Plain network loss never lands here.
+   */
+  #confirmAccessDenied(reason: AccessRevokedPayload["reason"]): void {
+    if (!this.#running) return;
+    try {
+      this.#diagnostics?.endAttempt();
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    try {
+      this.#restart.endAttempt();
+    } catch {
+      /* Teardown continues regardless. */
+    }
+    this.#currentSocket = undefined;
+    this.#attemptActive = false;
+    this.#transportConnected = false;
+    this.#established = false;
+    this.#generation += 1;
+    this.#clearConnectTimer();
+    this.#clearSnapshotTimer();
+    this.#cancelPendingFrame();
+    this.#lastAcceptedState = undefined;
+    this.#lastShownReadyState = undefined;
+    this.#confirmedStatus = undefined;
+    this.#lastConfirmedRevision = undefined;
+    this.#currentStreamId = undefined;
+    this.#lastAcceptedSequence = 0;
+    this.#lastSynchronizedAt = undefined;
+    if (this.#lastShownAt !== undefined) this.#lastShownAt = undefined;
+    this.#releaseSocket?.();
+    this.#status = "disconnected";
+    this.#notify();
+    if (!this.#revocationNotified) {
+      this.#revocationNotified = true;
+      try {
+        this.#onAccessRevoked?.({ reason });
+      } catch {
+        /* A consumer failure must not disturb teardown. */
+      }
+    }
+    if (!this.#running || this.#retryTimer !== undefined) return;
+    const delay = Math.min(
+      DISPLAY_RETRY_INITIAL_DELAY_MS * 2 ** this.#failures,
+      DISPLAY_RETRY_MAX_DELAY_MS,
+    );
+    this.#failures += 1;
+    const retryGeneration = this.#generation;
+    this.#retryTimer = this.#env.setTimeout(() => {
+      if (!this.#running || retryGeneration !== this.#generation) return;
+      this.#retryTimer = undefined;
+      this.#beginAttempt();
+    }, delay);
+  }
 
   readonly #handleDiagnosticsResync: SocketHandler = (...args: unknown[]) => {
     if (!this.#running || !this.#attemptActive || !this.#transportConnected) return;
@@ -386,6 +496,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#onScreenTest = options.onScreenTest;
     this.#onAccessSetup = options.onAccessSetup;
     this.#onAccessRevoked = options.onAccessRevoked;
+    this.#targetUrl = options.url;
     const url = options.url;
     const createSocket = options.createSocket ?? defaultCreateSocket;
     this.#createSocket = () =>
@@ -398,6 +509,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
         reconnection: false,
       });
     this.#env = {
+      checkDisplayAdmission: options.environment?.checkDisplayAdmission,
       now: options.environment?.now ?? (() => globalLike.performance?.now?.() ?? Date.now()),
       setTimeout:
         options.environment?.setTimeout ??
@@ -467,6 +579,7 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
   start(): void {
     if (this.#running) return;
     this.#running = true;
+    this.#revocationNotified = false;
     this.#startedAt = this.#env.now();
     this.#failures = 0;
     this.#beginAttempt();
@@ -576,21 +689,46 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     this.#clearRetryTimer();
     this.#setStatus("connecting");
     if (!this.#running || generation !== this.#generation) return;
-    // Arm the connect timeout before connecting so a synchronously
-    // delivered "connect" cancels it.
-    this.#connectTimer = this.#env.setTimeout(() => {
-      if (generation !== this.#generation || this.#transportConnected) return;
-      this.#connectTimer = undefined;
-      this.#failAttempt(generation);
-    }, DISPLAY_CONNECT_TIMEOUT_MS);
-    try {
-      const socket = this.#createSocket();
-      this.#currentSocket = socket;
-      this.#bindSocket(socket, generation);
-      socket.connect();
-    } catch {
-      this.#failAttempt(generation);
+    const connectSocket = (): void => {
+      if (!this.#running || generation !== this.#generation) return;
+      this.#revocationNotified = false;
+      // Arm the connect timeout before connecting so a synchronously
+      // delivered "connect" cancels it.
+      this.#connectTimer = this.#env.setTimeout(() => {
+        if (generation !== this.#generation || this.#transportConnected) return;
+        this.#connectTimer = undefined;
+        this.#failAttempt(generation);
+      }, DISPLAY_CONNECT_TIMEOUT_MS);
+      try {
+        const socket = this.#createSocket();
+        this.#currentSocket = socket;
+        this.#bindSocket(socket, generation);
+        socket.connect();
+      } catch {
+        this.#failAttempt(generation);
+      }
+    };
+    // Network displays re-check admission before reconnect attempts once
+    // a page was accepted, so a revocation that happened during an outage
+    // is confirmed (and the stale page cleared) instead of looking like a
+    // plain network loss. The very first attempt stays synchronous, and
+    // loopback targets skip the check entirely (local trust, G6).
+    const needsCheck =
+      this.#env.checkDisplayAdmission !== undefined ||
+      (!isLoopbackHostname(hostnameOf(this.#targetUrl)) &&
+        (this.#lastShownReadyState !== undefined || this.#lastAcceptedState !== undefined));
+    if (!needsCheck) {
+      connectSocket();
+      return;
     }
+    void this.#checkAdmission().then((admission) => {
+      if (!this.#running || generation !== this.#generation) return;
+      if (admission === "denied") {
+        this.#confirmAccessDenied("revoked");
+        return;
+      }
+      connectSocket();
+    });
   }
 
   #failAttempt(generation: number): void {

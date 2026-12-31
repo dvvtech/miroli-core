@@ -77,6 +77,7 @@ export type AccessErrorCode =
   | "transfer-already-pending"
   | "transfer-unavailable"
   | "invalid-target"
+  | "too-many-requests"
   | "storage-not-committed";
 
 export interface AccessErrorResponse {
@@ -120,7 +121,10 @@ export interface AccessChangedPayload {
     | "device-renamed"
     | "protection-changed"
     | "ownership-transferred"
-    | "storage-blocked";
+    | "storage-blocked"
+    | "invite-changed"
+    | "transfer-changed"
+    | "device-connection-changed";
 }
 
 /** Server -> the Display socket whose session was revoked, before disconnect. */

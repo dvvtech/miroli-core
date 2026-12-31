@@ -75,8 +75,22 @@ function isAllowedSocketProxyRequest(request: IncomingMessage): boolean {
   return true;
 }
 
+/**
+ * /api entry guard (MC-003I2-R1): same loopback+Host+Origin bound as the
+ * socket route. The backend still decides rights; this only stops the
+ * dev proxy from forwarding non-loopback or mismatched requests.
+ */
+function isAllowedApiProxyRequest(request: IncomingMessage): boolean {
+  return isAllowedSocketProxyRequest(request);
+}
+
 const proxy = {
-  "/api": { target: backendOrigin, changeOrigin: true },
+  "/api": {
+    target: backendOrigin,
+    changeOrigin: true,
+    bypass: (request: IncomingMessage): false | undefined =>
+      isAllowedApiProxyRequest(request) ? undefined : false,
+  },
   "/socket.io": {
     target: backendOrigin,
     // Preserve the original Host/Origin for the backend D9 combination

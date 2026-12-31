@@ -294,4 +294,33 @@ describe("real Vite proxy delivery (D9)", () => {
       await stopVite(displayVite);
     }
   }, 90_000);
+
+  it("proxies /api mutations from the dev panel origin and refuses foreign origins", async (ctx) => {
+    const { address } = await startBackend();
+    const panelVite = await startVite("control-panel", PANEL_VITE_PORT, address, "/");
+    if (!panelVite) return ctx.skip();
+    try {
+      const postRedeem = async (origin: string): Promise<number> => {
+        const response = await fetch(`${panelVite.origin}/api/v1/access/redeem`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Miroli-Action": "access",
+            Origin: origin,
+          },
+          body: JSON.stringify({ pin: "000000", name: "Гость" }),
+        });
+        await response.text();
+        return response.status;
+      };
+      // The legitimate dev-panel origin reaches the backend gate (a domain
+      // answer — here: no active invite — not a transport refusal).
+      expect(await postRedeem(panelVite.origin)).toBe(409);
+      // A foreign Origin is refused at the proxy entry guard (never a
+      // domain answer from the backend).
+      expect(await postRedeem("http://evil.example")).toBe(404);
+    } finally {
+      await stopVite(panelVite);
+    }
+  }, 90_000);
 });

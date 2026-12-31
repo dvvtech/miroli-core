@@ -316,6 +316,11 @@ describe("MC-003I2 first assignment over HTTP", () => {
     await new AccessStorage(join(dir, "access", ACCESS_FILE_NAME)).prepareNew();
     const { address } = await start(dir);
     const pin = await internalPin();
+    const setup: AccessSetupPayload[] = [];
+    await connectSocket(address, "display", undefined, ["websocket"], (socket) => {
+      socket.on(SOCKET_EVENTS.accessSetup, (p: AccessSetupPayload) => setup.push(p));
+    });
+    await waitFor(() => setup.some((p) => p.pin === pin), "active setup");
     const wrongPin = pin === "000000" ? "111111" : "000000";
     let last = await call(address, "/api/v1/access/redeem", { body: { pin: wrongPin, name: "Г" } });
     for (let i = 0; i < 4; i++) {
@@ -326,6 +331,7 @@ describe("MC-003I2 first assignment over HTTP", () => {
     const locked = await call(address, "/api/v1/access/redeem", { body: { pin, name: "Г" } });
     expect(locked.status).toBe(429);
     expect(locked.body.code).toBe("pin-rate-limited");
+    await waitFor(() => setup.at(-1)?.pin === null, "lockout clears setup");
   });
 });
 
@@ -370,14 +376,40 @@ describe("MC-003I2 transport and CSRF gates", () => {
     ).toBe(403);
   });
 
-  it("duplicate session cookies never authenticate", async () => {
+  it("duplicate session cookies are hard-refused, never guest-degraded, and do not consume the PIN", async () => {
     const dir = await tempDir();
     const secret = await ownerSession(dir);
     const { address } = await start(dir);
-    const res = await call(address, "/api/v1/access/session", {
-      headers: { Cookie: `miroli_session=${secret}; miroli_session=${secret}` },
+    const dup = `miroli_session=${secret}; miroli_session=${secret}`;
+    const res = await call(address, "/api/v1/access/session", { headers: { Cookie: dup } });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("forbidden");
+
+    // Even in open mode an ambiguous cookie grants no guest rights.
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: false },
+      secret,
     });
-    expect(res.body.authenticated).toBe(false);
+    const status = await call(address, "/api/v1/configuration/status", {
+      headers: { Cookie: dup },
+    });
+    expect(status.status).toBe(403);
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: true },
+      secret,
+    });
+
+    // A duplicated-cookie redeem attempt is refused before the PIN is touched.
+    await call(address, "/api/v1/access/invites", { body: { role: "panel" }, secret });
+    const pin = await internalPin();
+    const badRedeem = await call(address, "/api/v1/access/redeem", {
+      body: { pin, name: "Гость" },
+      headers: { Cookie: dup },
+    });
+    expect(badRedeem.status).toBe(403);
+    expect(badRedeem.setCookie).toBeUndefined();
+    const good = await redeem(address, pin, "Панель");
+    expect(good.role).toBe("panel");
   });
 });
 
@@ -520,11 +552,21 @@ describe("MC-003I2 device management matrix", () => {
     await call(address, "/api/v1/access/invites", { body: { role: "panel" }, secret: ownerSecret });
     const panelB = await redeem(address, await internalPin(), "Панель Б");
 
+    const aChanges: Array<{ reason: string }> = [];
+    await connectSocket(address, "control-panel", panelA.secret, ["websocket"], (socket) => {
+      socket.on(SOCKET_EVENTS.accessChanged, (p: { reason: string }) => aChanges.push(p));
+    });
+
     const proposed = await call(address, "/api/v1/access/ownership/propose", {
       body: { targetDeviceId: panelA.deviceId },
       secret: ownerSecret,
     });
     expect(proposed.status).toBe(200);
+    await waitFor(
+      () => aChanges.some((c) => c.reason === "transfer-changed"),
+      "transfer-changed notify",
+    );
+    expect(JSON.stringify(aChanges)).not.toContain("proposalId");
     const proposalId = (proposed.body.ownershipTransfer as { proposalId: string }).proposalId;
 
     // The other panel sees no proposal and cannot accept it.
@@ -566,6 +608,10 @@ describe("MC-003I2 device management matrix", () => {
     };
     expect(aNow.role).toBe("owner");
     expect(ownerNow.role).toBe("panel");
+    await waitFor(
+      () => aChanges.some((c) => c.reason === "ownership-transferred"),
+      "ownership-transferred notify",
+    );
     // The old owner lost admin rights without reconnecting.
     expect(
       (
@@ -665,7 +711,7 @@ describe("MC-003I2 Socket.IO session binding", () => {
     expect(received).toBe(1);
   });
 
-  it("network display role gets the page but never the PIN channel; guests are refused on LAN", async (ctx) => {
+  it("LAN: network display gets page but no setup event while invite active; guest panel only in open mode", async (ctx) => {
     const lan = lanAddress();
     if (lan === undefined) return ctx.skip();
     const dir = await tempDir();
@@ -675,29 +721,103 @@ describe("MC-003I2 Socket.IO session binding", () => {
     await built!.close();
     built = await buildApp({ logger: false, dataDir: dir });
     await built.app.listen({ host: "0.0.0.0", port });
+    const lanBase = `http://${lan}:${port}`;
 
     await call(address, "/api/v1/access/invites", {
       body: { role: "display" },
       secret: ownerSecret,
     });
     const displayDevice = await redeem(address, await internalPin(), "Второй экран");
-    const lanBase = `http://${lan}:${port}`;
 
-    let setupPinSeen: string | null | undefined;
-    const netStates: Array<{ status: string }> = [];
-    await connectSocket(lanBase, "display", displayDevice.secret, ["websocket"], (socket) => {
-      socket.on(SOCKET_EVENTS.accessSetup, (p: AccessSetupPayload) => {
-        setupPinSeen = p.pin;
-      });
-      socket.on(SOCKET_EVENTS.displayState, (p: { status: string }) => netStates.push(p));
+    // A NEW invite becomes active; the local screen provably receives its PIN…
+    await call(address, "/api/v1/access/invites", { body: { role: "panel" }, secret: ownerSecret });
+    const activePin = await internalPin();
+    const localSetup: AccessSetupPayload[] = [];
+    await connectSocket(address, "display", undefined, ["websocket"], (socket) => {
+      socket.on(SOCKET_EVENTS.accessSetup, (p: AccessSetupPayload) => localSetup.push(p));
     });
+    await waitFor(() => localSetup.some((p) => p.pin === activePin), "local setup pin");
+
+    // …while the network display socket receives NO setup event at all,
+    // and no management change notifications either.
+    const netStates: Array<{ status: string }> = [];
+    const netSetup: AccessSetupPayload[] = [];
+    const netChanged: unknown[] = [];
+    const netDisplay = await connectSocket(
+      lanBase,
+      "display",
+      displayDevice.secret,
+      ["websocket"],
+      (socket) => {
+        socket.on(SOCKET_EVENTS.accessSetup, (p: AccessSetupPayload) => netSetup.push(p));
+        socket.on(SOCKET_EVENTS.accessChanged, (p: unknown) => netChanged.push(p));
+        socket.on(SOCKET_EVENTS.displayState, (p: { status: string }) => netStates.push(p));
+      },
+    );
     await waitFor(() => netStates.length > 0, "network display state");
     expect(netStates[0]!.status).toBe("recovery");
     await settle(300);
-    expect(setupPinSeen ?? null).toBeNull();
+    expect(netSetup).toEqual([]);
 
-    // A guest socket from the network cannot even join without a session.
+    // Cancelling the invite notifies panels, clears the local code, and
+    // still never reaches the network display.
+    const ownerChanges: Array<{ reason: string }> = [];
+    await connectSocket(address, "control-panel", ownerSecret, ["websocket"], (socket) => {
+      socket.on(SOCKET_EVENTS.accessChanged, (p: { reason: string }) => ownerChanges.push(p));
+    });
+    await call(address, "/api/v1/access/invites/cancel", { body: {}, secret: ownerSecret });
+    await waitFor(
+      () => ownerChanges.some((c) => c.reason === "invite-changed"),
+      "invite-changed notify",
+    );
+    await waitFor(() => localSetup.at(-1)?.pin === null, "local setup cleared on cancel");
+    await settle(200);
+    expect(netSetup).toEqual([]);
+    expect(netChanged).toEqual([]);
+    netDisplay.disconnect();
+
+    // Revoked while away: the same cookie is refused at the transport on
+    // reconnect (the client clears its page on this confirmed refusal —
+    // covered by displaySyncClient admission tests).
+    await call(address, `/api/v1/access/devices/${displayDevice.deviceId}/revoke`, {
+      body: {},
+      secret: ownerSecret,
+    });
+    await expect(connectSocket(lanBase, "display", displayDevice.secret)).rejects.toThrow();
+
+    // Guest panel from LAN: refused while protection is on…
     await expect(connectSocket(lanBase, "control-panel")).rejects.toThrow();
+    // …admitted with ordinary rights only while protection is off…
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: false },
+      secret: ownerSecret,
+    });
+    const guestStates: unknown[] = [];
+    const guest = await connectSocket(
+      lanBase,
+      "control-panel",
+      undefined,
+      ["websocket"],
+      (socket) => {
+        socket.on(SOCKET_EVENTS.displayState, (p: unknown) => guestStates.push(p));
+      },
+    );
+    const guestPolling = await connectSocket(lanBase, "control-panel", undefined, ["polling"]);
+    guestPolling.disconnect();
+    // …including screenTest, but never display:state…
+    const localDisplay = await connectSocket(address, "display");
+    const testSeen = onceEvent<{ requestedAt: number }>(localDisplay, SOCKET_EVENTS.screenTest);
+    guest.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: 42 });
+    await expect(testSeen).resolves.toEqual({ requestedAt: 42 });
+    await settle(200);
+    expect(guestStates).toEqual([]);
+    // …and enabling protection drops the open guest panel socket.
+    const guestGone = onceEvent(guest, "disconnect");
+    await call(address, "/api/v1/access/protection", {
+      body: { protectionEnabled: true },
+      secret: ownerSecret,
+    });
+    await guestGone;
 
     // HTTP over LAN works with the matching Host; a spoofed Host is refused.
     const session = await call(lanBase, "/api/v1/access/session", { secret: ownerSecret });
@@ -720,3 +840,13 @@ function rawGet(port: number, path: string, headers: Record<string, string>): Pr
     req.end();
   });
 }
+
+it("access:init refuses a previously prepared directory after store loss", async () => {
+  const dir = await tempDir();
+  const storage = new AccessStorage(join(dir, "access", ACCESS_FILE_NAME));
+  const options = { storage, log: () => {}, errorLog: () => {} };
+  expect(await runAccessInit(options)).toBe(0);
+  await rm(storage.filePath);
+  expect(await runAccessInit(options)).toBe(1);
+  expect(await storage.read()).toEqual({ status: "missing" });
+});

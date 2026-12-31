@@ -136,18 +136,46 @@ function sendTest(): void {
   socket?.emit(SOCKET_EVENTS.screenTestRequest, { requestedAt: lastSentAt.value });
 }
 
+// Sequence guard for access loads: a slow earlier response must never
+// resurrect a stale authorization after a newer one decided otherwise.
+let accessSeq = 0;
+
 async function loadAccess(): Promise<boolean> {
+  const token = ++accessSeq;
   try {
     const response = await fetch("/api/v1/access/session", {
       headers: { Accept: "application/json" },
       cache: "no-store",
     });
-    if (!response.ok) return false;
+    if (token !== accessSeq) return authorized.value;
+    if (!response.ok) {
+      access.value = null;
+      return false;
+    }
     access.value = (await response.json()) as AccessSessionResponse;
+    if (token !== accessSeq) return authorized.value;
     return authorized.value;
   } catch {
+    if (token !== accessSeq) return authorized.value;
     return false;
   }
+}
+
+/** Re-read access; when it is gone, drop stale UI data and stop the socket. */
+async function refreshAccessAndData(): Promise<void> {
+  const allowed = await loadAccess();
+  if (!allowed) {
+    configSeq += 1;
+    configStatus.value = null;
+    configError.value = null;
+    retryNotice.value = null;
+    health.value = null;
+    lastSentAt.value = null;
+    socket?.disconnect();
+    connectionState.value = "disconnected";
+    return;
+  }
+  await refreshAll();
 }
 
 onMounted(() => {
@@ -168,7 +196,16 @@ function connectSocket(): void {
   });
   socket.on("connect", () => {
     connectionState.value = "connected";
-    void refreshAll();
+    // Reconnect (initial or after a drop) re-verifies access first: a
+    // revocation or protection change during the outage must not keep
+    // showing the old management state.
+    void refreshAccessAndData();
+  });
+  socket.on(SOCKET_EVENTS.accessChanged, () => {
+    void refreshAccessAndData();
+  });
+  socket.on(SOCKET_EVENTS.accessRevoked, () => {
+    void refreshAccessAndData();
   });
   socket.on("disconnect", () => {
     connectionState.value = "disconnected";

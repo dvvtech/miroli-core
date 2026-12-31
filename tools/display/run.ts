@@ -20,9 +20,10 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import jsQR from "jsqr";
 import { chromium, type Browser, type Page } from "playwright";
 import type { MiroliConfiguration } from "@miroli/shared";
 import type { BuiltApp } from "../../apps/server/dist/app.js";
@@ -32,6 +33,7 @@ import { runH5Group, type H5Rig } from "./h5.js";
 type BuildAppFn = (options: {
   logger?: boolean;
   dataDir?: string;
+  panelAddress?: string;
   staticDirs?: { displayDir?: string; controlPanelDir?: string };
 }) => Promise<BuiltApp>;
 // Loaded by absolute repo-root path at runtime: the compiled runner lives
@@ -444,13 +446,18 @@ interface Backend {
   port: number;
   dataDir: string;
 }
-async function startBackend(dataDir: string, port = 0): Promise<Backend> {
+async function startBackend(
+  dataDir: string,
+  port = 0,
+  options: { host?: string; panelAddress?: string } = {},
+): Promise<Backend> {
   const built = await buildApp({
     logger: false,
     dataDir,
+    ...(options.panelAddress !== undefined ? { panelAddress: options.panelAddress } : {}),
     staticDirs: { displayDir: DISPLAY_DIST, controlPanelDir: PANEL_DIST },
   });
-  const address = await built.app.listen({ host: "127.0.0.1", port });
+  const address = await built.app.listen({ host: options.host ?? "127.0.0.1", port });
   const url = new URL(address);
   return { built, address, origin: url.origin, port: Number(url.port), dataDir };
 }
@@ -689,8 +696,12 @@ async function main(): Promise<number> {
   let browser: Browser | undefined;
   let exitCode = 0;
 
-  const trackBackend = async (dir: string, port = 0): Promise<Backend> => {
-    const b = await startBackend(dir, port);
+  const trackBackend = async (
+    dir: string,
+    port = 0,
+    options: { host?: string; panelAddress?: string } = {},
+  ): Promise<Backend> => {
+    const b = await startBackend(dir, port, options);
     backends.add(b);
     return b;
   };
@@ -1830,9 +1841,17 @@ async function main(): Promise<number> {
     await i2Scenario(
       "I2-01 local setup screen, redeem from another context, invite + revoke",
       async () => {
+        // Genuine LAN check: bind all interfaces and pin the panel address
+        // to this host's real LAN IPv4, so the QR must decode to it and
+        // HTTP over that address must work from separate contexts.
+        const lan = Object.values(networkInterfaces())
+          .flatMap((entries) => entries ?? [])
+          .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+        assert(lan !== undefined, "I2-01 unavailable: no LAN IPv4 interface on this host");
         const dir = await freshDataDir(tempDirs);
         await prepareAccess(dir);
-        const backend = await trackBackend(dir);
+        const backend = await trackBackend(dir, 0, { host: "0.0.0.0", panelAddress: lan });
+        const expectedPanelUrl = `http://${lan}:${backend.port}/`;
         const displayCtx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
         const displayPage = await displayCtx.newPage();
         const displayTracker = attachTracker(displayPage, backend.origin);
@@ -1862,52 +1881,35 @@ async function main(): Promise<number> {
             if (!last.hidden && pred(last)) return last;
             await sleep(150);
           }
-          throw new Error(`timeout waiting setup ${label}: ${JSON.stringify(last)}`);
+          throw new Error(`timeout waiting setup ${label}`);
         };
         const first = await waitSetup(
           "primary PIN",
           (s) => s.pin !== null && /^\d{6}$/.test(s.pin!),
         );
         const primaryPin = first.pin!;
-        assert(first.url === null || first.url.startsWith("http://"), `panel url ${first.url}`);
-        if (first.url !== null && !first.url.includes("недоступен")) {
-          const decoded = await displayPage.evaluate(async () => {
-            const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
-            if (canvas === null) return null;
-            const Detector = (window as unknown as Record<string, unknown>).BarcodeDetector as
-              | (new (opts: { formats: string[] }) => {
-                  detect(s: CanvasImageSource): Promise<Array<{ rawValue: string }>>;
-                })
-              | undefined;
-            if (Detector === undefined) return null;
-            try {
-              const results = await new Detector({ formats: ["qr_code"] }).detect(canvas);
-              return results[0]?.rawValue ?? null;
-            } catch {
-              return null;
-            }
-          });
-          if (decoded !== null) {
-            assert(decoded === first.url, `QR decoded ${decoded} != ${first.url}`);
-          }
-          const darkPixels = await displayPage.evaluate(() => {
-            const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
-            if (canvas === null) return 0;
-            const ctx = canvas.getContext("2d");
-            if (ctx === null) return 0;
-            const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-            let dark = 0;
-            for (let i = 0; i < data.length; i += 4) if ((data[i] ?? 255) < 128) dark++;
-            return dark;
-          });
-          assert(darkPixels > 100, `QR canvas looks blank (${darkPixels} dark px)`);
-        }
-        await displayPage.screenshot({ path: join(shotsDir, "i2-setup.png") });
+        assert(
+          first.url === expectedPanelUrl,
+          "panel url shown on the local screen differs from the LAN url",
+        );
+        // Real decode of the rendered QR pixels with a local decoder.
+        const pixels = await displayPage.evaluate(() => {
+          const canvas = document.querySelector<HTMLCanvasElement>(".display-access-setup-qr");
+          if (canvas === null) throw new Error("QR canvas missing");
+          const ctx = canvas.getContext("2d");
+          if (ctx === null) throw new Error("QR canvas has no 2d context");
+          const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          return { width: image.width, height: image.height, data: Array.from(image.data) };
+        });
+        const decoded = jsQR(new Uint8ClampedArray(pixels.data), pixels.width, pixels.height)?.data;
+        assert(decoded === expectedPanelUrl, "QR did not decode to the panel URL");
+        const panelOrigin = new URL(decoded).origin;
 
         // A separate browser context redeems the PIN over ordinary HTTP.
         const panelCtx = await browser!.newContext({ viewport: { width: 1280, height: 720 } });
         const panelPage = await panelCtx.newPage();
-        await panelPage.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+        // Opened by the DECODED QR address itself — HTTP over LAN.
+        await panelPage.goto(`${panelOrigin}/`, { waitUntil: "domcontentloaded" });
         const redeem = await panelPage.evaluate(async (pin: string) => {
           const res = await fetch("/api/v1/access/redeem", {
             method: "POST",
@@ -1943,7 +1945,8 @@ async function main(): Promise<number> {
           .getByRole("button", { name: "Проверить экран" })
           .waitFor({ state: "visible", timeout: 15_000 });
 
-        // Owner creates a second invite; the new code appears on the mirror.
+        // Owner creates a second invite; the screen was already proven
+        // hidden above, so a visible code now is a fresh invite cycle.
         const invitePinBefore = primaryPin;
         const created = await panelPage.evaluate(async () => {
           const res = await fetch("/api/v1/access/invites", {
@@ -1957,16 +1960,15 @@ async function main(): Promise<number> {
           created.status === 200 && !created.text.includes("pin"),
           `invite -> ${created.status} ${created.text}`,
         );
-        const second = await waitSetup(
-          "second PIN",
-          (s) => s.pin !== null && s.pin !== invitePinBefore,
-        );
-        assert(/^\d{6}$/.test(second.pin!), `second pin ${second.pin}`);
+        const second = await waitSetup("second PIN", (s) => s.pin !== null);
+        assert(/^\d{6}$/.test(second.pin!), "invalid second PIN format");
+        assert(second.url === expectedPanelUrl, "second-cycle panel url differs");
+        void invitePinBefore;
 
         // Redeem in a third context, then revoke it from the owner panel.
         const guestCtx = await browser!.newContext({ viewport: { width: 800, height: 600 } });
         const guestPage = await guestCtx.newPage();
-        await guestPage.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+        await guestPage.goto(`${panelOrigin}/`, { waitUntil: "domcontentloaded" });
         const guestRedeem = await guestPage.evaluate(async (pin: string) => {
           const res = await fetch("/api/v1/access/redeem", {
             method: "POST",
@@ -2003,7 +2005,7 @@ async function main(): Promise<number> {
         await panelCtx.close();
         await displayCtx.close();
         await stopBackend(backend);
-        return "setup PIN+QR shown only on local display, redeemed from separate contexts, hidden after use, second invite shown, revoked guest lost access";
+        return "QR really decoded to the LAN panel URL and HTTP over it worked from separate contexts; setup PIN only on the local display, hidden after use, fresh invite cycle shown, revoked guest lost access";
       },
     );
 
