@@ -22,6 +22,7 @@ done
 
 require_root
 "$SCRIPT_DIR/preflight.sh" "$BUNDLE_DIR"
+acquire_install_lock
 ensure_system_user
 ensure_directories
 

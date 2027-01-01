@@ -34,22 +34,9 @@ fi
 require_root
 "$SCRIPT_DIR/preflight.sh" "$BUNDLE_DIR"
 
-# Concurrency lock (skipped in dry-run, which changes nothing).
-lock_dir="$MIROLI_CORE_ROOT/.install.lock.d"
-cleanup_lock() {
-  if [ "${MIROLI_LOCK_HELD:-0}" = "1" ]; then
-    rmdir "$lock_dir" 2>/dev/null || true
-  fi
-}
-if ! is_dry_run; then
-  mkdir -p "$MIROLI_CORE_ROOT" 2>/dev/null || true
-  if ! mkdir "$lock_dir" 2>/dev/null; then
-    die "another installation operation appears in progress ($lock_dir exists)"
-  fi
-  MIROLI_LOCK_HELD=1
-  export MIROLI_LOCK_HELD
-  trap cleanup_lock 0 INT TERM
-fi
+# Shared installation lock (R2-F7.1): one lock for every
+# state-changing installer; skipped in dry-run (changes nothing).
+acquire_install_lock
 
 ensure_system_user
 ensure_directories
@@ -63,9 +50,15 @@ if ! is_dry_run; then
   bundle_bytes="$(release_size_bytes "$BUNDLE_DIR")"
   pilot_bytes="$(release_size_bytes "$MIROLI_PILOT_DIR/data")"
   inode_estimate="$(file_count_inodes "$BUNDLE_DIR" "$MIROLI_PILOT_DIR/data")"
+  # Staging already happened: its bytes are the already-present
+  # allowance so the re-check does not reserve them twice (R2-F7.4).
+  staged_bytes=0
+  [ -d "$MIROLI_RELEASES_DIR/$STAGED_SHA" ] && staged_bytes="$(release_size_bytes "$MIROLI_RELEASES_DIR/$STAGED_SHA")"
   MIROLI_DEPLOY_CLI="$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
     node "$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
-    estimate-space / "$bundle_bytes" "$pilot_bytes" 0 "$inode_estimate" >/dev/null
+    estimate-space / "$bundle_bytes" "$pilot_bytes" "$staged_bytes" "$inode_estimate" \
+    --extra "$(nearest_existing_dir "$MIROLI_BACKUP_DIR"):$pilot_bytes" \
+    --extra "$(nearest_existing_dir "$MIROLI_DATA_DIR_SYSTEM"):$pilot_bytes" >/dev/null
 fi
 
 # --- Stop the pilot backend by verified identity (F7). Ambiguity means
@@ -95,19 +88,25 @@ if [ "$find_rc" -eq 0 ]; then
 else
   log "no running pilot backend found"
 fi
-stop_pilot_chromium
+stop_pilot_chromium || die "pilot Chromium stop failed or was ambiguous; refusing to proceed (permanent Display must not run beside a pilot kiosk)"
 if ! is_dry_run; then
-  # Absence of HTTP 200 is not proof: require the process gone AND
-  # nothing answering on the port (connection-level check).
+  # Absence of HTTP 200 is not proof (R2-F4): require the process gone
+  # AND a dedicated TCP listener check proving :3000 free on IPv4/IPv6
+  # loopback. Anything unconclusive also refuses the copy.
   if [ "$find_rc" -eq 0 ] && pid_running "$pilot_pid"; then
     die "pilot process still exists after SIGTERM; refusing to copy"
   fi
-  if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:3000/" 2>/dev/null; then
-    die "something still answers on :3000 — refusing to copy data under a live backend"
-  fi
-  log "pilot process gone and port :3000 quiet"
+  set +e
+  port_state="$(port_3000_state)"
+  port_rc=$?
+  set -e
+  case "$port_state:$port_rc" in
+    "free:1") log "pilot process gone and TCP :3000 free" ;;
+    "listening:0") die "something is still listening on :3000 — refusing to copy data under a live backend" ;;
+    *) die "cannot confirm TCP :3000 is free (state=$port_state rc=$port_rc); refusing to copy" ;;
+  esac
 else
-  log "DRY-RUN: would confirm pilot absence and a quiet :3000 before copying"
+  log "DRY-RUN: would confirm pilot absence and a free TCP :3000 (listener check, not HTTP) before copying"
 fi
 
 # --- Consistent protected backup first, then the copy; verify BOTH
@@ -132,8 +131,12 @@ fi
 
 switch_to_release "$STAGED_SHA"
 if ! is_dry_run; then
-  restart_backend
-  wait_for_health 30 || die "permanent backend did not become healthy (see journalctl -u miroli-core)"
+  if ! restart_backend_safely; then
+    die "permanent backend restart failed after switch to $STAGED_SHA (see journalctl -u miroli-core); data and both states preserved for manual recovery"
+  fi
+  if ! wait_for_health 30; then
+    die "permanent backend did not become healthy (see journalctl -u miroli-core)"
+  fi
 fi
 log "permanent backend prepared on migrated data; pilot copy left untouched at $MIROLI_PILOT_DIR"
 log "next: run verify.sh, confirm on the owner's phone, then separately enable autoload (docs/deployment/README.md)"

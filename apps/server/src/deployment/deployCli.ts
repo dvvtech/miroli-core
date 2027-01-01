@@ -101,8 +101,25 @@ export function main(argv: string[]): number {
       // estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate>
       // Conservative peak estimate (F8) checked against <path> in one step.
       const usage =
-        "estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate>";
-      const { positionals } = parseArgs(rest, [], usage);
+        "estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate> [--extra <path>:<bytes>]";
+      const positionals: string[] = [];
+      const extras: Array<{ path: string; bytes: number }> = [];
+      for (let i = 0; i < rest.length; i++) {
+        const arg = rest[i] ?? "";
+        if (arg === "--extra") {
+          const spec = rest[++i] ?? "";
+          const sep = spec.lastIndexOf(":");
+          if (sep <= 0) throw new Error(`usage: ${usage}`);
+          extras.push({
+            path: spec.slice(0, sep),
+            bytes: nonNegativeInt(spec.slice(sep + 1), usage),
+          });
+        } else if (arg.startsWith("--")) {
+          throw new Error(`unknown flag ${arg} (usage: ${usage})`);
+        } else {
+          positionals.push(arg);
+        }
+      }
       const [path, bundleRaw, dataRaw, presentRaw, inodesRaw] = exactly(positionals, 5, usage);
       const estimate = estimatePeakSpace({
         bundlePresentBytes: nonNegativeInt(presentRaw, usage),
@@ -119,6 +136,12 @@ export function main(argv: string[]): number {
         estimate.neededBytes,
         estimate.neededInodes,
       );
+      // Other destination filesystems (data, backup, cache) each get
+      // their own byte check (R2-F7.4); locations sharing this primary
+      // filesystem are covered conservatively by the main estimate.
+      for (const extra of extras) {
+        assertSpace(diskSpaceReport(extra.path), extra.bytes, 0);
+      }
       console.log(JSON.stringify({ ...report, ...estimate }));
       return 0;
     }

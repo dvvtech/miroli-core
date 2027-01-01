@@ -1,26 +1,16 @@
 #!/bin/sh
-# Verification of a permanent installation (F11).
+# Verification of a permanent installation (R2-F2/F7.5/F7.6).
 #
-# Automatic checks are printed as AUTO lines. Anything that needs the
-# owner's eyes/phone is listed under MANUAL and is never reported as
-# automatically proven. HTTP /health alone never counts as success:
-# service state, release identity, main process, app response, config
-# state (with an owner cookie file) and store presence are checked.
-#
-# Usage: verify.sh [--session-cookie-file <path>]
-# The cookie file (one `miroli_session=...` line, owner-only machine
-# file) is read locally and never printed or sent anywhere else.
+# Automatic checks are printed as AUTO lines, failures as AUTO-FAIL.
+# Anything needing the owner's eyes/phone is MANUAL and is never
+# reported as automatically proven. HTTP /health alone never counts:
+# service state, release identity, the actual main process (exact
+# argv/UID/cwd via proc-check.py), app response and store presence
+# are checked separately. No owner cookie is ever used here — the
+# authorised-panel confirmation stays a manual operator step.
 set -eu
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
-
-COOKIE_FILE=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --session-cookie-file) COOKIE_FILE="${2:-}"; shift 2 ;;
-    *) die "usage: verify.sh [--session-cookie-file <path>]" ;;
-  esac
-done
 
 failures=0
 auto() { echo "AUTO: $*"; }
@@ -52,22 +42,28 @@ else
 fi
 
 echo "== Main process =="
-main_pid="$(systemctl show -p MainPID --value miroli-core.service 2>/dev/null || echo "")"
-if [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && [ -d "/proc/$main_pid" ]; then
-  exe="$(readlink "/proc/$main_pid/exe" 2>/dev/null || echo "")"
-  argv="$(tr '\0' ' ' < "/proc/$main_pid/cmdline" 2>/dev/null || echo "")"
-  real_current="$(readlink -f "$MIROLI_CORE_ROOT/current" 2>/dev/null || echo "")"
-  case "$(basename "$exe")" in
-    node) auto "main process $main_pid is node" ;;
-    *) bad "main process $main_pid exe is not node ($exe)" ;;
-  esac
-  case "$argv" in
-    *"$real_current/apps/server/dist/index.js"*) auto "main process runs the current release entry point" ;;
-    *) bad "main process argv does not contain the current release entry point" ;;
-  esac
-else
-  bad "no main PID reported by systemd"
+data_dir="$MIROLI_DATA_DIR_SYSTEM"
+if [ -f "$MIROLI_ENV_FILE" ]; then
+  env_data_dir="$(grep -E '^MIROLI_DATA_DIR=' "$MIROLI_ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+  [ -n "${env_data_dir:-}" ] && data_dir="$env_data_dir"
 fi
+main_pid="$(systemctl show -p MainPID --value miroli-core.service 2>/dev/null || echo "")"
+case "$main_pid" in
+  ''|*[!0-9]*|0) bad "no main PID reported by systemd" ;;
+  *)
+    service_uid="$(stat -c %u "$data_dir" 2>/dev/null || echo "")"
+    if [ -z "$service_uid" ]; then
+      bad "cannot determine service UID from $data_dir"
+    else
+      result="$(verify_main_process "$main_pid" "$service_uid" 2>/dev/null || true)"
+      case "$result" in
+        "ok $current_sha") auto "main process $main_pid provably runs current release $current_sha (exe=node, service UID, cwd and exact entry argument)" ;;
+        "ok "*) bad "main process $main_pid runs a different release than current ($result)" ;;
+        *) bad "main process $main_pid does not provably run the current release ($result)" ;;
+      esac
+    fi
+    ;;
+esac
 
 echo "== Application response =="
 if curl -fsS --max-time 3 "http://127.0.0.1:3000/api/v1/health" >/dev/null 2>&1; then
@@ -76,62 +72,48 @@ else
   bad "health endpoint does not answer"
 fi
 
-echo "== Configuration and access store =="
-data_dir="$MIROLI_DATA_DIR_SYSTEM"
-if [ -f "$MIROLI_ENV_FILE" ]; then
-  env_data_dir="$(grep -E '^MIROLI_DATA_DIR=' "$MIROLI_ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
-  [ -n "${env_data_dir:-}" ] && data_dir="$env_data_dir"
-fi
+echo "== Access store presence (contents never read) =="
 if [ -f "$data_dir/access/access.json" ]; then
   stat -c 'AUTO: access store present (%a %U %n)' "$data_dir/access/access.json"
 else
   bad "access store not found at $data_dir/access/access.json"
 fi
-if [ -n "$COOKIE_FILE" ]; then
-  cookie_header="$(head -n 1 "$COOKIE_FILE" | tr -d '\r\n')"
-  case "$cookie_header" in
-    miroli_session=*) ;;
-    *) cookie_header="miroli_session=$cookie_header" ;;
-  esac
-  status_body="$(curl -s --max-time 3 -H "Cookie: $cookie_header" "http://127.0.0.1:3000/api/v1/configuration/status" || true)"
-  case "$status_body" in
-    *'"status":"ready"'*)
-      revision="$(printf '%s' "$status_body" | grep -o '"revision":[0-9]*' | head -n 1 || true)"
-      auto "configuration status ready ($revision)"
-      ;;
-    *)
-      bad "configuration status did not report ready (see owner session / journal)"
-      ;;
-  esac
-else
-  echo "MANUAL: configuration-loaded state needs an owner session; rerun with --session-cookie-file <file> or confirm in the panel"
-fi
+echo "MANUAL: configuration-loaded and owner-session state — open the panel as the existing owner and confirm revision/status there (no cookie is handled by this script)"
 
-echo "== Display service (auto part) =="
-if systemctl --user is-active --quiet miroli-display.service 2>/dev/null; then
-  auto "miroli-display.service (user) is active"
+echo "== Display user service =="
+# The graphical-session user is never root's $HOME: derive it from
+# MIROLI_DISPLAY_USER, else SUDO_USER, else the current user.
+display_user="${MIROLI_DISPLAY_USER:-${SUDO_USER:-$(id -un)}}"
+display_home="$(getent passwd "$display_user" 2>/dev/null | cut -d: -f6 || true)"
+if [ -n "${display_home:-}" ] && [ -f "$display_home/.config/systemd/user/miroli-display.service" ]; then
+  auto "miroli-display.service unit installed for $display_user"
 else
-  echo "AUTO-INFO: miroli-display.service (user) is not active (starts with the graphical session)"
+  bad "miroli-display.service unit not found for user $display_user (Display not installed for this user)"
+fi
+display_uid="$(id -u "$display_user" 2>/dev/null || echo "")"
+user_active=""
+if [ -n "$display_uid" ] && [ -d "/run/user/$display_uid" ]; then
+  if [ "$(id -u)" -eq 0 ] && [ "$display_user" != "root" ] && command -v runuser >/dev/null 2>&1; then
+    user_active="$(runuser -u "$display_user" -- env XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
+  elif [ "$(id -un)" = "$display_user" ]; then
+    user_active="$(XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
+  fi
+fi
+if [ "$user_active" = "active" ]; then
+  auto "miroli-display.service (user $display_user) is active"
+else
+  echo "MANUAL: miroli-display.service is not active right now — expected before graphical login / autostart enablement; confirm after login"
 fi
 chromium_count=0
-for proc_dir in /proc/[0-9]*; do
-  [ -d "$proc_dir" ] || continue
-  exe="$(readlink "$proc_dir/exe" 2>/dev/null || echo "")"
-  case "$(basename "$exe")" in
-    chromium*|chrome) ;;
-    *) continue ;;
-  esac
-  argv="$(tr '\0' ' ' < "$proc_dir/cmdline" 2>/dev/null || echo "")"
-  case "$argv" in
-    *"--user-data-dir=$HOME/.local/share/miroli/chromium"*) chromium_count=$((chromium_count + 1)) ;;
-  esac
-done
-auto "processes with the Display Chromium profile: $chromium_count (main + children may share the token)"
+if [ -n "${display_home:-}" ] && [ -n "$display_uid" ]; then
+  chromium_count="$(python3 "$SCRIPT_DIR/proc-check.py" chromium-scan "$display_home/.local/share/miroli/chromium" "$display_uid" 2>/dev/null | grep -c '^main ' || true)"
+fi
+auto "main Chromium processes with the Display profile of $display_user: $chromium_count"
 
 echo "== Manual confirmation required =="
 echo "MANUAL: local screen shows the mirror (not a stale/setup screen unless expected)"
+echo "MANUAL: exactly one Chromium kiosk window is visible and it is the current release's Display"
 echo "MANUAL: owner's phone opens the panel and is recognised as the existing trusted device"
-echo "MANUAL: exactly one Chromium kiosk window is visible on the mirror"
 
 if [ "$failures" -gt 0 ]; then
   echo "verify: $failures automatic check(s) failed"

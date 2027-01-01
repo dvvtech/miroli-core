@@ -438,6 +438,36 @@ describe("release bundle", () => {
     expect(() => verifyRelease(hand)).toThrow(/must not contain/);
   });
 
+  it("installed mode allows npm workspace links inside the release, rejects escapes (R2-F1)", async (ctx) => {
+    const source = await tempDir("miroli-bundle-src-");
+    await writeFakeBundle(source);
+    const out = join(await tempDir("miroli-bundle-out-"), "bundle");
+    collectRelease(source, out, SHA_A);
+    try {
+      await mkdir(join(out, "node_modules/@miroli"), { recursive: true });
+      await symlink(join(out, "packages/shared"), join(out, "node_modules/@miroli/shared"));
+      await mkdir(join(out, "node_modules/somepkg/test"), { recursive: true });
+      await writeFile(join(out, "node_modules/somepkg/index.ts"), "export const x = 1;\n");
+      await writeFile(join(out, "node_modules/somepkg/test/x.test.js"), "");
+      await mkdir(join(out, "node_modules/.bin"), { recursive: true });
+      await symlink(
+        join(out, "node_modules/somepkg/index.ts"),
+        join(out, "node_modules/.bin/somepkg"),
+      );
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === "EPERM" || code === "EACCES" || code === "ENOSYS") ctx.skip();
+      throw error;
+    }
+    // Installed verification passes; shipped-bundle verification does not.
+    expect(verifyRelease(out, { allowNodeModules: true }).sha).toBe(SHA_A);
+    expect(() => verifyRelease(out)).toThrow(/node_modules/);
+    // A dependency link escaping the release is refused in both modes.
+    const outside = await tempDir("miroli-outside-");
+    await symlink(outside, join(out, "node_modules/evil"));
+    expect(() => verifyRelease(out, { allowNodeModules: true })).toThrow(/escapes the release/);
+  });
+
   it("requires a built tree", async () => {
     const source = await tempDir("miroli-bundle-empty-");
     expect(() => collectRelease(source, join(source, "out"), SHA_A)).toThrow(/run npm run build/);

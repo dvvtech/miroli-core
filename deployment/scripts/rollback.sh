@@ -18,6 +18,7 @@ for arg in "$@"; do
   esac
 done
 require_root
+acquire_install_lock
 if [ "$TARGET" = "previous" ]; then
   [ -f "$MIROLI_CORE_ROOT/.previous-release" ] || die "no recorded previous release"
   TARGET="$(cat "$MIROLI_CORE_ROOT/.previous-release")"
@@ -32,7 +33,9 @@ if is_dry_run; then
   log "DRY-RUN: would restart miroli-core and verify health on $TARGET"
   exit 0
 fi
-restart_backend
+if ! restart_backend_safely; then
+  die "rollback restart of $TARGET failed. current=$TARGET previous-known=$current_now data=$MIROLI_DATA_DIR_SYSTEM — try: systemctl reset-failed miroli-core.service; systemctl start miroli-core.service; journalctl -u miroli-core"
+fi
 if ! wait_for_health 10; then
   die "rollback to $TARGET did not become healthy; NOT switching data or releases further. Recovery: current=$TARGET previous-known=$current_now data=$MIROLI_DATA_DIR_SYSTEM — inspect journalctl -u miroli-core, fix, then re-run rollback/upgrade deliberately"
 fi

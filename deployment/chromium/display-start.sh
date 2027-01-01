@@ -1,4 +1,5 @@
 #!/bin/sh
+# Managed by miroli-core (MC-003J5B)
 # Starts the local Display in Chromium kiosk on Wayland.
 # Installed to ~/.local/share/miroli/display-start.sh by the installer.
 # Waits (bounded) for a Wayland socket and for the backend health

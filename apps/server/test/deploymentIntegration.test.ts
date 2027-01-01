@@ -20,8 +20,10 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -82,14 +84,23 @@ function makeStubBin(stateDir: string): string {
     [
       // Only mutating verbs are logged: read-only queries (is-active,
       // show) happen even in dry-run and must not count as changes.
-      `case " $* " in *" daemon-reload "*|*" restart "*|*" start "*|*" enable "*) ${log("systemctl")} ;; esac`,
-      `for a in "$@"; do case "$a" in is-active) ;; esac; done`,
+      `case " $* " in *" daemon-reload "*|*" restart "*|*" start "*|*" enable "*|*" reset-failed "*) ${log("systemctl")} ;; esac`,
+      // Controllable restart failures for R2-F3 scenarios.
+      `case " $* " in *" restart "*miroli-core.service*)`,
+      `  if [ -f "$FAKE_STATE_DIR/fail-restart-core-once" ]; then rm -f "$FAKE_STATE_DIR/fail-restart-core-once"; exit 1; fi`,
+      `  if [ -f "$FAKE_STATE_DIR/fail-restart-core-always" ]; then exit 1; fi;;`,
+      `esac`,
+      `case " $* " in *" restart "*miroli-mdns.service*)`,
+      `  if [ -f "$FAKE_STATE_DIR/fail-restart-mdns" ]; then exit 1; fi;;`,
+      `esac`,
       `case " $* " in *" is-active "*)`,
       `  case " $* " in *"--user"*) exit 1;; esac`,
       `  case " $* " in *miroli-core.service*) [ -f "$FAKE_STATE_DIR/permanent-active" ] && { echo active; exit 0; }; exit 1;; esac`,
       `  exit 1;;`,
       `esac`,
-      `case " $* " in *" show "*) echo 0;; esac`,
+      `case " $* " in *" show "*)`,
+      `  if [ -f "$FAKE_STATE_DIR/main-pid" ]; then cat "$FAKE_STATE_DIR/main-pid"; else echo 0; fi;;`,
+      `esac`,
       `exit 0`,
     ].join("\n"),
   );
@@ -242,7 +253,8 @@ function launchFakePilot(pilotDir: string, listen: boolean): ChildProcess {
     entry,
     [
       "const http = require('http');",
-      "process.on('SIGTERM', () => process.exit(0));",
+      // Delayed termination (R2-F5): migration must wait, not assume.
+      "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500));",
       "if (process.env.FAKE_LISTEN === '1') {",
       "  const s = http.createServer((req, res) => { res.statusCode = 500; res.end('x'); });",
       "  s.listen(3000);",
@@ -573,7 +585,286 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     expect(afterDisable).toContain("exec my-thing &");
   });
 
-  it("14. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
+  it("14. real npm ci into an isolated bundle copy, then verify --installed (R2-F1)", () => {
+    const iso = join(h.root, "iso-real");
+    cpSync(h.bundleA, iso, { recursive: true });
+    const ci = spawnSync(
+      "npm",
+      ["ci", "--omit=dev", "--no-audit", "--no-fund", "--ignore-scripts"],
+      {
+        cwd: iso,
+        // Real npm from the toolchain, NOT the PATH stub used elsewhere.
+        env: {
+          ...process.env,
+          PATH: `${dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+          npm_config_cache: join(h.stateDir, "npm-real-cache"),
+        },
+        encoding: "utf8",
+        timeout: 600_000,
+      },
+    );
+    expect(ci.status, `${ci.stderr ?? ""}`.slice(-3000)).toBe(0);
+    expect(existsSync(join(iso, "node_modules/@miroli/shared"))).toBe(true);
+    const cli = join(iso, "apps/server/dist/deployment/deployCli.js");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const verified = spawnSync(process.execPath, [cli, "verify-release", "--installed", iso], {
+        encoding: "utf8",
+      });
+      expect(verified.status, verified.stderr).toBe(0);
+      expect(verified.stdout).toContain(`ok ${SHA_A}`);
+    }
+    const strict = spawnSync(process.execPath, [cli, "verify-release", iso], { encoding: "utf8" });
+    expect(strict.status).not.toBe(0);
+    const resolved = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        "import('@miroli/shared').then(m => console.log(typeof m.SOCKET_EVENTS))",
+      ],
+      { cwd: iso, encoding: "utf8" },
+    );
+    expect(resolved.status, resolved.stderr).toBe(0);
+    expect(resolved.stdout).toContain("object");
+  }, 600_000);
+
+  it("15. main-process identity: through current, direct path, stale switch, foreign, absent (R2-F2)", async () => {
+    const core = join(h.root, "core-mainproc");
+    const dataDir = join(h.root, "data-mainproc");
+    mkdirSync(dataDir, { recursive: true });
+    const script = '"use strict"; setInterval(() => {}, 1000);\n';
+    for (const sha of [SHA_A, SHA_B]) {
+      const dir = join(core, "releases", sha, "apps/server/dist");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "index.js"), script);
+    }
+    symlinkSync(join("releases", SHA_A), join(core, "current"));
+    const uid = process.getuid?.() ?? 0;
+    const verify = (pid: number, targetCore = core) => {
+      const r = spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${SCRIPTS}" MIROLI_CORE_ROOT="${targetCore}"; . "${SCRIPTS}/lib.sh"; verify_main_process ${pid} ${uid}`,
+        ],
+        { encoding: "utf8" },
+      );
+      return { status: r.status ?? -1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+    };
+    const spawnProc = (args: string[], cwd: string) => {
+      const child = spawn(process.execPath, args, { cwd, stdio: "ignore" });
+      children.push(child);
+      return child;
+    };
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const throughCurrent = spawnProc(
+      [join(core, "current/apps/server/dist/index.js")],
+      join(core, "current"),
+    );
+    const direct = spawnProc(
+      [join(core, "releases", SHA_A, "apps/server/dist/index.js")],
+      join(core, "current"),
+    );
+    const foreign = spawnProc(["-e", "setInterval(() => {}, 1000)"], core);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(verify(throughCurrent.pid!).out).toContain(`ok ${SHA_A}`);
+    expect(verify(direct.pid!).out).toContain(`ok ${SHA_A}`);
+    expect(verify(foreign.pid!).status).not.toBe(0);
+
+    // Switch current while the through-current process still runs:
+    // it must now be reported as not running the current release.
+    rmSync(join(core, "current"));
+    symlinkSync(join("releases", SHA_B), join(core, "current"));
+    const stale = verify(throughCurrent.pid!);
+    expect(stale.status).not.toBe(0);
+    expect(stale.out).toMatch(/fail/);
+    const directStale = verify(direct.pid!);
+    expect(directStale.status).not.toBe(0);
+
+    const emptyCore = join(h.root, "core-empty");
+    mkdirSync(emptyCore, { recursive: true });
+    expect(verify(direct.pid!, emptyCore).status).not.toBe(0);
+
+    for (const child of [throughCurrent, direct, foreign]) child.kill("SIGKILL");
+  });
+
+  it("16. pilot exact-argv regressions and chromium classification (R2-F5)", async () => {
+    const pilotDir = join(h.root, "pilot-argv");
+    const appDir = join(pilotDir, "app");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const entry = join(appDir, "apps/server/dist/index.js");
+    mkdirSync(join(appDir, "apps/server/dist"), { recursive: true });
+    const body = "setInterval(() => {}, 1000);\n";
+    writeFileSync(entry, body);
+    writeFileSync(`${entry}.evil`, body);
+    const uid = process.getuid?.() ?? 0;
+    const matches = (pid: number, expectedUid = uid) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${SCRIPTS}"; export MIROLI_PILOT_DIR="${pilotDir}"; . "${SCRIPTS}/lib.sh"; pilot_process_matches ${pid} ${expectedUid}`,
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+    // pilot_process_matches derives UID from the pilot dir; the
+    // wrong-UID case goes through proc-check.py directly below.
+    const good = spawn(process.execPath, [entry], { cwd: appDir, stdio: "ignore" });
+    const suffix = spawn(process.execPath, [`${entry}.evil`], { cwd: appDir, stdio: "ignore" });
+    const flagValue = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", entry], {
+      cwd: appDir,
+      stdio: "ignore",
+    });
+    children.push(good, suffix, flagValue);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(matches(good.pid!)).toBe("match");
+    expect(matches(suffix.pid!)).toBe("no");
+    expect(matches(flagValue.pid!)).toBe("no");
+    const wrongUid = spawnSync(
+      "python3",
+      [
+        join(SCRIPTS, "proc-check.py"),
+        "backend",
+        String(good.pid!),
+        entry,
+        pilotDir,
+        String(uid + 4242),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(wrongUid.stdout.trim()).toBe("no");
+    for (const child of [good, suffix, flagValue]) child.kill("SIGKILL");
+
+    const classify = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import importlib.util,sys",
+          `spec=importlib.util.spec_from_file_location('pc', sys.argv[1])`,
+          "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+          "p='/home/dvv/miroli-core-pilot/chromium'",
+          "print(m.chromium_classify(['chromium','--kiosk','--user-data-dir='+p],'chromium',1000,1000,p))",
+          "print(m.chromium_classify(['chromium','--type=renderer','--user-data-dir='+p],'chromium',1000,1000,p))",
+          "print(m.chromium_classify(['chromium','--type=zygote','--user-data-dir',p],'chromium',1000,1000,p))",
+          "print(m.chromium_classify(['chromium','--user-data-dir='+p+'-evil'],'chromium',1000,1000,p))",
+          "print(m.chromium_classify(['chromium','--user-data-dir='+p],'chromium',1001,1000,p))",
+        ].join("\n"),
+        join(SCRIPTS, "proc-check.py"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(classify.status, classify.stderr).toBe(0);
+    expect(classify.stdout.trim().split("\n")).toEqual(["main", "child", "child", "None", "None"]);
+  });
+
+  it("17. upgrade failure handling: restart-once rolls back, mDNS failure tolerated, always-fail diagnosed (R2-F3)", () => {
+    // (a) first restart fails -> guarded rollback to A succeeds.
+    writeFileSync(join(h.stateDir, "fail-restart-core-once"), "");
+    const once = runScript("upgrade.sh", [h.bundleB], envFor());
+    expect(once.status).not.toBe(0);
+    expect(once.stderr + once.stdout).toContain("rolled back");
+    expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_A}`);
+
+    // (b) mDNS restart failure alone does not fail a healthy Backend.
+    writeFileSync(join(h.stateDir, "fail-restart-mdns"), "");
+    const mdns = runScript("upgrade.sh", [h.bundleB], envFor());
+    expect(mdns.status, mdns.stderr || mdns.stdout).toBe(0);
+    expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_B}`);
+    rmSync(join(h.stateDir, "fail-restart-mdns"), { force: true });
+    const back = runScript("rollback.sh", ["previous"], envFor());
+    expect(back.status, back.stderr || back.stdout).toBe(0);
+    expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_A}`);
+
+    // (c) every restart fails -> rollback switches code back, then
+    // reports a diagnosed recovery state instead of claiming success.
+    writeFileSync(join(h.stateDir, "fail-restart-core-always"), "");
+    const always = runScript("upgrade.sh", [h.bundleB], envFor());
+    expect(always.status).not.toBe(0);
+    expect(always.stderr + always.stdout).toContain("recovery needed");
+    expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_A}`);
+    rmSync(join(h.stateDir, "fail-restart-core-always"), { force: true });
+    expect(readFileSync(join(h.dataDir, "miroli.json"), "utf8")).toContain('"revision":7');
+  });
+
+  it("18. TCP listener accepting without HTTP blocks migration (R2-F4)", async () => {
+    const pilotDir = join(h.root, "pilot-squat");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const squatter = createServer((socket) => {
+      socket.on("data", () => undefined);
+    });
+    await new Promise<void>((resolve) => squatter.listen(3000, "127.0.0.1", resolve));
+    try {
+      const env = envFor({
+        MIROLI_CORE_ROOT: join(h.root, "core-squat"),
+        MIROLI_DATA_DIR: join(h.root, "data-squat"),
+        MIROLI_PILOT_DIR: pilotDir,
+        MIROLI_ENV_FILE: join(h.root, "etc-squat", "core.env"),
+        MIROLI_SYSTEMD_DIR: join(h.root, "systemd-squat"),
+        MIROLI_BACKUP_DIR: join(h.root, "backups-squat"),
+      });
+      const result = runScript("migrate-pilot.sh", [h.bundleA], env);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr + result.stdout).toContain("listening");
+      expect(existsSync(join(h.root, "core-squat/current"))).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => squatter.close(() => resolve()));
+    }
+  });
+
+  it("19. upgrade --dry-run with a not-yet-installed release changes nothing (R2-F6)", () => {
+    const core = join(h.root, "core-dryup");
+    const data = join(h.root, "data-dryup");
+    mkdirSync(data, { recursive: true });
+    const env = envFor({
+      MIROLI_CORE_ROOT: core,
+      MIROLI_DATA_DIR: data,
+      MIROLI_ENV_FILE: join(h.root, "etc-dryup", "core.env"),
+      MIROLI_SYSTEMD_DIR: join(h.root, "systemd-dryup"),
+    });
+    const installed = runScript("install-new.sh", [h.bundleA], env);
+    expect(installed.status, installed.stderr || installed.stdout).toBe(0);
+    expect(currentTarget(core)).toBe(`releases/${SHA_A}`);
+    const before = snapshotTree([join(core, "releases"), join(core, "current")]);
+    const dry = runScript("upgrade.sh", [h.bundleB, "--dry-run"], env);
+    expect(dry.status, dry.stderr || dry.stdout).toBe(0);
+    expect(dry.stdout).toContain("DRY-RUN");
+    expect(currentTarget(core)).toBe(`releases/${SHA_A}`);
+    expect(existsSync(join(core, "releases", SHA_B))).toBe(false);
+    expect(snapshotTree([join(core, "releases"), join(core, "current")])).toBe(before);
+  });
+
+  it("20. installation lock contention and foreign display-start.sh are refused (R2-F7)", () => {
+    mkdirSync(join(h.coreRoot, ".install.lock.d"), { recursive: true });
+    try {
+      const locked = runScript("upgrade.sh", [h.bundleB], envFor());
+      expect(locked.status).not.toBe(0);
+      expect(locked.stderr + locked.stdout).toContain("lock");
+      expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_A}`);
+    } finally {
+      rmSync(join(h.coreRoot, ".install.lock.d"), { recursive: true, force: true });
+    }
+
+    const home = join(h.root, "home-foreign-start");
+    const target = join(home, ".local/share/miroli/display-start.sh");
+    mkdirSync(join(home, ".local/share/miroli"), { recursive: true });
+    writeFileSync(target, "#!/bin/sh\necho foreign\n");
+    const env = envFor({
+      HOME: home,
+      MIROLI_DEPLOY_CLI: join(h.bundleA, "apps/server/dist/deployment/deployCli.js"),
+    });
+    const result = runScript("install-display.sh", [], env);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr + result.stdout).toContain("foreign");
+    expect(readFileSync(target, "utf8")).toContain("echo foreign");
+  });
+
+  it("21. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
     const child = spawn(process.execPath, [DIST_PUBLISHER], {
       env: {
         ...process.env,

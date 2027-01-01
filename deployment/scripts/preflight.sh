@@ -53,7 +53,9 @@ if [ -n "$BUNDLE_DIR" ]; then
   inode_estimate="$(file_count_inodes "$BUNDLE_DIR" "$MIROLI_PILOT_DIR/data")"
   MIROLI_DEPLOY_CLI="$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
     node "$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
-    estimate-space "$space_path" "$bundle_bytes" "$data_bytes" 0 "$inode_estimate"
+    estimate-space "$space_path" "$bundle_bytes" "$data_bytes" 0 "$inode_estimate" \
+    --extra "$(nearest_existing_dir "$MIROLI_BACKUP_DIR"):$data_bytes" \
+    --extra "$(nearest_existing_dir "$MIROLI_DATA_DIR_SYSTEM"):$data_bytes"
   echo "preflight ok"
 else
   echo "preflight ok (no bundle given)"

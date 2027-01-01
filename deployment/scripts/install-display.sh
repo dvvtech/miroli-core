@@ -33,8 +33,30 @@ UNIT_DIR="$HOME_DIR/.config/systemd/user"
 AUTOSTART_FILE="$HOME_DIR/.config/labwc/autostart"
 UNIT_TARGET="$UNIT_DIR/miroli-display.service"
 
+for target_path in "$STATE_DIR/display-start.sh" "$UNIT_TARGET" "$AUTOSTART_FILE"; do
+  forbid_symlink_target "$target_path"
+done
+
+if ! is_dry_run; then
+  # Fresh Chromium profile allowance on the profile's filesystem (R2-F7.4).
+  profile_parent="$(nearest_existing_dir "$(dirname "$STATE_DIR")")"
+  node_cli check-space "$profile_parent" 143654912 >/dev/null
+fi
+
 run install -d -m 0755 "$STATE_DIR" "$UNIT_DIR" "$(dirname "$AUTOSTART_FILE")"
-run install -m 0755 "$DEPLOYMENT_DIR/chromium/display-start.sh" "$STATE_DIR/display-start.sh"
+START_SCRIPT_TARGET="$STATE_DIR/display-start.sh"
+if [ -e "$START_SCRIPT_TARGET" ]; then
+  if cmp -s "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"; then
+    log "display-start.sh already identical; keeping it"
+  elif grep -q '^# Managed by miroli-core (MC-003J5B)$' "$START_SCRIPT_TARGET"; then
+    log "updating managed display-start.sh"
+    run install -m 0755 "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"
+  else
+    die "refusing to overwrite foreign $START_SCRIPT_TARGET (no miroli-core managed marker)"
+  fi
+else
+  run install -m 0755 "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"
+fi
 
 if [ -e "$UNIT_TARGET" ]; then
   if cmp -s "$DEPLOYMENT_DIR/systemd/user/miroli-display.service" "$UNIT_TARGET"; then

@@ -82,14 +82,47 @@ def main(argv):
         if not os.path.exists(os.path.join(root, rel)):
             fail(f"release is missing {rel}")
 
+    root_real = os.path.realpath(root)
     present = []
     for dirpath, dirnames, filenames in os.walk(root):
+        # Installed mode: validate dependency symlinks, then never
+        # descend through them (os.walk lists them in dirnames).
+        for name in list(dirnames):
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                continue
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if installed and "node_modules" in rel.split("/"):
+                target = os.path.realpath(full)
+                if not os.path.exists(full):
+                    fail(f"installed dependency link is broken: {rel}")
+                if target != root_real and not target.startswith(root_real + os.sep):
+                    fail(f"installed dependency link escapes the release: {rel}")
+                continue
+            fail(f"release must not contain symlinks: {rel}")
+        if installed:
+            dirnames[:] = [
+                name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
+            ]
         for name in list(dirnames) + list(filenames):
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
             if os.path.islink(full):
+                # Two policies (R2-F1, mirror of packageRelease.ts):
+                # shipped bundles have no symlinks; installed releases
+                # may have npm's own links inside node_modules only
+                # when their real target stays inside the release.
+                if installed and "node_modules" in rel.split("/"):
+                    target = os.path.realpath(full)
+                    if not os.path.exists(full):
+                        fail(f"installed dependency link is broken: {rel}")
+                    if target != root_real and not target.startswith(root_real + os.sep):
+                        fail(f"installed dependency link escapes the release: {rel}")
+                    continue
                 fail(f"release must not contain symlinks: {rel}")
             parts = rel.split("/")
+            if installed and "node_modules" in parts:
+                continue
             if ".git" in parts:
                 fail(f"release must not contain .git: {rel}")
             if not installed and "node_modules" in parts:
@@ -108,7 +141,7 @@ def main(argv):
         )
 
     for rel, expected_hash in files.items():
-        if not safe_rel(rel) or rel == "release.json":
+        if not safe_rel(rel) or rel == "release.json" or "node_modules" in rel.split("/"):
             fail(f"unsafe path in manifest: {rel}")
         full = os.path.join(root, rel)
         if not os.path.isfile(full):

@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -53,18 +54,40 @@ export const RELEASE_REQUIRED_PATHS: readonly string[] = [
 
 const FORBIDDEN_BASENAMES = new Set(["access.json", "miroli.json", "miroli.json.bak"]);
 
-function walkFiles(root: string, base = root): string[] {
+function walkFiles(
+  root: string,
+  base: string,
+  options: { allowInstalledSymlinks?: boolean } = {},
+): string[] {
   const result: string[] = [];
   for (const entry of readdirSync(base, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   )) {
     const full = join(base, entry.name);
-    // F9: symlinks are never silently skipped (or followed) in a bundle.
+    const rel = relative(root, full).split(sep).join("/");
     if (entry.isSymbolicLink()) {
-      throw new Error(`release must not contain symlinks: ${relative(root, full)}`);
+      // Two policies (R2-F1): a shipped bundle contains NO symlinks.
+      // An installed release may contain the links npm itself creates
+      // inside node_modules (workspace links, .bin) — but only when
+      // their real target stays inside the release root.
+      const inNodeModules = rel.split("/").includes("node_modules");
+      if (options.allowInstalledSymlinks && inNodeModules) {
+        const rootReal = realpathSync(root);
+        let targetReal: string;
+        try {
+          targetReal = realpathSync(full);
+        } catch {
+          throw new Error(`installed dependency link is broken: ${rel}`);
+        }
+        if (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep)) {
+          throw new Error(`installed dependency link escapes the release: ${rel}`);
+        }
+        continue;
+      }
+      throw new Error(`release must not contain symlinks: ${rel}`);
     }
-    if (entry.isDirectory()) result.push(...walkFiles(root, full));
-    else if (entry.isFile()) result.push(relative(root, full).split(sep).join("/"));
+    if (entry.isDirectory()) result.push(...walkFiles(root, full, options));
+    else if (entry.isFile()) result.push(rel);
   }
   return result;
 }
@@ -91,7 +114,7 @@ export interface ReleaseManifest {
 
 export function buildManifest(root: string, sha: string, version: string): ReleaseManifest {
   const files: Record<string, string> = {};
-  for (const path of walkFiles(root)) {
+  for (const path of walkFiles(root, root)) {
     if (path === RELEASE_MANIFEST) continue;
     const hash = createHash("sha256")
       .update(readFileSync(join(root, path)))
@@ -118,9 +141,15 @@ export function verifyRelease(
   for (const required of RELEASE_REQUIRED_PATHS) {
     if (!existsSync(join(root, required))) throw new Error(`release is missing ${required}`);
   }
-  const present = walkFiles(root);
+  const present = walkFiles(root, root, {
+    allowInstalledSymlinks: options.allowNodeModules === true,
+  });
   for (const path of present) {
     const segments = path.split("/");
+    // Installed mode: dependency internals (including their .ts/test
+    // files and nested node_modules) are npm's business, not shipped
+    // payload — but symlink escapes were already rejected in the walk.
+    if (options.allowNodeModules && segments.includes("node_modules")) continue;
     if (segments.includes(".git")) throw new Error(`release must not contain .git: ${path}`);
     if (!options.allowNodeModules && segments.includes("node_modules")) {
       throw new Error(`workstation node_modules must not ship in the bundle: ${path}`);
@@ -151,6 +180,9 @@ export function verifyRelease(
   for (const path of Object.keys(manifest.files)) {
     assertSafeRelativePath(path);
     if (path === RELEASE_MANIFEST) throw new Error("release manifest must not list itself");
+    if (path.split("/").includes("node_modules")) {
+      throw new Error(`manifest must not list installed dependencies: ${path}`);
+    }
   }
   for (const [path, expected] of Object.entries(manifest.files)) {
     const full = join(root, path);

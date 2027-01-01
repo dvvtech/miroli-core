@@ -164,6 +164,76 @@ restart_backend() {
   run systemctl restart miroli-mdns.service
 }
 
+# restart_backend_safely: explicit handling instead of relying on
+# set -e (R2-F3). Backend restart failure is fatal for this attempt;
+# mDNS restart failure alone never fails a healthy Backend.
+restart_backend_safely() {
+  if is_dry_run; then
+    run systemctl restart miroli-core.service
+    run systemctl restart miroli-mdns.service
+    return 0
+  fi
+  if ! systemctl restart miroli-core.service; then
+    echo "error: systemctl restart miroli-core.service failed (start-limit? journalctl -u miroli-core)" >&2
+    return 1
+  fi
+  if ! systemctl restart miroli-mdns.service; then
+    echo "warning: systemctl restart miroli-mdns.service failed; Backend is unaffected, announcements may be stale (journalctl -u miroli-mdns)" >&2
+  fi
+  return 0
+}
+
+confirm_running_release() {
+  # confirm_running_release <expectedSha>: when systemd reports a real
+  # MainPID, the process must provably run that release (R2-F2/F3).
+  # Returns 0 when confirmed or when no PID is observable (unit
+  # managers/stubs), 1 on a proven mismatch.
+  expected="$1"
+  main_pid="$(systemctl show -p MainPID --value miroli-core.service 2>/dev/null || echo 0)"
+  case "$main_pid" in
+    ''|*[!0-9]*|0) return 0 ;;
+  esac
+  [ -d "/proc/$main_pid" ] || return 0
+  expected_uid="$(stat -c %u "$MIROLI_DATA_DIR_SYSTEM" 2>/dev/null || echo "")"
+  [ -n "$expected_uid" ] || return 0
+  result="$(verify_main_process "$main_pid" "$expected_uid" 2>/dev/null || true)"
+  case "$result" in
+    "ok $expected") return 0 ;;
+    *) echo "error: running process $main_pid does not provably run release $expected ($result)" >&2; return 1 ;;
+  esac
+}
+
+attempt_code_rollback() {
+  # attempt_code_rollback <previousSha>: re-verify the previous release
+  # AND its data compatibility before switching back; never restores
+  # data. On any doubt: leave a diagnosed state and die (R2-F3).
+  previous="$1"
+  prev_dir="$MIROLI_RELEASES_DIR/$previous"
+  log "attempting code rollback to $previous (data untouched)"
+  if ! "$NODE_BIN" "$prev_dir/apps/server/dist/deployment/deployCli.js" verify-release --installed "$prev_dir" >/dev/null 2>&1; then
+    die "recovery needed: previous release $previous failed integrity verification; NOT switching. current=$(node_cli current-sha "$MIROLI_CORE_ROOT" 2>/dev/null || echo unknown) previous=$previous data=$MIROLI_DATA_DIR_SYSTEM — both releases and current data preserved; inspect journalctl -u miroli-core"
+  fi
+  if ! "$NODE_BIN" "$prev_dir/apps/server/dist/deployment/deployCli.js" check-data-compat "$MIROLI_DATA_DIR_SYSTEM" "$prev_dir" >/dev/null 2>&1; then
+    die "recovery needed: current data compatibility with previous release $previous is unconfirmed; NOT switching back automatically. current stays switched, both releases and current data preserved — manual recovery: journalctl -u miroli-core, then deliberate rollback.sh/upgrade.sh"
+  fi
+  if ! "$NODE_BIN" "$prev_dir/apps/server/dist/deployment/deployCli.js" switch-current "$MIROLI_CORE_ROOT" "$previous"; then
+    die "recovery needed: switching current back to $previous failed. previous=$previous data=$MIROLI_DATA_DIR_SYSTEM — both releases and current data preserved"
+  fi
+  # A failed start can leave the unit start-limited; clear that state
+  # explicitly before the rollback restart attempt.
+  systemctl reset-failed miroli-core.service 2>/dev/null || true
+  if ! restart_backend_safely; then
+    die "recovery needed: rollback restart of $previous failed. current=$previous data=$MIROLI_DATA_DIR_SYSTEM — run: systemctl reset-failed miroli-core.service; systemctl start miroli-core.service; journalctl -u miroli-core"
+  fi
+  if ! wait_for_health 5; then
+    die "recovery needed: previous release $previous restarted but health still failing. current=$previous data=$MIROLI_DATA_DIR_SYSTEM — both releases and current data preserved; journalctl -u miroli-core"
+  fi
+  if ! confirm_running_release "$previous"; then
+    die "recovery needed: previous release $previous is current but the running process does not provably run it. current=$previous data=$MIROLI_DATA_DIR_SYSTEM"
+  fi
+  die "rolled back code to $previous after failed switch (previous release verified running; data untouched) — investigate the new release before retrying"
+}
+
 wait_for_health() {
   # Returns 1 on timeout instead of dying, so callers can roll back.
   max_attempts="${1:-30}"
@@ -181,19 +251,23 @@ wait_for_health() {
 
 verify_after_switch() {
   # verify_after_switch <previousSha> — restart and verify the new
-  # release; on failure switch the CODE back and say so plainly.
-  # Data is never restored from a backup by this path (F11).
+  # release with every failure handled explicitly (never via set -e):
+  # restart error, health failure and wrong-release process all lead
+  # to the same guarded code rollback. Data is never restored from a
+  # backup by this path (R2-F3/F11).
   previous="$1"
-  restart_backend
-  if wait_for_health 5; then
-    return 0
+  new_sha="$(node_cli current-sha "$MIROLI_CORE_ROOT" 2>/dev/null || true)"
+  if ! restart_backend_safely; then
+    echo "error: Backend restart failed right after switching to ${new_sha:-unknown}" >&2
+    attempt_code_rollback "$previous"
   fi
-  log "ERROR: new release did not become healthy; switching code back to $previous (data untouched)"
-  run "$NODE_BIN" "$MIROLI_RELEASES_DIR/$previous/apps/server/dist/deployment/deployCli.js" \
-    switch-current "$MIROLI_CORE_ROOT" "$previous"
-  restart_backend
-  if wait_for_health 5; then
-    die "rolled back code to $previous after failed switch; investigate before retrying (data/current state preserved)"
+  if ! wait_for_health 5; then
+    echo "error: new release ${new_sha:-unknown} did not become healthy" >&2
+    attempt_code_rollback "$previous"
   fi
-  die "recovery needed: previous=$previous current=$MIROLI_CORE_ROOT/current data=$MIROLI_DATA_DIR_SYSTEM — see journalctl -u miroli-core; both release dirs and all data are preserved"
+  if ! confirm_running_release "${new_sha:-}"; then
+    echo "error: running process does not provably run the new release" >&2
+    attempt_code_rollback "$previous"
+  fi
+  return 0
 }
