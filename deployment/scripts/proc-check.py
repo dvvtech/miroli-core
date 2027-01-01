@@ -117,18 +117,11 @@ def chromium_scan(profile, expected_uid):
 
 
 def proc_start_epoch(pid):
-    with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
-        stat = fh.read()
-    # comm is parenthesised and may contain spaces; fields after it:
-    fields = stat[stat.rfind(")") + 2 :].split()
-    start_ticks = int(fields[19])  # field 22 overall
-    btime = 0
-    with open("/proc/stat", encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith("btime "):
-                btime = int(line.split()[1])
-                break
-    return btime + start_ticks / os.sysconf("SC_CLK_TCK")
+    # procfs stamps the per-pid directory with the process start time
+    # on the same realtime clock as the symlink's mtime. (Computing it
+    # from btime + start ticks is unreliable in containerised kernels
+    # whose /proc/stat btime does not match the pid namespace.)
+    return os.stat(f"/proc/{pid}").st_mtime
 
 
 def read_current_sha(core_root):
