@@ -48,7 +48,7 @@ START_SCRIPT_TARGET="$STATE_DIR/display-start.sh"
 if [ -e "$START_SCRIPT_TARGET" ]; then
   if cmp -s "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"; then
     log "display-start.sh already identical; keeping it"
-  elif grep -q '^# Managed by miroli-core (MC-003J5B)$' "$START_SCRIPT_TARGET"; then
+  elif grep -qE '^# Managed by miroli-core \(MC-003J5[BC]\)$' "$START_SCRIPT_TARGET"; then
     log "updating managed display-start.sh"
     run install -m 0755 "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"
   else
@@ -56,6 +56,42 @@ if [ -e "$START_SCRIPT_TARGET" ]; then
   fi
 else
   run install -m 0755 "$DEPLOYMENT_DIR/chromium/display-start.sh" "$START_SCRIPT_TARGET"
+fi
+
+# The profile-preparation helper travels WITH the launcher (D16): this
+# launcher is installed per-user and is NOT refreshed by switching the
+# Backend `current` symlink, so both files are updated here together.
+PREP_SCRIPT_TARGET="$STATE_DIR/prepare-display-profile.py"
+if [ -e "$PREP_SCRIPT_TARGET" ]; then
+  if cmp -s "$DEPLOYMENT_DIR/scripts/prepare-display-profile.py" "$PREP_SCRIPT_TARGET"; then
+    log "prepare-display-profile.py already identical; keeping it"
+  elif grep -qE '^# Managed by miroli-core \(MC-003J5[BC]\)$' "$PREP_SCRIPT_TARGET"; then
+    log "updating managed prepare-display-profile.py"
+    run install -m 0755 "$DEPLOYMENT_DIR/scripts/prepare-display-profile.py" "$PREP_SCRIPT_TARGET"
+  else
+    die "refusing to overwrite foreign $PREP_SCRIPT_TARGET (no miroli-core managed marker)"
+  fi
+else
+  run install -m 0755 "$DEPLOYMENT_DIR/scripts/prepare-display-profile.py" "$PREP_SCRIPT_TARGET"
+fi
+
+# Prepare the Display profile now when it is safe to touch. A running
+# profile is skipped (exit 2): display-start.sh re-runs the same helper
+# before every launch, so the preference lands before the next start
+# without ever rewriting a live profile. Other refusals are reported
+# as warnings here; the launcher fails closed with the same diagnostic
+# instead of launching a popup-prone Chromium.
+PROFILE_DIR="$STATE_DIR/chromium"
+if is_dry_run; then
+  echo "DRY-RUN: would prepare Chromium profile at $PROFILE_DIR (translate disabled)"
+else
+  prep_rc=0
+  python3 "$PREP_SCRIPT_TARGET" "$PROFILE_DIR" || prep_rc=$?
+  case "$prep_rc" in
+    0) ;;
+    2) log "warning: Chromium profile is in use; translate will be disabled at next Display start" ;;
+    *) echo "warning: Chromium profile preparation refused (exit $prep_rc); Display start will fail closed with the same diagnostic — see docs/deployment/README.md" >&2 ;;
+  esac
 fi
 
 if [ -e "$UNIT_TARGET" ]; then

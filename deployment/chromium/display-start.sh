@@ -1,5 +1,5 @@
 #!/bin/sh
-# Managed by miroli-core (MC-003J5B)
+# Managed by miroli-core (MC-003J5C)
 # Starts the local Display in Chromium kiosk on Wayland.
 # Installed to ~/.local/share/miroli/display-start.sh by the installer.
 # Waits (bounded) for a Wayland socket and for the backend health
@@ -57,6 +57,20 @@ until curl -fsS --max-time 2 "http://127.0.0.1:3000/api/v1/health" >/dev/null 2>
 done
 
 mkdir -p "$PROFILE_DIR"
+
+# Disable Chromium Translate in THIS profile before starting (D16):
+# --disable-features=Translate below is not sufficient on Chromium 156
+# (the popup still appeared); the profile preference is the confirmed
+# fix. The helper is installed next to this launcher by
+# install-display.sh and is idempotent; it refuses (nonzero, with a
+# diagnostic) rather than rewriting a corrupt/symlinked/in-use profile,
+# and set -e then stops this launch instead of showing the popup.
+PREP_SCRIPT="$(dirname -- "$0")/prepare-display-profile.py"
+if [ ! -f "$PREP_SCRIPT" ]; then
+  echo "miroli-display: profile preparation helper missing at $PREP_SCRIPT — reinstall the Display launcher (install-display.sh)" >&2
+  exit 1
+fi
+python3 "$PREP_SCRIPT" "$PROFILE_DIR"
 
 # Chromium is the single managed child: systemd sends SIGTERM to the
 # cgroup, so no orphan survives. Sandbox stays ON; no remote debugging.

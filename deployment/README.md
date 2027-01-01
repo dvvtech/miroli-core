@@ -12,10 +12,13 @@ Backend, публикация дополнительного mDNS-имени п�
 - `systemd/miroli-core.service` — Backend (`miroli-core`);
 - `systemd/miroli-mdns.service` — необязательная публикация mDNS;
 - `systemd/user/miroli-display.service` — Display (пользовательская служба);
-- `chromium/display-start.sh` — ожидание Wayland/Backend и запуск Chromium;
+- `chromium/display-start.sh` — ожидание Wayland/Backend, подготовка
+  профиля Chromium и запуск Chromium;
 - `env/miroli-core.env.example` — образец `/etc/miroli/core.env`;
 - `scripts/` — preflight, установка нового устройства, перенос пилота,
-  обновление, откат, проверка, установка Display.
+  обновление, откат, проверка, установка Display, подготовка профиля
+  Chromium (`prepare-display-profile.py`, устанавливается рядом с
+  пользовательским `display-start.sh`).
 
 Комплект поставки собирается на рабочей станции:
 

@@ -455,6 +455,30 @@ stop_pilot_chromium() {
   return 0
 }
 
+# ------------------------------------------------ permanent Display check
+# verify_display_instance <pid> <expectedUid> <unitControlGroup>: prints
+# "ok" / "waiting <reason>" / "fail <reason>" via proc-check.py (D17).
+# The permanent instance is identified by systemd (MainPID + unit
+# cgroup) because the real Chromium main process flattens its cmdline
+# into one space-joined token (zero exact argv tokens to match).
+verify_display_instance() {
+  python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" display "$1" "$2" "$3"
+}
+
+# display_service_show <user> <uid> <property>: ControlGroup/MainPID of
+# the user's miroli-display.service. Fails when the user service cannot
+# be queried from here (no session bus / not the same user / no
+# runuser) — callers must not read that as "inactive".
+display_service_show() {
+  if [ "$(id -u)" -eq 0 ] && [ "$1" != "root" ] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$1" -- env XDG_RUNTIME_DIR="/run/user/$2" systemctl --user show -p "$3" --value miroli-display.service 2>/dev/null
+  elif [ "$(id -un)" = "$1" ]; then
+    XDG_RUNTIME_DIR="/run/user/$2" systemctl --user show -p "$3" --value miroli-display.service 2>/dev/null
+  else
+    return 1
+  fi
+}
+
 # ------------------------------------------------------- main process check
 # verify_main_process <pid> <expectedUid>: prints "ok <sha>" or
 # "fail <reason>" (R2-F2), via proc-check.py.

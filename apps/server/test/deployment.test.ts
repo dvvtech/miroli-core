@@ -23,7 +23,8 @@ import { main as deployCliMain } from "../src/deployment/deployCli.js";
 import {
   MdnsPublisher,
   main as mdnsMain,
-  planPublishDiff,
+  publishArgs,
+  selectPublishAddress,
   type PublishHandle,
 } from "../src/deployment/mdnsPublisher.js";
 import {
@@ -351,8 +352,13 @@ function fakeHandle(): PublishHandle & {
 } {
   const killed: (string | undefined)[] = [];
   let listener: (() => void) | undefined;
+  let resolveExited: () => void = () => undefined;
+  const exited = new Promise<void>((resolve) => {
+    resolveExited = resolve;
+  });
   return {
     killed,
+    exited,
     kill: (signal) => {
       killed.push(signal);
       return true;
@@ -360,20 +366,91 @@ function fakeHandle(): PublishHandle & {
     onExit: (next) => {
       listener = next;
     },
-    exitNow: () => listener?.(),
+    exitNow: () => {
+      listener?.();
+      resolveExited();
+    },
   } as PublishHandle & { killed: (string | undefined)[]; exitNow: () => void };
 }
 
-describe("mDNS publisher planning/supervision", () => {
-  it("diffs starts and stops without renaming", () => {
-    expect(planPublishDiff(["10.0.0.2", "10.0.0.1"], ["10.0.0.1", "10.0.0.3"])).toEqual({
-      start: ["10.0.0.3"],
-      stop: ["10.0.0.2"],
-    });
+describe("mDNS publisher single-address selection (MC-003J5C-R1 D15)", () => {
+  const eth = "192.168.0.189";
+  const wlan = "192.168.0.112";
+
+  it("publishes with -R (no reverse PTR — the confirmed collision cause)", () => {
+    expect(publishArgs("miroli-x.local", wlan)).toEqual(["-R", "miroli-x.local", wlan]);
   });
 
-  it("announces eligible addresses, stops vanished ones, retries crashes under the same name", () => {
-    let addresses = ["192.168.1.5"];
+  it("selects: preferred > current (no flap) > deterministic first; none -> undefined", () => {
+    expect(selectPublishAddress([], wlan, undefined)).toBeUndefined();
+    expect(selectPublishAddress([eth, wlan], wlan, eth)).toBe(wlan); // preferred wins
+    expect(selectPublishAddress([eth, wlan], "192.168.0.200", eth)).toBe(eth); // stale preferred, keep current
+    expect(selectPublishAddress([eth, wlan], undefined, eth)).toBe(eth); // no flap to new iface
+    expect(selectPublishAddress([eth, wlan], undefined, undefined)).toBe(wlan); // sorted first
+    expect(selectPublishAddress([eth], wlan, wlan)).toBe(eth); // preferred gone, current gone
+    expect(selectPublishAddress([eth, eth, wlan], undefined, undefined)).toBe(wlan); // dedup
+  });
+
+  it("one publication only; switch waits for the old process to exit; stale exit is ignored", async () => {
+    let addresses = [eth, wlan];
+    const events: string[] = [];
+    const handles: Array<ReturnType<typeof fakeHandle> & { address: string }> = [];
+    const publisher = new MdnsPublisher({
+      hostname: "miroli-x.local",
+      preferredAddress: wlan,
+      listAddresses: () => addresses,
+      spawnPublish: (_hostname, address) => {
+        events.push(`spawn:${address}`);
+        const handle = fakeHandle();
+        handles.push(Object.assign(handle, { address }));
+        return handle;
+      },
+      retryDelayMs: 1_000,
+    });
+    publisher.tick();
+    expect(events).toEqual([`spawn:${wlan}`]); // preferred only, never both
+    publisher.tick(); // no duplicate
+    expect(events).toHaveLength(1);
+
+    // Preferred vanishes: old process is terminated but the new
+    // address must NOT be spawned until the old one actually exited.
+    addresses = [eth];
+    publisher.tick();
+    expect(handles[0]!.killed).toEqual(["SIGTERM"]);
+    expect(events).toEqual([`spawn:${wlan}`]);
+    expect(publisher.activeAddresses).toEqual([]);
+    handles[0]!.exitNow();
+    await publisher.whenIdle();
+    expect(events).toEqual([`spawn:${wlan}`, `spawn:${eth}`]);
+    expect(publisher.activeAddresses).toEqual([eth]);
+
+    // A stale duplicate exit from the superseded process must not
+    // clear or fail the current announcement.
+    handles[0]!.exitNow();
+    publisher.tick();
+    expect(publisher.activeAddresses).toEqual([eth]);
+    expect(events).toHaveLength(2);
+
+    // Preferred returns: switch back (after exit), still sequentially.
+    addresses = [eth, wlan];
+    publisher.tick();
+    expect(events).toHaveLength(2);
+    handles[1]!.exitNow();
+    await publisher.whenIdle();
+    expect(events).toEqual([`spawn:${wlan}`, `spawn:${eth}`, `spawn:${wlan}`]);
+
+    // All addresses vanish: announcement stops, nothing respawns.
+    addresses = [];
+    publisher.tick();
+    handles[2]!.exitNow();
+    await publisher.whenIdle();
+    expect(publisher.activeAddresses).toEqual([]);
+    expect(events).toHaveLength(3);
+    publisher.stop();
+  });
+
+  it("announces eligible address, retries crashes under the same name after the delay, stops on SIGTERM-time stop()", () => {
+    let addresses: string[] = [];
     const spawned: Array<{ hostname: string; address: string }> = [];
     const handles = new Map<string, ReturnType<typeof fakeHandle>>();
     const publisher = new MdnsPublisher({
@@ -387,13 +464,16 @@ describe("mDNS publisher planning/supervision", () => {
       },
       retryDelayMs: 1_000,
     });
+    publisher.tick(Date.now()); // no network at start: nothing, no crash
+    expect(spawned).toEqual([]);
+    addresses = ["192.168.1.5"];
     const base = Date.now();
     publisher.tick(base);
     expect(spawned).toEqual([{ hostname: "miroli-x.local", address: "192.168.1.5" }]);
     publisher.tick(base + 1); // no duplicate
     expect(spawned).toHaveLength(1);
 
-    // Crash -> same name retried only after the delay.
+    // Crash/conflict -> same name retried only after the delay.
     handles.get("192.168.1.5")!.exitNow();
     publisher.tick(Date.now() + 100);
     expect(spawned).toHaveLength(1);
@@ -401,11 +481,12 @@ describe("mDNS publisher planning/supervision", () => {
     expect(spawned).toHaveLength(2);
     expect(spawned[1]).toEqual({ hostname: "miroli-x.local", address: "192.168.1.5" });
 
-    // Address vanishes -> its announcement is terminated.
-    addresses = [];
+    // DHCP change: old address gone, new appears -> sequential switch.
+    addresses = ["192.168.1.9"];
     publisher.tick(Date.now() + 20_000);
-    expect(publisher.activeAddresses).toEqual([]);
-    publisher.stop();
+    expect(handles.get("192.168.1.5")!.killed).toEqual(["SIGTERM"]);
+    expect(spawned).toHaveLength(2); // not yet: old exit pending
+    publisher.stop(); // stop during switch: nothing more is spawned
   });
 
   it("main: unset hostname announces nothing; invalid hostname is an error", () => {
@@ -426,6 +507,50 @@ describe("mDNS publisher planning/supervision", () => {
         log: () => {},
       }),
     ).toThrow(/MIROLI_PANEL_HOSTNAME/);
+  });
+
+  it("main: preferred address wins, excluded Setup AP address is never published, one spawn only", () => {
+    const spawned: string[] = [];
+    const fakeInterfaces = {
+      eth0: [{ address: "192.168.0.189", internal: false, family: "IPv4" }],
+      wlan0: [{ address: "192.168.0.112", internal: false, family: "IPv4" }],
+      ap0: [{ address: "192.168.4.1", internal: false, family: "IPv4" }],
+    };
+    const rc = mdnsMain({
+      env: {
+        MIROLI_PANEL_HOSTNAME: "miroli-x.local",
+        MIROLI_PANEL_ADDRESS: "192.168.0.112",
+        MIROLI_PANEL_EXCLUDED_ADDRESSES: "192.168.4.1",
+      } as NodeJS.ProcessEnv,
+      listInterfaces: () => fakeInterfaces,
+      spawnPublish: (_hostname, address) => {
+        spawned.push(address);
+        return fakeHandle();
+      },
+      log: () => {},
+      runUntilStopped: false,
+    });
+    expect(rc).toBe(0);
+    expect(spawned).toEqual(["192.168.0.112"]);
+
+    // Preferred address absent from interfaces: deterministic single
+    // eligible address (sorted first), excluded address still skipped.
+    const spawned2: string[] = [];
+    mdnsMain({
+      env: {
+        MIROLI_PANEL_HOSTNAME: "miroli-x.local",
+        MIROLI_PANEL_ADDRESS: "192.168.0.200",
+        MIROLI_PANEL_EXCLUDED_ADDRESSES: "192.168.4.1",
+      } as NodeJS.ProcessEnv,
+      listInterfaces: () => fakeInterfaces,
+      spawnPublish: (_hostname, address) => {
+        spawned2.push(address);
+        return fakeHandle();
+      },
+      log: () => {},
+      runUntilStopped: false,
+    });
+    expect(spawned2).toEqual(["192.168.0.112"]);
   });
 });
 
@@ -598,5 +723,24 @@ describe("deployment shell scripts (Linux-only syntax checks)", () => {
     expect(display).not.toContain("UID=1000");
     // F10: no default.target autoload; labwc-autostart is the one path.
     expect(display).not.toContain("WantedBy=default.target");
+  });
+
+  it("display-start prepares the profile via the sibling helper; verify uses systemd/cgroup for the permanent Display (MC-003J5C-R1)", async () => {
+    const start = await readFile(startScript, "utf8");
+    expect(start).toContain("prepare-display-profile.py");
+    expect(start).toContain("--password-store=basic"); // D16: kept working variant
+    expect(start).not.toContain("--no-sandbox");
+    expect(start).toContain("# Managed by miroli-core (MC-003J5C)");
+    const scriptsDir = join(process.cwd(), "..", "..", "deployment", "scripts");
+    const verify = await readFile(join(scriptsDir, "verify.sh"), "utf8");
+    expect(verify).toContain("display_service_show");
+    expect(verify).toContain("verify_display_instance");
+    expect(verify).toContain("NOT VERIFIED");
+    // The old misleading AUTO line (count 0 on the permanent install)
+    // must not come back: flattened Chromium argv proves nothing.
+    expect(verify).not.toContain("main Chromium processes with the Display profile of");
+    const prep = await readFile(join(scriptsDir, "prepare-display-profile.py"), "utf8");
+    expect(prep).toContain("# Managed by miroli-core (MC-003J5C)");
+    expect(prep).toContain('"translate"');
   });
 });

@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
-import { networkInterfaces, tmpdir } from "node:os";
+import { networkInterfaces, tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { collectRelease } from "../src/deployment/packageRelease.js";
@@ -68,11 +68,21 @@ function makeStubBin(stateDir: string): string {
   const dir = join(stateDir, "bin");
   mkdirSync(dir, { recursive: true });
   const log = (name: string) => `echo "${name} $@" >> "$FAKE_STATE_DIR/${name}.log"`;
-  writeStub(dir, "id", `if [ "$1" = "-u" ]; then echo 0; exit 0; fi\nexit 0\n`);
+  writeStub(
+    dir,
+    "id",
+    [
+      `if [ "$1" = "-u" ] && [ -n "$2" ]; then echo "\${FAKE_NAMED_UID:-0}"; exit 0; fi`,
+      `if [ "$1" = "-u" ]; then echo "\${FAKE_SELF_UID:-0}"; exit 0; fi`,
+      `if [ "$1" = "-un" ]; then echo "\${FAKE_SELF_NAME:-}"; exit 0; fi`,
+      `exit 0`,
+    ].join("\n"),
+  );
   writeStub(
     dir,
     "getent",
     [
+      `if [ "$1" = "passwd" ] && [ -n "\${FAKE_DISPLAY_HOME:-}" ] && [ "$2" = "\${FAKE_SELF_NAME:-}" ]; then echo "$2:x:\${FAKE_SELF_UID:-0}:\${FAKE_SELF_UID:-0}::$FAKE_DISPLAY_HOME:/bin/sh"; exit 0; fi`,
       `if [ "$1" = "passwd" ]; then echo "miroli-core:x:999:999::/var/lib/miroli/core:/usr/sbin/nologin"; exit 0; fi`,
       `if [ "$1" = "group" ]; then echo "miroli-core:x:999:"; exit 0; fi`,
       `exit 2`,
@@ -105,7 +115,7 @@ function makeStubBin(stateDir: string): string {
       `pid_alive() { p=$(cat "$FAKE_STATE_DIR/main-pid" 2>/dev/null || echo ""); case "$p" in ''|*[!0-9]*|0) return 1;; esac; kill -0 "$p" 2>/dev/null; }`,
       `case " $* " in *" is-active "*)`,
       `  count=0; [ -f "$FAKE_STATE_DIR/is-active-count" ] && count=$(cat "$FAKE_STATE_DIR/is-active-count"); count=$((count+1)); echo "$count" > "$FAKE_STATE_DIR/is-active-count"`,
-      `  case " $* " in *"--user"*) exit 1;; esac`,
+      `  case " $* " in *"--user"*) if [ -f "$FAKE_STATE_DIR/display-user-active" ]; then echo active; exit 0; fi; exit 1;; esac`,
       `  case " $* " in *miroli-core.service*)`,
       `    if [ -f "$FAKE_STATE_DIR/state-changed-active" ] && [ "$count" -ge 2 ]; then echo active; exit 0; fi`,
       `    if pid_alive; then echo active; exit 0; fi`,
@@ -113,6 +123,14 @@ function makeStubBin(stateDir: string): string {
       `  exit 1;;`,
       `esac`,
       `case " $* " in *" show "*)`,
+      `  case " $* " in *"--user"*)`,
+      `    case " $* " in`,
+      `      *MainPID*) if [ -f "$FAKE_STATE_DIR/display-main-pid" ]; then cat "$FAKE_STATE_DIR/display-main-pid"; else echo 0; fi;;`,
+      `      *ControlGroup*) if [ -f "$FAKE_STATE_DIR/display-cg" ]; then cat "$FAKE_STATE_DIR/display-cg"; else echo ""; fi;;`,
+      `      *) echo inactive;;`,
+      `    esac`,
+      `    exit 0;;`,
+      `  esac`,
       `  case " $* " in *MainPID*) if [ -f "$FAKE_STATE_DIR/main-pid" ]; then cat "$FAKE_STATE_DIR/main-pid"; else echo 0; fi;;`,
       `  *) if pid_alive || [ -f "$FAKE_STATE_DIR/permanent-active" ]; then echo active; else echo inactive; fi;; esac;;`,
       `esac`,
@@ -1410,5 +1428,218 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     expect(child.exitCode).toBeNull();
     child.kill("SIGTERM");
     await expectExited(child);
+  });
+
+  it("29. Chromium profile preparation: translate off, idempotent, refusals change nothing (MC-003J5C-R1 D16)", () => {
+    const prep = join(SCRIPTS, "prepare-display-profile.py");
+    const runPrep = (profile: string) =>
+      spawnSync("python3", [prep, profile], { encoding: "utf8" });
+    const profile = join(h.root, "prep-profile");
+    const prefsPath = join(profile, "Default", "Preferences");
+
+    // New profile: minimal Preferences created with restricted mode.
+    let r = runPrep(profile);
+    expect(r.status, r.stderr).toBe(0);
+    expect(JSON.parse(readFileSync(prefsPath, "utf8"))).toEqual({ translate: { enabled: false } });
+    expect(statSync(prefsPath).mode & 0o777).toBe(0o600);
+
+    // Existing profile: other keys preserved, mode preserved.
+    const seeded = { translate: { enabled: true, other: 1 }, keep: { me: [1, 2] } };
+    writeFileSync(prefsPath, JSON.stringify(seeded));
+    chmodSync(prefsPath, 0o640);
+    r = runPrep(profile);
+    expect(r.status, r.stderr).toBe(0);
+    const after = JSON.parse(readFileSync(prefsPath, "utf8"));
+    expect(after.translate.enabled).toBe(false);
+    expect(after.translate.other).toBe(1);
+    expect(after.keep).toEqual({ me: [1, 2] });
+    expect(statSync(prefsPath).mode & 0o777).toBe(0o640);
+
+    // Already correct: no write at all (mtime + content unchanged).
+    const before = readFileSync(prefsPath, "utf8");
+    const beforeStat = statSync(prefsPath);
+    r = runPrep(profile);
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(prefsPath, "utf8")).toBe(before);
+    expect(statSync(prefsPath).mtimeMs).toBe(beforeStat.mtimeMs);
+
+    // Corrupt JSON: refused, never overwritten.
+    writeFileSync(prefsPath, "{broken");
+    r = runPrep(profile);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("not valid JSON");
+    expect(readFileSync(prefsPath, "utf8")).toBe("{broken");
+
+    // Unexpected structures: refused unchanged.
+    for (const bad of ['{"translate":"x"}', '{"translate":{"enabled":"no"}}', "[1,2]"]) {
+      writeFileSync(prefsPath, bad);
+      r = runPrep(profile);
+      expect(r.status, bad).toBe(1);
+      expect(readFileSync(prefsPath, "utf8")).toBe(bad);
+    }
+
+    // Write failure (read-only Default dir): refused, original intact.
+    writeFileSync(prefsPath, '{"translate":{"enabled":true}}');
+    chmodSync(join(profile, "Default"), 0o555);
+    try {
+      r = runPrep(profile);
+      expect(r.status).toBe(1);
+      expect(JSON.parse(readFileSync(prefsPath, "utf8")).translate.enabled).toBe(true);
+    } finally {
+      chmodSync(join(profile, "Default"), 0o755);
+    }
+
+    // Symlink Preferences: refused, target untouched.
+    const outside = join(h.root, "prep-outside.json");
+    writeFileSync(outside, '{"translate":{"enabled":true}}');
+    rmSync(prefsPath);
+    symlinkSync(outside, prefsPath);
+    r = runPrep(profile);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("symlink");
+    expect(JSON.parse(readFileSync(outside, "utf8")).translate.enabled).toBe(true);
+    rmSync(prefsPath);
+
+    // Running profile (SingletonLock with live pid): exit 2, untouched.
+    // Stale lock (dead pid): preparation proceeds.
+    const sleeper = spawn("sleep", ["60"], { stdio: "ignore" });
+    children.push(sleeper);
+    writeFileSync(prefsPath, '{"translate":{"enabled":true}}');
+    symlinkSync(`testhost-${sleeper.pid}`, join(profile, "SingletonLock"));
+    r = runPrep(profile);
+    expect(r.status).toBe(2);
+    expect(JSON.parse(readFileSync(prefsPath, "utf8")).translate.enabled).toBe(true);
+    rmSync(join(profile, "SingletonLock"));
+    sleeper.kill("SIGKILL");
+
+    // install-display.sh installs the helper WITH the launcher and
+    // prepares the (new) profile; rerunning it is idempotent.
+    const home = join(h.root, "home-prep-install");
+    const env = envFor({
+      HOME: home,
+      MIROLI_DEPLOY_CLI: join(h.bundleA, "apps/server/dist/deployment/deployCli.js"),
+    });
+    const installed = runScript("install-display.sh", [], env);
+    expect(installed.status, installed.stderr || installed.stdout).toBe(0);
+    const stateDir = join(home, ".local/share/miroli");
+    expect(existsSync(join(stateDir, "prepare-display-profile.py"))).toBe(true);
+    expect(readFileSync(join(stateDir, "display-start.sh"), "utf8")).toContain(
+      "prepare-display-profile.py",
+    );
+    const installedPrefs = join(stateDir, "chromium", "Default", "Preferences");
+    expect(JSON.parse(readFileSync(installedPrefs, "utf8")).translate.enabled).toBe(false);
+    const again = runScript("install-display.sh", [], env);
+    expect(again.status, again.stderr || again.stdout).toBe(0);
+    expect(again.stdout).toContain("already identical");
+  });
+
+  it("30. permanent Display identity via systemd/cgroup; verify.sh never reports a false PASS (MC-003J5C-R1 D17)", async () => {
+    // Fabricated display_state matrix (no real Chromium needed).
+    const unit = "/user.slice/user-1000.slice/user@1000.service/app.slice/miroli-display.service";
+    const scope =
+      "/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.chromium.Chromium-28619.scope";
+    const classify = spawnSync(
+      "python3",
+      [
+        "-c",
+        [
+          "import importlib.util,sys",
+          `spec=importlib.util.spec_from_file_location('pc', sys.argv[1])`,
+          "m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+          `u=${JSON.stringify(unit)}; s=${JSON.stringify(scope)}`,
+          "print(m.display_state(['/usr/lib/chromium/chromium --kiosk --user-data-dir=/x'],'chromium',1000,1000,28619,s,u)[0])",
+          "print(m.display_state(['chromium','--kiosk'],'chromium',1000,1000,28619,u,u)[0])",
+          "print(m.display_state(['chromium'],'chromium',1001,1000,28619,u,u)[0])",
+          "print(m.display_state(['chromium'],'chromium',1000,1000,28619,'/init.scope',u)[0])",
+          "print(m.display_state(['chromium x'],'chromium',1000,1000,999,s,u)[0])",
+          "print(m.display_state(['/bin/sh','/home/dvv/.local/share/miroli/display-start.sh'],'sh',1000,1000,28619,u,u)[0])",
+          "print(m.display_state(['chromium','--type=renderer'],'chromium',1000,1000,28619,u,u)[0])",
+          "print(m.display_state([],'',1000,1000,0,u,u)[0])",
+          "print(m.display_state(['node'],'node',1000,1000,28619,u,u)[0])",
+        ].join("\n"),
+        join(SCRIPTS, "proc-check.py"),
+      ],
+      { encoding: "utf8" },
+    );
+    expect(classify.status, classify.stderr).toBe(0);
+    expect(classify.stdout.trim().split("\n")).toEqual([
+      "ok",
+      "ok",
+      "fail",
+      "fail",
+      "fail",
+      "waiting",
+      "fail",
+      "fail",
+      "fail",
+    ]);
+
+    // Real /proc CLI: a sleep binary copied to a file named
+    // "chromium" is a chromium exe by basename, with this test
+    // process's cgroup passed as the unit cgroup.
+    const fakeExe = join(h.root, "chromium");
+    cpSync("/usr/bin/sleep", fakeExe);
+    chmodSync(fakeExe, 0o755);
+    const fake = spawn(fakeExe, ["60"], { stdio: "ignore" });
+    children.push(fake);
+    const cgroupOf = (pid: number) =>
+      readFileSync(`/proc/${pid}/cgroup`, "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("0::"))!
+        .slice(3)
+        .trim();
+    const uid = process.getuid?.() ?? 0;
+    const cg = cgroupOf(fake.pid!);
+    const cli = (pid: number, expectedUid: number, group: string) =>
+      spawnSync(
+        "python3",
+        [join(SCRIPTS, "proc-check.py"), "display", String(pid), String(expectedUid), group],
+        {
+          encoding: "utf8",
+        },
+      );
+    let r = cli(fake.pid!, uid, cg);
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout.trim()).toBe("ok");
+    r = cli(fake.pid!, uid + 4242, cg);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("fail");
+    r = cli(fake.pid!, uid, "/init.scope");
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("fail");
+
+    // verify.sh end-to-end (stubbed user systemctl): verified
+    // instance -> AUTO ok, and the old argv-count line is gone.
+    const username = userInfo().username;
+    const fakeHome = join(h.root, "display-home");
+    mkdirSync(join(fakeHome, ".config/systemd/user"), { recursive: true });
+    writeFileSync(join(fakeHome, ".config/systemd/user/miroli-display.service"), "[Unit]\n");
+    const env = envFor({
+      MIROLI_DISPLAY_USER: username,
+      FAKE_SELF_NAME: username,
+      FAKE_SELF_UID: String(uid),
+      FAKE_NAMED_UID: String(uid),
+      FAKE_DISPLAY_HOME: fakeHome,
+    });
+    writeFileSync(join(h.stateDir, "display-main-pid"), `${fake.pid}`);
+    writeFileSync(join(h.stateDir, "display-cg"), cg);
+    let v = runScript("verify.sh", [], env);
+    expect(v.stdout, v.stderr).toContain("permanent Display instance verified");
+    expect(v.stdout).not.toContain("main Chromium processes with the Display profile");
+
+    // Launcher as MainPID (waiting for Wayland/Backend): NOT VERIFIED.
+    const launcher = spawn("bash", ["-c", "sleep 60"], { stdio: "ignore" });
+    children.push(launcher);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    writeFileSync(join(h.stateDir, "display-main-pid"), `${launcher.pid}`);
+    writeFileSync(join(h.stateDir, "display-cg"), cgroupOf(launcher.pid!));
+    v = runScript("verify.sh", [], env);
+    expect(v.stdout).toContain("NOT VERIFIED as ready");
+    expect(v.stdout).toContain("waiting for Wayland/Backend");
+    expect(v.stdout).not.toContain("permanent Display instance verified");
+    rmSync(join(h.stateDir, "display-main-pid"), { force: true });
+    rmSync(join(h.stateDir, "display-cg"), { force: true });
+    fake.kill("SIGKILL");
+    launcher.kill("SIGKILL");
   });
 });

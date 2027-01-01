@@ -10,6 +10,7 @@ argument. Subcommands:
   backend-scan <entry> <pilotDir> <expectedUid>             -> matching pids
   chromium-scan <profileDir> <expectedUid>                  -> "main <pid>" / "child <pid>" lines
   main <pid> <coreRoot> <expectedUid>                       -> ok <sha> | fail <reason>
+  display <pid> <expectedUid> <unitControlGroup>            -> ok | waiting <reason> | fail <reason>
 """
 import os
 import re
@@ -116,6 +117,62 @@ def chromium_scan(profile, expected_uid):
     return result
 
 
+def display_state(tokens, exe_name, uid, expected_uid, pid, proc_cgroup, unit_cgroup):
+    """Identity of the PERMANENT Display instance (D17).
+
+    systemd is the authority here, not argv: the real Chromium main
+    process rewrites its cmdline into a single space-joined token
+    (one NUL at the end), so exact-argv matching sees nothing, and
+    splitting that string on spaces would be substring guessing.
+    The permanent instance is instead identified by: systemd's
+    MainPID for miroli-display.service, the expected session UID,
+    a chromium executable, and cgroup membership — either the unit
+    cgroup itself or Chromium's own app scope for exactly this pid
+    (`app-org.chromium.Chromium-<pid>.scope` beside the unit cgroup,
+    where the main process sits while its children stay in the unit
+    cgroup). A launcher (sh / display-start.sh) as MainPID means the
+    service is still waiting for Wayland/Backend: reported as
+    "waiting", never as a ready Display. Returns (state, reason)
+    with state in {"ok", "waiting", "fail"}; fabricated values are
+    accepted so tests need no real Chromium.
+    """
+    if pid <= 0:
+        return "fail", "no main PID reported by systemd"
+    if uid != expected_uid:
+        return "fail", "MainPID UID is not the display user"
+    first = tokens[0] if tokens else ""
+    if exe_name in ("sh", "bash", "dash", "ash") or first.endswith("display-start.sh"):
+        return "waiting", "main process is the display-start launcher (waiting for Wayland/Backend)"
+    if exe_name not in ("chromium", "chrome") and not exe_name.startswith("chromium"):
+        return "fail", f"MainPID executable is not Chromium ({exe_name or 'unknown'})"
+    if any(isinstance(tok, str) and tok.startswith("--type=") for tok in tokens):
+        return "fail", "MainPID is a Chromium child process (--type), not the main instance"
+    if not unit_cgroup:
+        return "fail", "unit ControlGroup unknown"
+    if proc_cgroup == unit_cgroup:
+        return "ok", "chromium main process in the unit cgroup"
+    expected_scope = f"app-org.chromium.Chromium-{pid}.scope"
+    if (
+        proc_cgroup
+        and os.path.dirname(proc_cgroup) == os.path.dirname(unit_cgroup)
+        and os.path.basename(proc_cgroup) == expected_scope
+    ):
+        return "ok", "chromium main process in its app scope beside the unit cgroup"
+    return "fail", "MainPID is not in the miroli-display unit cgroup (or its chromium app scope)"
+
+
+def cgroup_of(pid):
+    with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="surrogateescape") as fh:
+        for line in fh:
+            line = line.strip()
+            if line.startswith("0::"):
+                return line[3:]
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[2]:
+                return parts[2]
+    return ""
+
+
 def proc_start_epoch(pid):
     # procfs stamps the per-pid directory with the process start time
     # on the same realtime clock as the symlink's mtime. (Computing it
@@ -196,7 +253,7 @@ def main_process_check(pid, core_root, expected_uid):
 
 def main(argv):
     if not argv:
-        print("usage: proc-check.py <backend|backend-scan|chromium-scan|main> ...", file=sys.stderr)
+        print("usage: proc-check.py <backend|backend-scan|chromium-scan|main|display> ...", file=sys.stderr)
         return 2
     cmd, args = argv[0], argv[1:]
     if cmd == "backend":
@@ -212,6 +269,17 @@ def main(argv):
         for kind, pid in chromium_scan(profile, uid):
             print(f"{kind} {pid}")
         return 0
+    if cmd == "display":
+        pid, uid, unit_cg = int(args[0]), int(args[1]), args[2]
+        try:
+            state, reason = display_state(
+                tokens_of(pid), exe_base(pid), uid_of(pid), uid, pid, cgroup_of(pid), unit_cg
+            )
+        except (FileNotFoundError, PermissionError, ProcessLookupError, OSError) as exc:
+            print(f"fail process unavailable: {exc}")
+            return 1
+        print("ok" if state == "ok" else f"{state} {reason}")
+        return 0 if state == "ok" else 1
     if cmd == "main":
         pid, core_root, uid = int(args[0]), args[1], int(args[2])
         ok, value = main_process_check(pid, core_root, uid)

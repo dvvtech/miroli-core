@@ -91,24 +91,77 @@ else
   bad "miroli-display.service unit not found for user $display_user (Display not installed for this user)"
 fi
 display_uid="$(id -u "$display_user" 2>/dev/null || echo "")"
-user_active=""
-if [ -n "$display_uid" ] && [ -d "/run/user/$display_uid" ]; then
-  if [ "$(id -u)" -eq 0 ] && [ "$display_user" != "root" ] && command -v runuser >/dev/null 2>&1; then
-    user_active="$(runuser -u "$display_user" -- env XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
-  elif [ "$(id -un)" = "$display_user" ]; then
-    user_active="$(XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
-  fi
+# Permanent-instance proof comes from systemd, not argv (D17): the real
+# Chromium main process presents its cmdline as ONE space-joined token,
+# so the pilot-style exact-argv scan legitimately finds zero mains on
+# the permanent installation. MainPID + expected UID + chromium exe +
+# unit cgroup (or Chromium's app scope for that pid) is the identity;
+# a launcher MainPID is still waiting and is NOT a ready Display. When
+# the user service cannot be queried at all, an actually-active unit
+# is NOT VERIFIED (a failure), while an inactive one stays the
+# expected pre-login MANUAL case.
+display_main_pid=""
+display_control_group=""
+if [ -n "$display_uid" ]; then
+  display_main_pid="$(display_service_show "$display_user" "$display_uid" MainPID || true)"
+  display_control_group="$(display_service_show "$display_user" "$display_uid" ControlGroup || true)"
 fi
-if [ "$user_active" = "active" ]; then
-  auto "miroli-display.service (user $display_user) is active"
-else
-  echo "MANUAL: miroli-display.service is not active right now — expected before graphical login / autostart enablement; confirm after login"
-fi
-chromium_count=0
-if [ -n "${display_home:-}" ] && [ -n "$display_uid" ]; then
-  chromium_count="$(python3 "$SCRIPT_DIR/proc-check.py" chromium-scan "$display_home/.local/share/miroli/chromium" "$display_uid" 2>/dev/null | grep -c '^main ' || true)"
-fi
-auto "main Chromium processes with the Display profile of $display_user: $chromium_count"
+case "$display_main_pid" in
+  ''|*[!0-9]*|0)
+    user_active=""
+    if [ -n "$display_uid" ] && [ -d "/run/user/$display_uid" ]; then
+      if [ "$(id -u)" -eq 0 ] && [ "$display_user" != "root" ] && command -v runuser >/dev/null 2>&1; then
+        user_active="$(runuser -u "$display_user" -- env XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
+      elif [ "$(id -un)" = "$display_user" ]; then
+        user_active="$(XDG_RUNTIME_DIR="/run/user/$display_uid" systemctl --user is-active miroli-display.service 2>/dev/null || true)"
+      fi
+    fi
+    if [ "$user_active" = "active" ]; then
+      bad "miroli-display.service (user $display_user) reports active but its MainPID/ControlGroup could not be verified — Display NOT VERIFIED"
+    else
+      echo "MANUAL: miroli-display.service is not active right now — expected before graphical login / autostart enablement; confirm after login"
+    fi
+    ;;
+  *)
+    auto "miroli-display.service (user $display_user) is active with MainPID $display_main_pid"
+    if [ -z "$display_control_group" ]; then
+      bad "permanent Display instance for $display_user NOT VERIFIED: unit ControlGroup unavailable"
+    else
+      display_result="$(verify_display_instance "$display_main_pid" "$display_uid" "$display_control_group" 2>/dev/null || true)"
+      case "$display_result" in
+        "ok") auto "permanent Display instance verified for $display_user: MainPID $display_main_pid is the Chromium main process (expected UID, unit cgroup/app scope)" ;;
+        waiting*) bad "permanent Display for $display_user NOT VERIFIED as ready: $display_result" ;;
+        *) bad "permanent Display instance for $display_user NOT VERIFIED: ${display_result:-diagnostic unavailable}" ;;
+      esac
+      # Additional instances: only the exact-argv scan can prove them
+      # (a second main whose argv survived intact, as in the pilot).
+      # The flattened permanent main is identified via systemd above,
+      # so a scan main OTHER than MainPID is unexpected.
+      if [ -n "${display_home:-}" ]; then
+        set +e
+        scan="$(chromium_scan_raw "$display_home/.local/share/miroli/chromium" "$display_uid")"
+        scan_rc=$?
+        set -e
+        if [ "$scan_rc" -ne 0 ]; then
+          bad "cannot verify absence of additional Chromium instances for $display_user (diagnostic scan failed)"
+        else
+          extra_mains=""
+          # shellcheck disable=SC2086 # scan is validated "kind pid" pairs
+          set -- $scan
+          while [ $# -ge 2 ]; do
+            if [ "$1" = "main" ] && [ "$2" != "$display_main_pid" ]; then
+              extra_mains="$extra_mains $2"
+            fi
+            shift 2
+          done
+          if [ -n "$extra_mains" ]; then
+            bad "unexpected additional main Chromium process(es) with the Display profile of $display_user:$extra_mains"
+          fi
+        fi
+      fi
+    fi
+    ;;
+esac
 
 echo "== Manual confirmation required =="
 echo "MANUAL: local screen shows the mirror (not a stale/setup screen unless expected)"
