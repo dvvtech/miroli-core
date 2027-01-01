@@ -1,0 +1,39 @@
+[Unit]
+Description=Miroli Core backend
+Documentation=file:///opt/miroli/core/current/deployment/README.md
+After=network.target
+# Deliberately no dependency on mDNS publication or on any network
+# being actually usable: the backend must come up headless and offline.
+# miroli-mdns.service runs beside it and may fail independently.
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=miroli-core
+Group=miroli-core
+WorkingDirectory=/opt/miroli/core/current
+EnvironmentFile=/etc/miroli/core.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /opt/miroli/core/current/apps/server/dist/index.js
+Restart=on-failure
+RestartSec=5
+# The app closes HTTP/Socket.IO on SIGTERM; 10s matches its forced-exit timer.
+TimeoutStopSec=10
+KillSignal=SIGTERM
+SyslogIdentifier=miroli-core
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/miroli/core
+# The app needs no capability beyond binding its configured port;
+# port 3000 is unprivileged.
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

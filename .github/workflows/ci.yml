@@ -24,3 +24,22 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      # Linux-only deployment checks (MC-003J5B): syntax/shellcheck and
+      # unit verification. Windows CI never runs these.
+      - name: Deployment shell and unit checks (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          for f in deployment/scripts/*.sh deployment/chromium/*.sh; do bash -n "$f"; done
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck --severity=error deployment/scripts/*.sh deployment/chromium/*.sh
+          else
+            echo "shellcheck not available on this runner; bash -n already passed"
+          fi
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            for u in deployment/systemd/miroli-core.service deployment/systemd/miroli-mdns.service; do
+              systemd-analyze verify "$u" || true
+            done
+          else
+            echo "systemd-analyze not available on this runner; unit checks skipped"
+          fi

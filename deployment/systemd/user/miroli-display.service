@@ -1,0 +1,30 @@
+[Unit]
+Description=Miroli Display (Chromium kiosk)
+Documentation=file:///opt/miroli/core/current/deployment/README.md
+After=graphical-session.target miroli-core.service
+Wants=graphical-session.target
+# graphical-session.target is observed inactive on the target device
+# even with a working graphical session, so the labwc-autostart trigger
+# (see deployment/scripts/install-display-autostart.sh) starts this unit;
+# these dependencies merely order it when the target does appear.
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/miroli/display-start.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+SyslogIdentifier=miroli-display
+
+# Pass only what Chromium on Wayland needs. No EnvironmentFile and no
+# whole-session import: D-Bus is passed through so the Secret Service
+# path stays available, while display-start.sh selects the password
+# store explicitly.
+PassEnvironment=WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY
+Environment=MIROLI_DISPLAY_URL=http://127.0.0.1:3000/display/
+
+[Install]
+WantedBy=default.target

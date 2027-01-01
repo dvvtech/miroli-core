@@ -1,0 +1,32 @@
+[Unit]
+Description=Miroli Core panel hostname announcement (Avahi)
+Documentation=file:///opt/miroli/core/current/deployment/README.md
+After=avahi-daemon.service network.target
+Wants=avahi-daemon.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=miroli-core
+Group=miroli-core
+WorkingDirectory=/opt/miroli/core/current
+EnvironmentFile=/etc/miroli/core.env
+ExecStart=/usr/bin/node /opt/miroli/core/current/apps/server/dist/deployment/mdnsPublisher.js
+# Never rename on conflict and never disturb the backend: announcements
+# are retried in-process; a hard failure here only stops announcements.
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=10
+KillSignal=SIGTERM
+SyslogIdentifier=miroli-mdns
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

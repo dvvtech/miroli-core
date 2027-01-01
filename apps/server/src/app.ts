@@ -40,7 +40,7 @@ import {
   isNetworkSocketTransport,
   ConcurrencyLimiter,
   parseSessionCookie,
-  selectPanelUrl,
+  selectPanelUrls,
   sessionCookieValue,
   type HttpTransportFacts,
 } from "./access/transport.js";
@@ -50,7 +50,7 @@ import {
   ConfigurationStorage,
   resolveDataDir,
 } from "./configuration/index.js";
-import { parseDevDisplayIps } from "./config.js";
+import { parseDevDisplayIps, parsePanelExcludedAddresses, parsePanelHostname } from "./config.js";
 import { toConfigurationStatusResponse } from "./configurationStatus.js";
 import {
   attachDisplayCommands,
@@ -88,6 +88,14 @@ export interface BuildAppOptions {
   accessStoragePath?: string;
   /** Explicit LAN address for the panel URL shown on the local screen. */
   panelAddress?: string | undefined;
+  /**
+   * Single additional local panel hostname (MC-003J5B), e.g.
+   * `miroli-e406.local`. Validated/normalized here; an invalid value
+   * fails app construction. It grants network panel transport only.
+   */
+  panelHostname?: string | undefined;
+  /** Exact LAN addresses excluded from panel admission/preference (e.g. a Setup AP). */
+  panelExcludedAddresses?: readonly string[] | undefined;
 }
 
 export interface BuiltApp {
@@ -119,6 +127,10 @@ const ACTION_ERRORS = {
 >;
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp> {
+  const panelHostname = parsePanelHostname(options.panelHostname);
+  const excludedPanelAddresses = parsePanelExcludedAddresses(
+    options.panelExcludedAddresses?.join(","),
+  );
   const version = options.version ?? packageJson.version;
   const app = Fastify({
     bodyLimit: 16_384,
@@ -193,6 +205,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     backendPort: getBackendPort(),
     hostCount: headerCount(request, "host"),
     originCount: headerCount(request, "origin"),
+    panelHostname,
+    excludedLocalAddresses: excludedPanelAddresses,
   });
   const cookieOf = (request: FastifyRequest) => parseSessionCookie(request.headers.cookie);
   const sessionSecretOf = (request: FastifyRequest): string | undefined => {
@@ -826,25 +840,43 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     pin: string | null;
     role: "owner" | "panel" | "display" | null;
     panelUrl: string | null;
+    panelFallbackUrl?: string | null;
     expiresAt: string | null;
   }> => {
     const bound = app.server.address();
-    const panelUrl =
-      selectPanelUrl({
-        explicitAddress: options.panelAddress,
-        port: getBackendPort(),
-        bindAddress: bound !== null && typeof bound === "object" ? bound.address : undefined,
-      }) ?? null;
+    const selected = selectPanelUrls({
+      explicitAddress: options.panelAddress,
+      port: getBackendPort(),
+      bindAddress: bound !== null && typeof bound === "object" ? bound.address : undefined,
+      panelHostname,
+      excludedAddresses: excludedPanelAddresses,
+    });
+    const panelUrl = selected.panelUrl ?? null;
+    // Only sent when it differs from the primary URL (hostname case), so
+    // payloads without a configured hostname stay byte-for-byte familiar.
+    const panelFallbackUrl =
+      selected.fallbackUrl !== undefined && selected.fallbackUrl !== panelUrl
+        ? selected.fallbackUrl
+        : undefined;
     const result = await accessService.readActivePinForLocalDisplay();
     const view = result.ok ? result.value : undefined;
+    const fallbackPart = panelFallbackUrl !== undefined ? { panelFallbackUrl } : {};
     if (view === undefined) {
-      return { generation: setupGeneration, pin: null, role: null, panelUrl, expiresAt: null };
+      return {
+        generation: setupGeneration,
+        pin: null,
+        role: null,
+        panelUrl,
+        ...fallbackPart,
+        expiresAt: null,
+      };
     }
     return {
       generation: setupGeneration,
       pin: view.pin,
       role: view.role,
       panelUrl,
+      ...fallbackPart,
       expiresAt: view.expiresAt,
     };
   };
@@ -885,6 +917,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     origin: request.headers.origin,
     backendPort: getBackendPort(),
     devDisplayIps,
+    panelHostname,
+    excludedLocalAddresses: excludedPanelAddresses,
   });
   let deliveryClosing = false;
 

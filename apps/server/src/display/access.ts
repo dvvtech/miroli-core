@@ -35,6 +35,14 @@ export interface SocketTransportFacts {
   backendPort: number | undefined;
   /** Exact extra display IPs, honoured only in development mode (already filtered). */
   devDisplayIps: readonly string[];
+  /**
+   * The single explicitly configured panel hostname (MC-003J5B), already
+   * normalized by `parsePanelHostname`. A network peer may use it as its
+   * Host/Origin name exactly; it never grants local-display eligibility.
+   */
+  panelHostname?: string | undefined;
+  /** Arrival-interface addresses excluded from panel admission (e.g. a Setup AP). */
+  excludedLocalAddresses?: readonly string[] | undefined;
 }
 
 export type SocketTransportDecision =
@@ -73,18 +81,40 @@ interface Authority {
   port: number;
 }
 
-/** Only localhost, canonical IPv4 or bracketed IPv6 with an optional HTTP port. */
-export function parseHostAuthority(value: unknown): Authority | undefined {
+/**
+ * Only localhost, canonical IPv4, bracketed IPv6, or — when
+ * `panelHostname` is configured — that one exact name (case-insensitive,
+ * normalized by the caller to lower case), each with an optional HTTP port.
+ * No other names, wildcards or subdomains are authorities here.
+ */
+export function parseHostAuthority(value: unknown, panelHostname?: string): Authority | undefined {
   if (typeof value !== "string" || value.trim() !== value) return undefined;
-  const match = /^(?:\[([0-9a-f:.]+)\]|(localhost|[0-9.]+))(?::([0-9]+))?$/i.exec(value);
+  const match =
+    /^(?:\[([0-9a-f:.]+)\]|(localhost|[0-9.]+|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local))(?::([0-9]+))?$/i.exec(
+      value,
+    );
   if (!match) return undefined;
   const [, v6, name, rawPort] = match;
   const port = rawPort === undefined ? 80 : Number(rawPort);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return undefined;
   if (v6 !== undefined && isIP(v6) !== 6) return undefined;
-  const hostname =
-    name?.toLowerCase() === "localhost" ? "localhost" : normalizeIpAddress(v6 ?? name);
+  const lowered = name?.toLowerCase();
+  if (lowered !== undefined && lowered.endsWith(".local")) {
+    if (panelHostname === undefined || lowered !== panelHostname.toLowerCase()) return undefined;
+    return { hostname: lowered, port };
+  }
+  const hostname = lowered === "localhost" ? "localhost" : normalizeIpAddress(v6 ?? name);
   return hostname === undefined ? undefined : { hostname, port };
+}
+
+/** True when this normalized arrival interface is excluded from panel admission. */
+export function isExcludedLocalAddress(
+  local: string | undefined,
+  excluded: readonly string[] | undefined,
+): boolean {
+  return (
+    local !== undefined && (excluded ?? []).some((entry) => normalizeIpAddress(entry) === local)
+  );
 }
 
 /**
@@ -92,11 +122,14 @@ export function parseHostAuthority(value: unknown): Authority | undefined {
  * other schemes, credentials, paths, queries and multiple values are
  * rejected. A missing port means the HTTP default port 80.
  */
-export function parseOriginAuthority(value: unknown): Authority | undefined {
+export function parseOriginAuthority(
+  value: unknown,
+  panelHostname?: string,
+): Authority | undefined {
   if (typeof value !== "string" || value.trim() !== value) return undefined;
   const match = /^http:\/\/([^\s/?#@\\,]+)$/i.exec(value);
   if (!match?.[1]) return undefined;
-  return parseHostAuthority(match[1]);
+  return parseHostAuthority(match[1], panelHostname);
 }
 
 /**
@@ -120,14 +153,26 @@ export function evaluateSocketTransport(facts: SocketTransportFacts): SocketTran
     !loopback && facts.devDisplayIps.some((entry) => normalizeIpAddress(entry) === remote);
   if (!loopback && !devListed) return deny("remote-address");
 
-  const host = parseHostAuthority(facts.host);
+  const host = parseHostAuthority(facts.host, facts.panelHostname);
   if (host === undefined) return deny("host");
+  // The configured panel hostname is a network name only: a loopback peer
+  // using it gets no local trust from it.
+  const viaPanelHostname =
+    facts.panelHostname !== undefined && host.hostname === facts.panelHostname.toLowerCase();
   if (loopback) {
     if (!LOOPBACK_HOSTNAMES.has(host.hostname)) return deny("host");
   } else {
-    // The allow-list names the client. Host and Origin name the mirror.
+    // The allow-list names the client. Host and Origin name the mirror:
+    // either the arrival interface itself, or the one configured panel
+    // hostname (which never makes a socket display-eligible below).
     const local = normalizeIpAddress(facts.localAddress);
-    if (!local || isLoopbackIp(local) || host.hostname !== local) return deny("host");
+    if (
+      !local ||
+      isLoopbackIp(local) ||
+      isExcludedLocalAddress(local, facts.excludedLocalAddresses)
+    )
+      return deny("host");
+    if (host.hostname !== local && !viaPanelHostname) return deny("host");
     if (facts.origin === undefined) return deny("origin");
   }
 
@@ -140,13 +185,16 @@ export function evaluateSocketTransport(facts: SocketTransportFacts): SocketTran
   if (!direct && !viaDisplayVite && !viaPanelVite) return deny("port");
 
   if (facts.origin !== undefined) {
-    const origin = parseOriginAuthority(facts.origin);
+    const origin = parseOriginAuthority(facts.origin, facts.panelHostname);
     if (origin === undefined || origin.hostname !== host.hostname || origin.port !== host.port) {
       return deny("origin");
     }
   }
 
-  return { allowed: true, displayEligible: direct || viaDisplayVite };
+  return {
+    allowed: true,
+    displayEligible: !viaPanelHostname && (direct || viaDisplayVite),
+  };
 }
 
 /**
@@ -158,8 +206,9 @@ export function matchesSocketSession(
   initial: SocketTransportFacts,
   current: SocketTransportFacts,
 ): boolean {
-  const first = parseHostAuthority(initial.host);
-  const next = parseHostAuthority(current.host);
+  const panelHostname = initial.panelHostname ?? current.panelHostname;
+  const first = parseHostAuthority(initial.host, panelHostname);
+  const next = parseHostAuthority(current.host, panelHostname);
   return (
     first !== undefined &&
     next !== undefined &&

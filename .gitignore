@@ -10,3 +10,6 @@ apps/display/src/generated/
 .widgets-stage-*/
 .widget-test-*/
 .chromium-report/
+# Locally collected release bundles (MC-003J5B); never committed.
+/dist-release/
+/release-bundle/

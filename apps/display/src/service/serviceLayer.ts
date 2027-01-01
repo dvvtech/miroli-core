@@ -317,6 +317,8 @@ export function createServiceLayer(
   setupTitle.textContent = "Подключение панели";
   const setupUrl = doc.createElement("p");
   setupUrl.className = "display-access-setup-url";
+  const setupFallbackUrl = doc.createElement("p");
+  setupFallbackUrl.className = "display-access-setup-url";
   const setupQr = doc.createElement("canvas");
   setupQr.className = "display-access-setup-qr";
   setupQr.setAttribute("aria-label", "QR-код адреса панели");
@@ -327,7 +329,15 @@ export function createServiceLayer(
   setupPin.className = "display-access-setup-pin";
   const setupCountdown = doc.createElement("p");
   setupCountdown.className = "display-access-setup-countdown";
-  setup.append(setupTitle, setupUrl, setupQr, setupPinLabel, setupPin, setupCountdown);
+  setup.append(
+    setupTitle,
+    setupUrl,
+    setupFallbackUrl,
+    setupQr,
+    setupPinLabel,
+    setupPin,
+    setupCountdown,
+  );
   canvas.append(setup);
 
   const screenTest = doc.createElement("div");
@@ -410,6 +420,8 @@ export function createServiceLayer(
       setupPin.textContent = "";
       setupCountdown.textContent = "";
       setupUrl.textContent = "";
+      setupFallbackUrl.textContent = "";
+      setupFallbackUrl.hidden = true;
       setupQrUrl = null;
       setupQr.width = 0;
       return;
@@ -419,11 +431,22 @@ export function createServiceLayer(
     if (payload.panelUrl !== null) {
       setupUrl.textContent = payload.panelUrl;
       setupUrl.hidden = false;
+      // First pairing may not resolve the local hostname yet: show the
+      // IPv4 address as a labelled fallback, never as proof of mDNS.
+      if (payload.panelFallbackUrl) {
+        setupFallbackUrl.textContent = `Резервный адрес: ${payload.panelFallbackUrl}`;
+        setupFallbackUrl.hidden = false;
+      } else {
+        setupFallbackUrl.textContent = "";
+        setupFallbackUrl.hidden = true;
+      }
       setupQr.hidden = false;
       drawSetupQr(payload.panelUrl);
     } else {
       setupUrl.textContent = "Адрес панели недоступен";
       setupUrl.hidden = false;
+      setupFallbackUrl.textContent = "";
+      setupFallbackUrl.hidden = true;
       setupQr.hidden = true;
     }
   }

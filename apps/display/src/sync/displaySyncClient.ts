@@ -343,16 +343,29 @@ class DisplaySyncClientImpl implements DisplaySyncClient {
     if (args.length !== 1) return;
     const payload = args[0] as Partial<AccessSetupPayload> | null;
     if (typeof payload !== "object" || payload === null) return;
-    const { generation, pin, role, panelUrl, expiresAt } = payload;
+    const { generation, pin, role, panelUrl, panelFallbackUrl, expiresAt } = payload;
     if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0)
       return;
     if (pin !== null && (typeof pin !== "string" || !/^\d{6}$/.test(pin))) return;
     if (role !== null && role !== "owner" && role !== "panel" && role !== "display") return;
     if (panelUrl !== null && typeof panelUrl !== "string") return;
+    if (
+      panelFallbackUrl !== undefined &&
+      panelFallbackUrl !== null &&
+      typeof panelFallbackUrl !== "string"
+    )
+      return;
     if (expiresAt !== null && typeof expiresAt !== "string") return;
     if ((pin === null) !== (expiresAt === null)) return;
     try {
-      this.#onAccessSetup?.({ generation, pin, role, panelUrl, expiresAt });
+      this.#onAccessSetup?.({
+        generation,
+        pin,
+        role,
+        panelUrl,
+        ...(panelFallbackUrl !== undefined ? { panelFallbackUrl } : {}),
+        expiresAt,
+      });
     } catch {
       /* A consumer failure must not disturb synchronisation. */
     }

@@ -144,5 +144,11 @@ export interface AccessSetupPayload {
   pin: string | null;
   role: AccessRole | null;
   panelUrl: string | null;
+  /**
+   * IPv4 panel URL to show as a first-pairing fallback when `panelUrl`
+   * uses the configured local hostname (MC-003J5B); absent on older
+   * backends. Presence of a hostname is not proof it resolves.
+   */
+  panelFallbackUrl?: string | null;
   expiresAt: string | null;
 }

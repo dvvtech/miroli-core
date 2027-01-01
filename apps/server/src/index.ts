@@ -19,6 +19,8 @@ async function main(): Promise<void> {
   const built = await buildApp({
     configurationManager: new ConfigurationManager(new ConfigurationStorage(resolveDataDir())),
     panelAddress: config.panelAddress,
+    panelHostname: config.panelHostname,
+    panelExcludedAddresses: config.excludedPanelAddresses,
     logger: true,
     staticDirs: {
       ...(existsSync(controlPanelDir) ? { controlPanelDir } : {}),

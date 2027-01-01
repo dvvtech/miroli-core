@@ -11,6 +11,7 @@
  */
 import { networkInterfaces } from "node:os";
 import {
+  isExcludedLocalAddress,
   isLoopbackIp,
   normalizeIpAddress,
   parseHostAuthority,
@@ -36,6 +37,10 @@ export interface HttpTransportFacts {
   /** Number of Host header values; must be exactly 1. */
   hostCount: number;
   originCount: number;
+  /** The single configured panel hostname (MC-003J5B), if any. */
+  panelHostname?: string | undefined;
+  /** Arrival-interface addresses excluded from panel admission (e.g. a Setup AP). */
+  excludedLocalAddresses?: readonly string[] | undefined;
 }
 
 export type HttpTransportDecision =
@@ -92,8 +97,12 @@ export function clearSessionCookieValue(): string {
   return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
 }
 
-function originMatchesHost(origin: unknown, host: { hostname: string; port: number }): boolean {
-  const parsed = parseOriginAuthority(origin);
+function originMatchesHost(
+  origin: unknown,
+  host: { hostname: string; port: number },
+  panelHostname?: string,
+): boolean {
+  const parsed = parseOriginAuthority(origin, panelHostname);
   return parsed !== undefined && parsed.hostname === host.hostname && parsed.port === host.port;
 }
 
@@ -111,7 +120,7 @@ export function evaluateHttpTransport(
   if (facts.hostCount !== 1 || facts.originCount > 1) return deny("host");
   const remote = normalizeIpAddress(facts.remoteAddress);
   if (remote === undefined) return deny("remote-address");
-  const host = parseHostAuthority(facts.host);
+  const host = parseHostAuthority(facts.host, facts.panelHostname);
   if (host === undefined) return deny("host");
   const loopback = isLoopbackIp(remote);
 
@@ -128,7 +137,15 @@ export function evaluateHttpTransport(
     }
   } else {
     const local = normalizeIpAddress(facts.localAddress);
-    if (local === undefined || isLoopbackIp(local) || host.hostname !== local) return deny("host");
+    const viaPanelHostname =
+      facts.panelHostname !== undefined && host.hostname === facts.panelHostname.toLowerCase();
+    if (
+      local === undefined ||
+      isLoopbackIp(local) ||
+      isExcludedLocalAddress(local, facts.excludedLocalAddresses) ||
+      (host.hostname !== local && !viaPanelHostname)
+    )
+      return deny("host");
     if (facts.backendPort === undefined || facts.backendPort < 1) return deny("port");
     if (host.port !== facts.backendPort) return deny("port");
   }
@@ -153,13 +170,13 @@ export function evaluateHttpTransport(
   if (options.requireOrigin) {
     if (
       facts.origin === undefined ||
-      (!originMatchesHost(facts.origin, host) && !loopbackDevOrigin)
+      (!originMatchesHost(facts.origin, host, facts.panelHostname) && !loopbackDevOrigin)
     ) {
       return deny("origin");
     }
   } else if (
     facts.origin !== undefined &&
-    !originMatchesHost(facts.origin, host) &&
+    !originMatchesHost(facts.origin, host, facts.panelHostname) &&
     !loopbackDevOrigin
   ) {
     return deny("origin");
@@ -167,25 +184,43 @@ export function evaluateHttpTransport(
   return { allowed: true, loopback };
 }
 
-/** Socket facts for a network (non-loopback) peer: Host must name the arrival interface. */
+/**
+ * Socket facts for a network (non-loopback) peer: Host must name either
+ * the arrival interface or the one configured panel hostname, on the
+ * backend port, with Origin either absent or exactly matching Host.
+ * This admits transport only — display/PIN rights stay separate.
+ */
 export function isNetworkSocketTransport(facts: SocketTransportFacts): boolean {
   const remote = normalizeIpAddress(facts.remoteAddress);
   if (remote === undefined || isLoopbackIp(remote)) return false;
-  const host = parseHostAuthority(facts.host);
+  const host = parseHostAuthority(facts.host, facts.panelHostname);
   const local = normalizeIpAddress(facts.localAddress);
   if (host === undefined || local === undefined || isLoopbackIp(local)) return false;
-  if (host.hostname !== local) return false;
+  if (isExcludedLocalAddress(local, facts.excludedLocalAddresses)) return false;
+  const viaPanelHostname =
+    facts.panelHostname !== undefined && host.hostname === facts.panelHostname.toLowerCase();
+  if (host.hostname !== local && !viaPanelHostname) return false;
   if (facts.backendPort === undefined || host.port !== facts.backendPort) return false;
-  if (facts.origin !== undefined && !originMatchesHost(facts.origin, host)) return false;
+  if (facts.origin !== undefined && !originMatchesHost(facts.origin, host, facts.panelHostname))
+    return false;
   return true;
 }
 
-/** True when the socket arrived directly on the backend port from loopback (not via a Vite port). */
+/**
+ * True when the socket arrived directly on the backend port from loopback
+ * (not via a Vite port) with a loopback Host name. The configured panel
+ * hostname explicitly does not qualify: it must not receive the PIN screen.
+ */
 export function isDirectLocalSocket(facts: SocketTransportFacts): boolean {
   const remote = normalizeIpAddress(facts.remoteAddress);
   if (remote === undefined || !isLoopbackIp(remote)) return false;
-  const host = parseHostAuthority(facts.host);
-  return host !== undefined && facts.backendPort !== undefined && host.port === facts.backendPort;
+  const host = parseHostAuthority(facts.host, facts.panelHostname);
+  return (
+    host !== undefined &&
+    ["127.0.0.1", "localhost", "::1"].includes(host.hostname) &&
+    facts.backendPort !== undefined &&
+    host.port === facts.backendPort
+  );
 }
 
 export interface InterfaceAddress {
@@ -223,36 +258,76 @@ export function selectPanelUrl(args: {
   port: number | undefined;
   /** Actual bound address (`app.server.address().address`); undefined before listen. */
   bindAddress?: string | undefined;
+  panelHostname?: string | undefined;
+  excludedAddresses?: readonly string[] | undefined;
 }): string | undefined {
-  if (args.port === undefined || args.port < 1) return undefined;
+  return selectPanelUrls(args).panelUrl;
+}
+
+/**
+ * Panel URL selection (MC-003J5B): the fallback IPv4 is chosen exactly as
+ * before (explicit > specific bind > sole eligible address), except
+ * addresses in `excludedAddresses` (e.g. a Setup AP) are never eligible.
+ * When a panel hostname is configured and at least one eligible LAN
+ * address is reachable through the bind, the primary URL uses that exact
+ * name; the IPv4 remains available as `fallbackUrl` for first pairing.
+ * Configuring a hostname alone never fabricates a URL when no eligible
+ * LAN address exists, and a loopback bind yields nothing.
+ */
+export function selectPanelUrls(args: {
+  interfaces?: InterfaceMap;
+  explicitAddress?: string | undefined;
+  port: number | undefined;
+  bindAddress?: string | undefined;
+  panelHostname?: string | undefined;
+  excludedAddresses?: readonly string[] | undefined;
+}): { panelUrl: string | undefined; fallbackUrl: string | undefined } {
+  const none = { panelUrl: undefined, fallbackUrl: undefined } as const;
+  if (args.port === undefined || args.port < 1) return none;
   const bind = args.bindAddress === undefined ? undefined : normalizeIpAddress(args.bindAddress);
-  if (args.bindAddress !== undefined && bind === undefined) return undefined;
+  if (args.bindAddress !== undefined && bind === undefined) return none;
   // A loopback-only listener can never serve the QR LAN address.
-  if (bind !== undefined && isLoopbackIp(bind)) return undefined;
+  if (bind !== undefined && isLoopbackIp(bind)) return none;
   let addresses: string[];
   try {
     addresses = localNetworkAddresses(args.interfaces);
   } catch {
-    return undefined;
+    return none;
   }
-  let chosen: string | undefined;
+  const excluded = new Set(
+    (args.excludedAddresses ?? [])
+      .map((entry) => normalizeIpAddress(entry))
+      .filter((entry): entry is string => entry !== undefined),
+  );
+  const eligible = addresses.filter((address) => !excluded.has(address));
+  const specificBind = bind !== undefined && bind !== "0.0.0.0" && bind !== "::" ? bind : undefined;
+  // A specific bind to an excluded/unknown address serves nothing.
+  if (specificBind !== undefined && !eligible.includes(specificBind)) return none;
+
+  let fallback: string | undefined;
   if (args.explicitAddress !== undefined) {
     const explicit = normalizeIpAddress(args.explicitAddress);
-    if (explicit === undefined || !addresses.includes(explicit)) return undefined;
-    // The explicit address must also be reachable through this listener:
-    // a specific bind pins the choice, a wildcard bind permits any LAN IP.
-    if (bind !== undefined && bind !== "0.0.0.0" && bind !== "::" && bind !== explicit) {
-      return undefined;
+    if (explicit === undefined || !eligible.includes(explicit)) {
+      return none;
+    } else if (specificBind !== undefined && specificBind !== explicit) {
+      return none;
+    } else {
+      fallback = explicit;
     }
-    chosen = explicit;
-  } else if (bind !== undefined && bind !== "0.0.0.0" && bind !== "::") {
-    if (!addresses.includes(bind)) return undefined;
-    chosen = bind;
-  } else {
-    if (addresses.length !== 1) return undefined;
-    chosen = addresses[0];
+  } else if (specificBind !== undefined) {
+    fallback = specificBind;
+  } else if (eligible.length === 1) {
+    fallback = eligible[0];
   }
-  return chosen === undefined ? undefined : `http://${chosen}:${args.port}/`;
+
+  const fallbackUrl = fallback === undefined ? undefined : `http://${fallback}:${args.port}/`;
+  if (args.panelHostname !== undefined) {
+    if (eligible.length === 0) return none;
+    const hostname = args.panelHostname.toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.local$/.test(hostname)) return none;
+    return { panelUrl: `http://${hostname}:${args.port}/`, fallbackUrl };
+  }
+  return { panelUrl: fallbackUrl, fallbackUrl };
 }
 
 /** Bounded in-flight access operations (MC-003I2-R1): overload is a clean 429, slots always freed. */
