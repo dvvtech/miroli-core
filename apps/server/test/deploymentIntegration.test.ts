@@ -1273,9 +1273,9 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     );
     expect(scan.stdout).toContain("rc=0");
     expect(scan.stdout).toContain("diag=0");
-    const lines = scan.stdout.trim().split("\n");
-    const mainLines = lines.filter((l) => l.startsWith("main "));
-    const childLines = lines.filter((l) => l.startsWith("child "));
+    const pairs = [...scan.stdout.matchAll(/\b(main|child) (\d+)/g)].map((m) => `${m[1]} ${m[2]}`);
+    const mainLines = pairs.filter((l) => l.startsWith("main "));
+    const childLines = pairs.filter((l) => l.startsWith("child "));
     expect(mainLines).toEqual([`main ${main.pid}`]);
     expect(childLines.length).toBeGreaterThanOrEqual(2);
 
