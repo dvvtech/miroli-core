@@ -86,7 +86,7 @@ if [ "$find_rc" -eq 0 ]; then
   run kill -TERM "$pilot_pid"
   if ! is_dry_run; then
     attempt=0
-    while kill -0 "$pilot_pid" 2>/dev/null; do
+    while pid_running "$pilot_pid"; do
       attempt=$((attempt + 1))
       [ "$attempt" -lt 25 ] || die "pilot did not stop after SIGTERM; aborting before any copy"
       sleep 1
@@ -99,7 +99,7 @@ stop_pilot_chromium
 if ! is_dry_run; then
   # Absence of HTTP 200 is not proof: require the process gone AND
   # nothing answering on the port (connection-level check).
-  if [ "$find_rc" -eq 0 ] && kill -0 "$pilot_pid" 2>/dev/null; then
+  if [ "$find_rc" -eq 0 ] && pid_running "$pilot_pid"; then
     die "pilot process still exists after SIGTERM; refusing to copy"
   fi
   if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:3000/" 2>/dev/null; then

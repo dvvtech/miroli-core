@@ -145,6 +145,16 @@ pilot_process_matches() {
   esac
 }
 
+pid_running() {
+  # True only for a live process: a terminated-but-unreaped zombie
+  # (state Z in /proc/<pid>/stat) has stopped even though kill -0
+  # still succeeds against it.
+  pid="$1"
+  kill -0 "$pid" 2>/dev/null || return 1
+  state="$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || echo "")"
+  [ "$state" != "Z" ]
+}
+
 find_pilot_backend() {
   # Echoes the single matching pid. Returns: 0 unique match, 1 none,
   # 2 ambiguous (caller must signal nothing and abort).
