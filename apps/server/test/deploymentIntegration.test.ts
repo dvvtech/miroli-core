@@ -1646,7 +1646,10 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     expect(v.stdout).not.toContain("main Chromium processes with the Display profile");
 
     // Launcher as MainPID (waiting for Wayland/Backend): NOT VERIFIED.
-    const launcher = spawn("bash", ["-c", "sleep 60"], { stdio: "ignore" });
+    // "& wait" keeps bash itself as the process image: a bare
+    // `bash -c "sleep 60"` is exec-optimized into sleep, whose exe
+    // would (correctly) not read as a waiting launcher.
+    const launcher = spawn("bash", ["-c", "sleep 60 & wait"], { stdio: "ignore" });
     children.push(launcher);
     await new Promise((resolve) => setTimeout(resolve, 200));
     writeFileSync(join(h.stateDir, "display-main-pid"), `${launcher.pid}`);
