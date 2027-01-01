@@ -1,20 +1,45 @@
 #!/usr/bin/env python3
-"""TCP listener check (R2-F4).
+"""TCP port availability check (R2-F4, R3-F2).
 
-A successful TCP connect proves something is listening, even if it
-never speaks HTTP (where curl would merely time out). Tries IPv4
-loopback and IPv6 loopback so wildcard and dual-stack listeners are
-both seen. Prints and exits:
+Usage: check-port.py <host> <port>   (defaults 0.0.0.0 3000)
 
-  listening  (0)  a connect succeeded on either family
-  free       (1)  every attempt was refused
-  unknown    (2)  anything else (cannot prove the port is free)
+The check is a real, brief bind/listen attempt at exactly the
+address the Backend will use — so a listener on 127.0.0.2 blocks a
+0.0.0.0 bind just like it blocks the real Backend, while a listener
+on some other loopback address does not block a loopback bind.
+SO_REUSEPORT is never set (that would bypass an existing listener),
+and the diagnostic socket is closed immediately.
+
+Prints and exits:
+  listening  (0)  binding the target address failed with EADDRINUSE
+  free       (1)  every applicable bind succeeded (socket closed)
+  unknown    (2)  any other error — availability cannot be proven
 """
+import errno
 import socket
 import sys
 
 
-def attempt(family, address):
+def try_bind(family, address):
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        return "unavailable"
+    try:
+        sock.bind(address)
+        sock.listen(1)
+        return "free"
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            return "listening"
+        if exc.errno in (getattr(errno, "EAFNOSUPPORT", 97), getattr(errno, "EADDRNOTAVAIL", 99)):
+            return "unavailable"
+        return "unknown"
+    finally:
+        sock.close()
+
+
+def try_connect(family, address):
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
     except OSError:
@@ -26,7 +51,6 @@ def attempt(family, address):
     except ConnectionRefusedError:
         return "refused"
     except OSError as exc:
-        # No IPv6 stack on this host is not evidence about the port.
         if exc.errno in (97, 99, 10047, 10065):
             return "unavailable"
         return "unknown"
@@ -35,17 +59,73 @@ def attempt(family, address):
 
 
 def main(argv):
-    port = int(argv[1]) if len(argv) > 1 else 3000
-    results = [attempt(socket.AF_INET, ("127.0.0.1", port))]
-    try:
-        results.append(attempt(socket.AF_INET6, ("::1", port)))
-    except OSError:
-        pass
+    host = argv[1] if len(argv) > 1 else "0.0.0.0"
+    port = int(argv[2]) if len(argv) > 2 else 3000
+    results = []
+
+    def add(result):
+        if result not in results:
+            results.append(result)
+
+    probe_targets = []
+    if host in ("0.0.0.0", "::", ""):
+        add(try_bind(socket.AF_INET, ("0.0.0.0", port)))
+        # Dual-stack wildcard: binding :: also covers v4 on Linux, and
+        # fails when a v4 listener holds the port. A host without IPv6
+        # yields "unavailable" and does not mask the v4 result.
+        try:
+            add(try_bind(socket.AF_INET6, ("::", port)))
+        except OSError:
+            add("unavailable")
+        # Connect probes as a second mechanism (some platforms permit
+        # overlapping binds the way Linux does not): loopback plus
+        # this host's own interface addresses.
+        probe_targets = [(socket.AF_INET, ("127.0.0.1", port)), (socket.AF_INET6, ("::1", port))]
+        try:
+            v4_seen = 0
+            for info in socket.getaddrinfo(socket.gethostname(), port, type=socket.SOCK_STREAM):
+                if info[0] == socket.AF_INET:
+                    if v4_seen >= 4:
+                        continue
+                    v4_seen += 1
+                probe_targets.append((info[0], info[4]))
+        except OSError:
+            pass
+        # Deduplicate (hostname resolution often repeats loopback).
+        probe_targets = list(dict.fromkeys(probe_targets))
+    else:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            print("unknown")
+            return 2
+        seen = set()
+        for family, _type, _proto, _canon, sockaddr in infos:
+            key = (family, sockaddr)
+            if key in seen:
+                continue
+            seen.add(key)
+            add(try_bind(family, sockaddr))
+            probe_targets.append((family, sockaddr))
+
     if "listening" in results:
         print("listening")
         return 0
-    usable = [result for result in results if result != "unavailable"]
-    if usable and all(result == "refused" for result in usable):
+    # Bind looked free everywhere: a successful connect to any target
+    # address still proves a listener (platforms with lax overlapping
+    # binds). Refused probes confirm free; anything else is unknown.
+    probe_results = {try_connect(family, addr) for family, addr in probe_targets}
+    if "listening" in probe_results:
+        print("listening")
+        return 0
+    usable = [r for r in results if r != "unavailable"]
+    probes_usable = [r for r in probe_results if r != "unavailable"]
+    if (
+        usable
+        and all(r == "free" for r in usable)
+        and probes_usable
+        and all(r == "refused" for r in probes_usable)
+    ):
         print("free")
         return 1
     print("unknown")

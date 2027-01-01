@@ -7,7 +7,20 @@
  * an unknown `--flag`, a missing argument or an extra positional is an
  * error — never silently treated as a path.
  */
+import { existsSync, statSync } from "node:fs";
+import { dirname } from "node:path";
 import { isMainModule } from "./entrypoint.js";
+
+/** Device id of the nearest existing ancestor (filesystem identity). */
+function filesystemDevice(path: string): number {
+  let current = path;
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return statSync(current).dev;
+}
 import {
   assertSpace,
   checkDataCompatibility,
@@ -104,6 +117,8 @@ export function main(argv: string[]): number {
         "estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate> [--extra <path>:<bytes>]";
       const positionals: string[] = [];
       const extras: Array<{ path: string; bytes: number }> = [];
+      let chromiumBytes: number | undefined;
+      let cacheBytes: number | undefined;
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i] ?? "";
         if (arg === "--extra") {
@@ -114,6 +129,10 @@ export function main(argv: string[]): number {
             path: spec.slice(0, sep),
             bytes: nonNegativeInt(spec.slice(sep + 1), usage),
           });
+        } else if (arg === "--chromium-bytes") {
+          chromiumBytes = nonNegativeInt(rest[++i], usage);
+        } else if (arg === "--cache-bytes") {
+          cacheBytes = nonNegativeInt(rest[++i], usage);
         } else if (arg.startsWith("--")) {
           throw new Error(`unknown flag ${arg} (usage: ${usage})`);
         } else {
@@ -125,24 +144,40 @@ export function main(argv: string[]): number {
         bundlePresentBytes: nonNegativeInt(presentRaw, usage),
         bundleBytes: nonNegativeInt(bundleRaw, usage),
         installedAppBytes: MEASURED_INSTALLED_APP_BYTES,
-        npmCacheBytes: NPM_CACHE_ALLOWANCE_BYTES,
+        npmCacheBytes: cacheBytes ?? NPM_CACHE_ALLOWANCE_BYTES,
         dataBackupBytes: nonNegativeInt(dataRaw, usage),
-        chromiumProfileBytes: MEASURED_CHROMIUM_PROFILE_BYTES,
+        chromiumProfileBytes: chromiumBytes ?? MEASURED_CHROMIUM_PROFILE_BYTES,
         reserveBytes: OS_RESERVE_BYTES,
         inodeEstimate: nonNegativeInt(inodesRaw, usage),
       });
-      const report = assertSpace(
-        diskSpaceReport(path ?? ""),
-        estimate.neededBytes,
-        estimate.neededInodes,
-      );
-      // Other destination filesystems (data, backup, cache) each get
-      // their own byte check (R2-F7.4); locations sharing this primary
-      // filesystem are covered conservatively by the main estimate.
+      const report = diskSpaceReport(path ?? "");
+      // Group EVERY destination (primary included) by filesystem
+      // (device of its nearest existing ancestor) and check the SUM
+      // per filesystem (R3-F5): extras on one volume must fit
+      // together with the primary need, and an extra on another
+      // volume is never covered by the primary estimate.
+      const groups = new Map<string, { path: string; bytes: number; inodes: number }>();
+      const addToGroup = (groupPath: string, bytes: number, inodes: number) => {
+        const key = String(filesystemDevice(groupPath));
+        const group = groups.get(key) ?? { path: groupPath, bytes: 0, inodes: 0 };
+        group.bytes += bytes;
+        group.inodes += inodes;
+        groups.set(key, group);
+      };
+      addToGroup(path ?? "", estimate.neededBytes, estimate.neededInodes);
       for (const extra of extras) {
-        assertSpace(diskSpaceReport(extra.path), extra.bytes, 0);
+        addToGroup(extra.path, extra.bytes, 0);
       }
-      console.log(JSON.stringify({ ...report, ...estimate }));
+      for (const group of groups.values()) {
+        assertSpace(diskSpaceReport(group.path), group.bytes, group.inodes);
+      }
+      console.log(
+        JSON.stringify({
+          ...report,
+          ...estimate,
+          groups: [...groups.values()].map((g) => ({ path: g.path, neededBytes: g.bytes })),
+        }),
+      );
       return 0;
     }
     case "space-report": {

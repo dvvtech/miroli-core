@@ -39,4 +39,7 @@ fi
 if ! wait_for_health 10; then
   die "rollback to $TARGET did not become healthy; NOT switching data or releases further. Recovery: current=$TARGET previous-known=$current_now data=$MIROLI_DATA_DIR_SYSTEM — inspect journalctl -u miroli-core, fix, then re-run rollback/upgrade deliberately"
 fi
+if ! confirm_running_release "$TARGET"; then
+  die "rollback to $TARGET became healthy over HTTP but the running process is not provably $TARGET; NOT reporting success. current=$TARGET previous-known=$current_now data=$MIROLI_DATA_DIR_SYSTEM — inspect journalctl -u miroli-core"
+fi
 log "rolled back to $TARGET (data untouched; verify owner access before enabling anything)"

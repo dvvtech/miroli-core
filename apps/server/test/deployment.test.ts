@@ -200,6 +200,65 @@ describe("deployCli argument parsing (F3)", () => {
     }
   });
 
+  it("estimate-space groups extras by filesystem and sums them (R3-F5)", async () => {
+    const dir = await tempDir("miroli-est-");
+    const a = join(dir, "a");
+    const b = join(dir, "b");
+    await mkdir(a);
+    await mkdir(b);
+    const { diskSpaceReport } = await import("../src/deployment/deployLogic.js");
+    const free = diskSpaceReport(dir).freeBytes;
+    const each = Math.floor(free * 0.6);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      // Each extra fits alone on this (single) filesystem...
+      expect(
+        deployCliMain([
+          "estimate-space",
+          dir,
+          "0",
+          "0",
+          "0",
+          "0",
+          "--chromium-bytes",
+          "0",
+          "--cache-bytes",
+          "0",
+          "--extra",
+          `${a}:${each}`,
+        ]),
+      ).toBe(0);
+      // ...but together they exceed it: the sum per filesystem is checked.
+      expect(() =>
+        deployCliMain([
+          "estimate-space",
+          dir,
+          "0",
+          "0",
+          "0",
+          "0",
+          "--chromium-bytes",
+          "0",
+          "--cache-bytes",
+          "0",
+          "--extra",
+          `${a}:${each}`,
+          "--extra",
+          `${b}:${each}`,
+        ]),
+      ).toThrow(/insufficient disk space/);
+      // Inodes are still enforced on the primary path where the
+      // filesystem reports them (Windows NTFS via Node reports none).
+      if (diskSpaceReport(dir).freeInodes !== undefined) {
+        expect(() => deployCliMain(["estimate-space", dir, "0", "0", "0", "999999999999"])).toThrow(
+          /inodes/,
+        );
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("manifest paths cannot escape the bundle root (F9)", () => {
     expect(() => assertSafeRelativePath("../escape")).toThrow(/unsafe/);
     expect(() => assertSafeRelativePath("/absolute")).toThrow(/unsafe/);

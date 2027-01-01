@@ -39,7 +39,7 @@ else
   previous_sha="$("$NODE_BIN" "$MIROLI_RELEASES_DIR/$STAGED_SHA/apps/server/dist/deployment/deployCli.js" current-sha "$MIROLI_CORE_ROOT" || true)"
   [ -n "$previous_sha" ] || die "no current release to upgrade from; use install-new.sh or migrate-pilot.sh"
 fi
-switch_to_release "$STAGED_SHA"
+switch_to_release "$STAGED_SHA" "$BUNDLE_DIR"
 if is_dry_run; then
   log "DRY-RUN: would restart and verify health on $STAGED_SHA"
   exit 0

@@ -144,7 +144,11 @@ acquire_install_lock() {
   fi
   MIROLI_LOCK_HELD=1
   export MIROLI_LOCK_HELD
-  trap release_install_lock 0 INT TERM
+  # On INT/TERM the operation must END after releasing: a trap that
+  # only releases would let the script continue mutating unlocked.
+  trap release_install_lock 0
+  trap 'release_install_lock; exit 130' INT
+  trap 'release_install_lock; exit 143' TERM
 }
 
 # ------------------------------------------------------------ TCP listener
@@ -152,8 +156,25 @@ acquire_install_lock() {
 # (exit 2). A successful TCP connect proves a listener even when it
 # never answers HTTP (curl timeout proves nothing) — R2-F4.
 
+backend_port_state() {
+  # Actual Backend HOST/PORT: env file when present (installed by the
+  # installer before this check), else the production defaults.
+  backend_host="0.0.0.0"
+  backend_port="3000"
+  if [ -f "$MIROLI_ENV_FILE" ]; then
+    env_host="$(grep -E '^HOST=' "$MIROLI_ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    env_port="$(grep -E '^PORT=' "$MIROLI_ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+    [ -n "${env_host:-}" ] && backend_host="$env_host"
+    case "${env_port:-}" in
+      ''|*[!0-9]*) ;;
+      *) backend_port="$env_port" ;;
+    esac
+  fi
+  python3 "$MIROLI_SCRIPTS_DIR/check-port.py" "$backend_host" "$backend_port"
+}
+
 port_3000_state() {
-  python3 "$MIROLI_SCRIPTS_DIR/check-port.py" 3000
+  backend_port_state
 }
 
 # ------------------------------------------------------------ pilot identity
@@ -169,13 +190,78 @@ pilot_backend_entry() {
 }
 
 pilot_process_matches() {
-  # $1 = pid; echoes "match" when every criterion holds exactly.
+  # $1 = pid; echoes "match"/"no" on a successful check, "error" on a
+  # diagnostic failure (exit codes: 0 match, 1 no, 3 diagnostic error).
   pid="$1"
   entry="$(pilot_backend_entry)"
-  [ -n "$entry" ] || return 1
+  [ -n "$entry" ] || { echo "error"; return 3; }
   owner_uid="$(stat -c %u "$MIROLI_PILOT_DIR" 2>/dev/null || echo "")"
-  [ -n "$owner_uid" ] || return 1
-  python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" backend "$pid" "$entry" "$MIROLI_PILOT_DIR" "$owner_uid" 2>/dev/null || true
+  [ -n "$owner_uid" ] || { echo "error"; return 3; }
+  set +e
+  out="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" backend "$pid" "$entry" "$MIROLI_PILOT_DIR" "$owner_uid" 2>/dev/null)"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    echo "error"
+    return 3
+  fi
+  case "$out" in
+    match|no) echo "$out"; [ "$out" = "match" ] ;;
+    *) echo "error"; return 3 ;;
+  esac
+}
+
+# chromium_scan_raw <profile> <uid>: echoes validated "<kind> <pid>"
+# lines. Returns 3 on any diagnostic failure (tool unavailable,
+# nonzero exit, malformed output) — never silently "no processes".
+chromium_scan_raw() {
+  set +e
+  out="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" chromium-scan "$1" "$2" 2>/dev/null)"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || return 3
+  # Validate token pairs: kind in {main,child}, pid numeric.
+  scan_rest="$out"
+  while [ -n "$scan_rest" ]; do
+    kind="${scan_rest%% *}"
+    rest="${scan_rest#* }"
+    [ "$rest" != "$scan_rest" ] || return 3
+    pid="${rest%% *}"
+    case "$kind" in
+      main|child) ;;
+      *) return 3 ;;
+    esac
+    case "$pid" in
+      ''|*[!0-9]*) return 3 ;;
+    esac
+    if [ "$rest" = "$pid" ]; then
+      scan_rest=""
+    else
+      scan_rest="${rest#* }"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+# chromium_scan_contains <scanOutput> <kind> <pid>: exact pair match
+# (main 123 must not match main 1234).
+chromium_scan_contains() {
+  scan_rest="$1"
+  want_kind="$2"
+  want_pid="$3"
+  while [ -n "$scan_rest" ]; do
+    kind="${scan_rest%% *}"
+    rest="${scan_rest#* }"
+    pid="${rest%% *}"
+    if [ "$kind" = "$want_kind" ] && [ "$pid" = "$want_pid" ]; then
+      return 0
+    fi
+    if [ "$rest" = "$pid" ]; then
+      break
+    fi
+    scan_rest="${rest#* }"
+  done
+  return 1
 }
 
 pid_running() {
@@ -189,16 +275,24 @@ pid_running() {
 }
 
 find_pilot_backend() {
-  # Echoes the single matching pid. Returns: 0 unique match, 1 none,
-  # 2 ambiguous (caller must signal nothing and abort).
+  # Echoes the single matching pid. Returns: 0 unique match, 1 a
+  # CONFIRMED none (scan succeeded, zero pids), 2 ambiguous, 3
+  # diagnostic error (caller must signal nothing and abort).
   entry="$(pilot_backend_entry)"
-  [ -n "$entry" ] || return 1
+  [ -n "$entry" ] || return 3
   owner_uid="$(stat -c %u "$MIROLI_PILOT_DIR" 2>/dev/null || echo "")"
-  [ -n "$owner_uid" ] || return 1
-  pids="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" backend-scan "$entry" "$MIROLI_PILOT_DIR" "$owner_uid" 2>/dev/null || echo "")"
+  [ -n "$owner_uid" ] || return 3
+  set +e
+  pids="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" backend-scan "$entry" "$MIROLI_PILOT_DIR" "$owner_uid" 2>/dev/null)"
+  rc=$?
+  set -e
+  [ "$rc" -eq 0 ] || return 3
   count=0
   found=""
   for pid in $pids; do
+    case "$pid" in
+      ''|*[!0-9]*) return 3 ;;
+    esac
     found="$pid"
     count=$((count + 1))
   done
@@ -220,8 +314,15 @@ stop_pilot_chromium() {
   # caller must abort without starting the permanent Display (R2-F5).
   profile="$(readlink -f "$MIROLI_PILOT_DIR/chromium" 2>/dev/null || echo "$MIROLI_PILOT_DIR/chromium")"
   owner_uid="$(stat -c %u "$MIROLI_PILOT_DIR" 2>/dev/null || echo "")"
-  [ -n "$owner_uid" ] || return 1
-  scan="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" chromium-scan "$profile" "$owner_uid" 2>/dev/null || true)"
+  [ -n "$owner_uid" ] || return 3
+  set +e
+  scan="$(chromium_scan_raw "$profile" "$owner_uid")"
+  scan_rc=$?
+  set -e
+  if [ "$scan_rc" -ne 0 ]; then
+    echo "error: Chromium diagnostic scan failed; refusing to treat it as 'no processes'" >&2
+    return 3
+  fi
   mains=""
   main_count=0
   all_pids=""
@@ -252,12 +353,19 @@ stop_pilot_chromium() {
     return 1
   fi
   for pid in $mains; do
-    # Re-verify immediately before signalling.
-    rescanned="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" chromium-scan "$profile" "$owner_uid" 2>/dev/null || true)"
-    case " $rescanned " in
-      *"main $pid"*) ;;
-      *) echo "error: pilot Chromium $pid no longer matches; not signalling" >&2; return 1 ;;
-    esac
+    # Re-verify the exact kind/pid pair immediately before signalling.
+    set +e
+    rescanned="$(chromium_scan_raw "$profile" "$owner_uid")"
+    rescan_rc=$?
+    set -e
+    if [ "$rescan_rc" -ne 0 ]; then
+      echo "error: Chromium re-verification scan failed; not signalling" >&2
+      return 3
+    fi
+    if ! chromium_scan_contains "$rescanned" main "$pid"; then
+      echo "error: pilot Chromium $pid no longer matches exactly; not signalling" >&2
+      return 1
+    fi
     log "stopping pilot Chromium main pid $pid (exact profile, owner verified)"
     run kill -TERM "$pid"
   done
@@ -277,7 +385,14 @@ stop_pilot_chromium() {
     attempt=$((attempt + 1))
     sleep 0.2 2>/dev/null || sleep 1
   done
-  rescan="$(python3 "$MIROLI_SCRIPTS_DIR/proc-check.py" chromium-scan "$profile" "$owner_uid" 2>/dev/null || true)"
+  set +e
+  rescan="$(chromium_scan_raw "$profile" "$owner_uid")"
+  rescan_rc=$?
+  set -e
+  if [ "$rescan_rc" -ne 0 ]; then
+    echo "error: final Chromium scan failed; cannot confirm the pilot tree is gone" >&2
+    return 3
+  fi
   if [ -n "$rescan" ]; then
     echo "error: pilot Chromium processes still alive after main stop: $rescan" >&2
     return 1

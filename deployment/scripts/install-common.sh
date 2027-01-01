@@ -137,20 +137,39 @@ switch_to_release() {
   # Records the previously current sha for an explicit rollback, checks
   # data compatibility against the target BEFORE switching (F11), then
   # atomically repoints <core>/current. Does not restart anything.
+  # switch_to_release <sha> [bundleDir] [dataDirOverride]
   sha="$1"
+  bundle_dir="${2:-}"
+  compat_data_dir="${3:-$MIROLI_DATA_DIR_SYSTEM}"
   target_dir="$MIROLI_RELEASES_DIR/$sha"
+  if [ -d "$target_dir" ]; then
+    compat_cli="$target_dir/apps/server/dist/deployment/deployCli.js"
+    compat_release="$target_dir"
+  elif [ -n "$bundle_dir" ]; then
+    compat_cli="$bundle_dir/apps/server/dist/deployment/deployCli.js"
+    compat_release="$bundle_dir"
+  else
+    compat_cli=""
+    compat_release="$target_dir"
+  fi
   if ! is_dry_run; then
     [ -d "$target_dir" ] || die "release not found: $target_dir"
-    "$NODE_BIN" "$target_dir/apps/server/dist/deployment/deployCli.js" \
-      check-data-compat "$MIROLI_DATA_DIR_SYSTEM" "$target_dir" >/dev/null \
+    "$NODE_BIN" "$compat_cli" \
+      check-data-compat "$compat_data_dir" "$compat_release" >/dev/null \
       || die "data compatibility with release $sha is unconfirmed; refusing to switch (current unchanged)"
   else
-    # Dry-run: the release was never staged, so there is nothing to
-    # check against — log the intent and change nothing.
-    log "DRY-RUN: would check data compatibility against release $sha and switch current to it"
+    # Dry-run compatibility is REAL and read-only (R3-F4): the target
+    # is the staged release when present, else the verified bundle;
+    # the data examined is the caller's (pilot data for migration,
+    # permanent data otherwise). Nothing is mutated either way.
+    [ -n "$compat_cli" ] || die "dry-run: no CLI available to check compatibility for release $sha"
+    "$NODE_BIN" "$compat_cli" \
+      check-data-compat "$compat_data_dir" "$compat_release" >/dev/null \
+      || die "dry-run: data compatibility with release $sha is unconfirmed; a real switch would refuse here (nothing changed)"
+    log "DRY-RUN: data compatibility with release $sha confirmed read-only; would switch current to it"
   fi
   if [ -L "$MIROLI_CORE_ROOT/current" ]; then
-    previous="$("$NODE_BIN" "$target_dir/apps/server/dist/deployment/deployCli.js" current-sha "$MIROLI_CORE_ROOT" 2>/dev/null || basename "$(readlink "$MIROLI_CORE_ROOT/current")")"
+    previous="$("$NODE_BIN" "$compat_cli" current-sha "$MIROLI_CORE_ROOT" 2>/dev/null || basename "$(readlink "$MIROLI_CORE_ROOT/current")")"
     if ! is_dry_run; then
       printf '%s\n' "$previous" > "$MIROLI_CORE_ROOT/.previous-release"
     fi
@@ -184,23 +203,57 @@ restart_backend_safely() {
 }
 
 confirm_running_release() {
-  # confirm_running_release <expectedSha>: when systemd reports a real
-  # MainPID, the process must provably run that release (R2-F2/F3).
-  # Returns 0 when confirmed or when no PID is observable (unit
-  # managers/stubs), 1 on a proven mismatch.
+  # confirm_running_release <expectedSha> (R3-F1): success ONLY when
+  # the service is active, systemd reports a valid MainPID, and that
+  # process provably runs the expected release (service UID, node
+  # executable, cwd, exact entrypoint, SHA — proc-check.py). Unknown
+  # is failure, never success. Transitional systemd states
+  # (activating/auto-restart) get a bounded wait; every other outcome
+  # fails fast with the reason.
   expected="$1"
-  main_pid="$(systemctl show -p MainPID --value miroli-core.service 2>/dev/null || echo 0)"
-  case "$main_pid" in
-    ''|*[!0-9]*|0) return 0 ;;
-  esac
-  [ -d "/proc/$main_pid" ] || return 0
+  if [ -z "$expected" ]; then
+    echo "error: no expected release SHA to confirm" >&2
+    return 1
+  fi
   expected_uid="$(stat -c %u "$MIROLI_DATA_DIR_SYSTEM" 2>/dev/null || echo "")"
-  [ -n "$expected_uid" ] || return 0
-  result="$(verify_main_process "$main_pid" "$expected_uid" 2>/dev/null || true)"
-  case "$result" in
-    "ok $expected") return 0 ;;
-    *) echo "error: running process $main_pid does not provably run release $expected ($result)" >&2; return 1 ;;
-  esac
+  if [ -z "$expected_uid" ]; then
+    echo "error: cannot determine expected service UID from $MIROLI_DATA_DIR_SYSTEM" >&2
+    return 1
+  fi
+  attempt=0
+  while [ "$attempt" -lt 10 ]; do
+    active_state="$(systemctl show -p ActiveState --value miroli-core.service 2>/dev/null || echo "")"
+    main_pid="$(systemctl show -p MainPID --value miroli-core.service 2>/dev/null || echo "")"
+    case "$main_pid" in
+      ''|*[!0-9]*|0)
+        case "$active_state" in
+          activating*|auto-restart*) ;;
+          *) echo "error: no valid MainPID reported by systemd (state=$active_state pid='$main_pid')" >&2; return 1 ;;
+        esac
+        ;;
+      *)
+        if [ ! -d "/proc/$main_pid" ]; then
+          case "$active_state" in
+            activating*|auto-restart*) ;;
+            *) echo "error: MainPID $main_pid does not exist" >&2; return 1 ;;
+          esac
+        elif [ "$active_state" = "active" ]; then
+          result="$(verify_main_process "$main_pid" "$expected_uid" 2>/dev/null || true)"
+          if [ "$result" = "ok $expected" ]; then
+            return 0
+          fi
+          case "$active_state" in
+            activating*|auto-restart*) ;;
+            *) echo "error: running process $main_pid does not provably run release $expected ($result)" >&2; return 1 ;;
+          esac
+        fi
+        ;;
+    esac
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+  echo "error: service did not reach a confirmed running state for release $expected within bounded wait" >&2
+  return 1
 }
 
 attempt_code_rollback() {

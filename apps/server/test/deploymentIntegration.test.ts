@@ -85,21 +85,36 @@ function makeStubBin(stateDir: string): string {
       // Only mutating verbs are logged: read-only queries (is-active,
       // show) happen even in dry-run and must not count as changes.
       `case " $* " in *" daemon-reload "*|*" restart "*|*" start "*|*" enable "*|*" reset-failed "*) ${log("systemctl")} ;; esac`,
-      // Controllable restart failures for R2-F3 scenarios.
+      // Restart really (re)starts the fake backend through `current`
+      // (R3-F1 adapters must not fake confirmation): a genuine Node
+      // process with cwd=core/current and entrypoint via current.
       `case " $* " in *" restart "*miroli-core.service*)`,
       `  if [ -f "$FAKE_STATE_DIR/fail-restart-core-once" ]; then rm -f "$FAKE_STATE_DIR/fail-restart-core-once"; exit 1; fi`,
-      `  if [ -f "$FAKE_STATE_DIR/fail-restart-core-always" ]; then exit 1; fi;;`,
+      `  if [ -f "$FAKE_STATE_DIR/fail-restart-core-always" ]; then exit 1; fi`,
+      `  if [ -f "$FAKE_STATE_DIR/no-spawn-on-restart" ]; then exit 0; fi`,
+      `  oldpid=$(cat "$FAKE_STATE_DIR/main-pid" 2>/dev/null || echo "")`,
+      `  case "$oldpid" in ''|*[!0-9]*|0) ;; *) kill "$oldpid" 2>/dev/null || true; i=0; while kill -0 "$oldpid" 2>/dev/null && [ "$i" -lt 30 ]; do sleep 0.1; i=$((i+1)); done; kill -9 "$oldpid" 2>/dev/null || true;; esac`,
+      `  ( cd "$MIROLI_CORE_ROOT/current" || exit 1`,
+      `    PORT=3000 HOST=127.0.0.1 MIROLI_DATA_DIR="$MIROLI_DATA_DIR" nohup "$MIROLI_NODE_BIN" "$MIROLI_CORE_ROOT/current/apps/server/dist/index.js" >"$FAKE_STATE_DIR/backend.log" 2>&1 &`,
+      `    echo $! > "$FAKE_STATE_DIR/main-pid" )`,
+      `  exit 0;;`,
       `esac`,
       `case " $* " in *" restart "*miroli-mdns.service*)`,
       `  if [ -f "$FAKE_STATE_DIR/fail-restart-mdns" ]; then exit 1; fi;;`,
       `esac`,
+      `pid_alive() { p=$(cat "$FAKE_STATE_DIR/main-pid" 2>/dev/null || echo ""); case "$p" in ''|*[!0-9]*|0) return 1;; esac; kill -0 "$p" 2>/dev/null; }`,
       `case " $* " in *" is-active "*)`,
+      `  count=0; [ -f "$FAKE_STATE_DIR/is-active-count" ] && count=$(cat "$FAKE_STATE_DIR/is-active-count"); count=$((count+1)); echo "$count" > "$FAKE_STATE_DIR/is-active-count"`,
       `  case " $* " in *"--user"*) exit 1;; esac`,
-      `  case " $* " in *miroli-core.service*) [ -f "$FAKE_STATE_DIR/permanent-active" ] && { echo active; exit 0; }; exit 1;; esac`,
+      `  case " $* " in *miroli-core.service*)`,
+      `    if [ -f "$FAKE_STATE_DIR/state-changed-active" ] && [ "$count" -ge 2 ]; then echo active; exit 0; fi`,
+      `    if pid_alive; then echo active; exit 0; fi`,
+      `    if [ -f "$FAKE_STATE_DIR/permanent-active" ]; then echo active; exit 0; fi; exit 1;; esac`,
       `  exit 1;;`,
       `esac`,
       `case " $* " in *" show "*)`,
-      `  if [ -f "$FAKE_STATE_DIR/main-pid" ]; then cat "$FAKE_STATE_DIR/main-pid"; else echo 0; fi;;`,
+      `  case " $* " in *MainPID*) if [ -f "$FAKE_STATE_DIR/main-pid" ]; then cat "$FAKE_STATE_DIR/main-pid"; else echo 0; fi;;`,
+      `  *) if pid_alive || [ -f "$FAKE_STATE_DIR/permanent-active" ]; then echo active; else echo inactive; fi;; esac;;`,
       `esac`,
       `exit 0`,
     ].join("\n"),
@@ -314,6 +329,16 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
       } catch {
         // already gone
       }
+    }
+    // Real backend processes spawned by the systemctl stub.
+    try {
+      const pidFile = join(h.stateDir, "main-pid");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      }
+    } catch {
+      // already gone
     }
     // Restore permissions so cleanup works even after the copy-error case.
     spawnSync("chmod", ["-R", "u+rwx", h.root]);
@@ -795,10 +820,31 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     mkdirSync(join(pilotDir, "data/access"), { recursive: true });
     writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
     writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    // Free the port from any stub-spawned backend of earlier tests.
+    try {
+      const pidFile = join(h.stateDir, "main-pid");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+        rmSync(pidFile, { force: true });
+      }
+    } catch {
+      // already gone
+    }
     const squatter = createServer((socket) => {
       socket.on("data", () => undefined);
     });
-    await new Promise<void>((resolve) => squatter.listen(3000, "127.0.0.1", resolve));
+    for (let attempt = 0; attempt < 20; attempt++) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          squatter.once("error", reject);
+          squatter.listen(3000, "127.0.0.1", resolve);
+        });
+        break;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
     try {
       const env = envFor({
         MIROLI_CORE_ROOT: join(h.root, "core-squat"),
@@ -864,7 +910,207 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     expect(readFileSync(target, "utf8")).toContain("echo foreign");
   });
 
-  it("21. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
+  it("21. confirm_running_release rejects unknown/non-numeric/absent/wrong processes (R3-F1)", async () => {
+    const confirm = (sha: string) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${SCRIPTS}"; . "${SCRIPTS}/install-common.sh"; confirm_running_release "${sha}"`,
+        ],
+        { env: envFor(), encoding: "utf8", timeout: 60_000 },
+      );
+    const pidFile = join(h.stateDir, "main-pid");
+    const expectFail = (content: string | null, note: string) => {
+      if (content === null) rmSync(pidFile, { force: true });
+      else writeFileSync(pidFile, content);
+      const r = confirm(SHA_A);
+      expect(r.status, note).not.toBe(0);
+    };
+    expectFail("0", "MainPID=0");
+    expectFail("", "empty MainPID");
+    expectFail("invalid", "non-numeric MainPID");
+    expectFail("99999999", "absent PID");
+
+    // Healthy stub-HTTP + a foreign process: upgrade must NOT report success.
+    const foreign = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      cwd: h.coreRoot,
+      stdio: "ignore",
+    });
+    children.push(foreign);
+    writeFileSync(join(h.stateDir, "no-spawn-on-restart"), "");
+    writeFileSync(pidFile, String(foreign.pid));
+    const upgraded = runScript("upgrade.sh", [h.bundleB], envFor());
+    expect(upgraded.status).not.toBe(0);
+    expect(upgraded.stderr + upgraded.stdout).toContain("recovery needed");
+    expect(currentTarget(h.coreRoot)).toBe(`releases/${SHA_A}`);
+    rmSync(join(h.stateDir, "no-spawn-on-restart"), { force: true });
+    foreign.kill("SIGKILL");
+    rmSync(pidFile, { force: true });
+  }, 180_000);
+
+  it("22. process scan diagnostic errors are never read as 'no processes' (R3-F3)", async () => {
+    const pilotDir = join(h.root, "pilot-diag");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const entryDir = join(pilotDir, "app/apps/server/dist");
+    mkdirSync(entryDir, { recursive: true });
+    writeFileSync(join(entryDir, "index.js"), "setInterval(() => {}, 1000);\n");
+
+    const runFind = (scriptsDir: string) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${scriptsDir}"; export MIROLI_PILOT_DIR="${pilotDir}"; . "${SCRIPTS}/lib.sh"; find_pilot_backend || echo rc=$?`,
+        ],
+        { encoding: "utf8" },
+      );
+    // Confirmed absence with the real checker: rc=1.
+    expect(runFind(SCRIPTS).stdout).toContain("rc=1");
+    // Missing checker: rc=3 (diagnostic error), not rc=1.
+    const emptyDir = join(h.root, "no-scripts");
+    mkdirSync(emptyDir, { recursive: true });
+    expect(runFind(emptyDir).stdout).toContain("rc=3");
+    // Checker exiting nonzero: rc=3.
+    const exitDir = join(h.root, "bad-scripts-exit");
+    mkdirSync(exitDir, { recursive: true });
+    writeFileSync(join(exitDir, "proc-check.py"), "import sys; sys.exit(3)\n");
+    expect(runFind(exitDir).stdout).toContain("rc=3");
+    // Checker printing garbage: rc=3 (validation), not a pid list.
+    const garbageDir = join(h.root, "bad-scripts-garbage");
+    mkdirSync(garbageDir, { recursive: true });
+    writeFileSync(join(garbageDir, "proc-check.py"), "print('garbage')\n");
+    expect(runFind(garbageDir).stdout).toContain("rc=3");
+
+    // Exact kind/pid pairing: main 123 must not match main 1234.
+    const contains = (scan: string, pid: number) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `. "${SCRIPTS}/lib.sh"; chromium_scan_contains "$1" main "$2"`,
+          "bash",
+          scan,
+          String(pid),
+        ],
+        { encoding: "utf8" },
+      ).status;
+    expect(contains("main 1234 child 99", 123)).not.toBe(0);
+    expect(contains("main 1234 child 99", 1234)).toBe(0);
+    expect(contains("child 123 main 1234", 123)).not.toBe(0);
+  });
+
+  it("23. dry-run compatibility is really checked (upgrade/rollback/migration) (R3-F4)", () => {
+    const dataFile = join(h.dataDir, "miroli.json");
+    const original = readFileSync(dataFile, "utf8");
+    const roots = [join(h.coreRoot, "releases"), join(h.coreRoot, "current"), h.dataDir];
+    try {
+      // Compatible upgrade dry-run (schema 1).
+      const before = snapshotTree(roots);
+      const okDry = runScript("upgrade.sh", [h.bundleB, "--dry-run"], envFor());
+      expect(okDry.status, okDry.stderr || okDry.stdout).toBe(0);
+      expect(snapshotTree(roots)).toBe(before);
+
+      // Incompatible upgrade dry-run (schema 99): refused, unchanged.
+      writeFileSync(dataFile, '{"schemaVersion":99}');
+      const beforeBad = snapshotTree(roots);
+      const badDry = runScript("upgrade.sh", [h.bundleB, "--dry-run"], envFor());
+      expect(badDry.status).not.toBe(0);
+      expect(badDry.stderr + badDry.stdout).toContain("compatibility");
+      expect(snapshotTree(roots)).toBe(beforeBad);
+
+      // Incompatible rollback dry-run to B.
+      const badRollback = runScript("rollback.sh", [SHA_B, "--dry-run"], envFor());
+      expect(badRollback.status).not.toBe(0);
+      expect(snapshotTree(roots)).toBe(beforeBad);
+
+      // Unconfirmed (no schemaVersion at all).
+      writeFileSync(dataFile, '{"revision":1}');
+      const unconfirmed = runScript("upgrade.sh", [h.bundleB, "--dry-run"], envFor());
+      expect(unconfirmed.status).not.toBe(0);
+    } finally {
+      writeFileSync(dataFile, original);
+    }
+
+    // Incompatible migration dry-run checks the PILOT data.
+    const pilotDir = join(h.root, "pilot-badcompat");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":99}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const migEnv = envFor({
+      MIROLI_CORE_ROOT: join(h.root, "core-badcompat"),
+      MIROLI_DATA_DIR: join(h.root, "data-badcompat"),
+      MIROLI_PILOT_DIR: pilotDir,
+      MIROLI_ENV_FILE: join(h.root, "etc-badcompat", "core.env"),
+      MIROLI_SYSTEMD_DIR: join(h.root, "systemd-badcompat"),
+      MIROLI_BACKUP_DIR: join(h.root, "backups-badcompat"),
+    });
+    const migRoots = [
+      join(h.root, "core-badcompat"),
+      join(h.root, "data-badcompat"),
+      join(h.root, "backups-badcompat"),
+    ];
+    const migBefore = snapshotTree(migRoots);
+    const migDry = runScript("migrate-pilot.sh", [h.bundleA, "--dry-run"], migEnv);
+    expect(migDry.status).not.toBe(0);
+    expect(migDry.stderr + migDry.stdout).toContain("compatibility");
+    expect(snapshotTree(migRoots)).toBe(migBefore);
+  });
+
+  it("24. lock revalidation, signal termination and release (R3-F6)", async () => {
+    // State changes between the pre-lock check and the under-lock
+    // recheck: the stub's is-active flips to active on the 2nd call.
+    rmSync(join(h.stateDir, "is-active-count"), { force: true });
+    writeFileSync(join(h.stateDir, "state-changed-active"), "");
+    const pilotDir = join(h.root, "pilot-recheck");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    try {
+      const env = envFor({
+        MIROLI_CORE_ROOT: join(h.root, "core-recheck"),
+        MIROLI_DATA_DIR: join(h.root, "data-recheck"),
+        MIROLI_PILOT_DIR: pilotDir,
+        MIROLI_ENV_FILE: join(h.root, "etc-recheck", "core.env"),
+        MIROLI_SYSTEMD_DIR: join(h.root, "systemd-recheck"),
+        MIROLI_BACKUP_DIR: join(h.root, "backups-recheck"),
+      });
+      const result = runScript("migrate-pilot.sh", [h.bundleA], env);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr + result.stdout).toContain("already active");
+      expect(existsSync(join(h.root, "core-recheck/current"))).toBe(false);
+    } finally {
+      rmSync(join(h.stateDir, "state-changed-active"), { force: true });
+      rmSync(join(h.stateDir, "is-active-count"), { force: true });
+    }
+
+    // SIGTERM during a locked operation: exit 143, lock released,
+    // no subsequent mutation (marker after the sleep is never created).
+    const lockCore = join(h.root, "core-signal");
+    const marker = join(h.root, "signal-marker");
+    const child = spawn(
+      "bash",
+      [
+        "-c",
+        `export MIROLI_SCRIPTS_DIR="${SCRIPTS}" MIROLI_CORE_ROOT="${lockCore}"; . "${SCRIPTS}/lib.sh"; acquire_install_lock; sleep 10; touch "${marker}"`,
+      ],
+      { env: envFor({ MIROLI_CORE_ROOT: lockCore }), stdio: "ignore" },
+    );
+    children.push(child);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(existsSync(join(lockCore, ".install.lock.d"))).toBe(true);
+    child.kill("SIGTERM");
+    const exitCode = await new Promise<number | null>((resolve) =>
+      child.on("exit", (code) => resolve(code)),
+    );
+    expect(exitCode).toBe(143);
+    expect(existsSync(join(lockCore, ".install.lock.d"))).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+  }, 180_000);
+
+  it("25. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
     const child = spawn(process.execPath, [DIST_PUBLISHER], {
       env: {
         ...process.env,

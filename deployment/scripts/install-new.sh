@@ -33,7 +33,7 @@ fi
 stage_release "$BUNDLE_DIR"
 install_env_file
 install_system_units
-switch_to_release "$STAGED_SHA"
+switch_to_release "$STAGED_SHA" "$BUNDLE_DIR"
 
 # Deliberately NOT enabled here: enablement is a separate step after
 # first init and a successful verify (verify.sh).

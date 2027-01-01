@@ -51,11 +51,20 @@ if [ -n "$BUNDLE_DIR" ]; then
     data_bytes="$(release_size_bytes "$MIROLI_DATA_DIR_SYSTEM")"
   fi
   inode_estimate="$(file_count_inodes "$BUNDLE_DIR" "$MIROLI_PILOT_DIR/data")"
+  # Each component counted once: primary = staging + OS reserve;
+  # backup, permanent data copy, Chromium profile and npm cache are
+  # per-destination extras grouped by filesystem inside the CLI (R3-F5).
+  display_user="${SUDO_USER:-$(id -un 2>/dev/null || echo "")}"
+  display_home="$(getent passwd "$display_user" 2>/dev/null | cut -d: -f6 || true)"
+  [ -n "${display_home:-}" ] || display_home="$HOME"
   MIROLI_DEPLOY_CLI="$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
     node "$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
-    estimate-space "$space_path" "$bundle_bytes" "$data_bytes" 0 "$inode_estimate" \
+    estimate-space "$space_path" "$bundle_bytes" 0 0 "$inode_estimate" \
+    --chromium-bytes 0 --cache-bytes 0 \
     --extra "$(nearest_existing_dir "$MIROLI_BACKUP_DIR"):$data_bytes" \
-    --extra "$(nearest_existing_dir "$MIROLI_DATA_DIR_SYSTEM"):$data_bytes"
+    --extra "$(nearest_existing_dir "$MIROLI_DATA_DIR_SYSTEM"):$data_bytes" \
+    --extra "$(nearest_existing_dir "$display_home/.local/share/miroli"):143654912" \
+    --extra "$(nearest_existing_dir "$MIROLI_NPM_CACHE_DIR"):67108864"
   echo "preflight ok"
 else
   echo "preflight ok (no bundle given)"
