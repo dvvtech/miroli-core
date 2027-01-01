@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { collectRelease } from "../src/deployment/packageRelease.js";
@@ -1139,7 +1139,226 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     expect(existsSync(marker)).toBe(false);
   }, 180_000);
 
-  it("25. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
+  it("25. check-port node:net semantics: listeners block, TIME_WAIT does not (R4-F2)", async () => {
+    const checkPort = (host: string, port: number) =>
+      spawnSync(process.execPath, [join(SCRIPTS, "check-port.mjs"), host, String(port)], {
+        encoding: "utf8",
+      });
+    const expectState = (host: string, port: number, state: string, code: number) => {
+      const r = checkPort(host, port);
+      expect(r.stdout.trim(), `${host}:${port}`).toBe(state);
+      expect(r.status).toBe(code);
+    };
+    const listen = async (host: string, port: number) => {
+      const server = createServer((socket) => socket.on("data", () => undefined));
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(port, host, resolve);
+      });
+      return server;
+    };
+
+    expectState("0.0.0.0", 3211, "free", 1);
+
+    let server = await listen("127.0.0.1", 3212);
+    expectState("0.0.0.0", 3212, "listening", 0);
+    server.close();
+
+    server = await listen("127.0.0.2", 3213);
+    expectState("0.0.0.0", 3213, "listening", 0);
+    expectState("127.0.0.1", 3213, "free", 1);
+    server.close();
+
+    server = await listen("0.0.0.0", 3214);
+    expectState("0.0.0.0", 3214, "listening", 0);
+    server.close();
+
+    const lan = Object.values(networkInterfaces())
+      .flatMap((entries) => entries ?? [])
+      .find((entry) => entry.family === "IPv4" && !entry.internal)?.address;
+    if (lan !== undefined) {
+      server = await listen(lan, 3215);
+      expectState(lan, 3215, "listening", 0);
+      expectState("0.0.0.0", 3215, "listening", 0);
+      server.close();
+    }
+
+    try {
+      server = await listen("::1", 3216);
+      expectState("::1", 3216, "listening", 0);
+      server.close();
+    } catch {
+      // No IPv6 loopback on this host: subcase skipped by environment.
+    }
+
+    // TIME_WAIT: server accepts, destroys the connection, closes the
+    // listener. Node can listen again immediately (SO_REUSEADDR), so
+    // the check must agree with a real Node listen (R4-F2 core case).
+    const timewaitServer = createServer((socket) => {
+      socket.on("data", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => timewaitServer.listen(3217, "0.0.0.0", resolve));
+    const { connect } = await import("node:net");
+    const client = connect(3217, "127.0.0.1");
+    await new Promise<void>((resolve) => client.once("connect", resolve));
+    client.write("x");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    client.destroy();
+    await new Promise<void>((resolve) => timewaitServer.close(() => resolve()));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expectState("0.0.0.0", 3217, "free", 1);
+    const relistened = await listen("0.0.0.0", 3217);
+    relistened.close();
+
+    // Unresolvable host is unknown, never free.
+    const unknown = checkPort("nonexistent-host.invalid", 3218);
+    expect(unknown.stdout.trim()).toBe("unknown");
+    expect(unknown.status).toBe(2);
+  }, 120_000);
+
+  it("26. chromium scan handles real multiline output and pre-diagnosis (R4-F1)", async () => {
+    killStubBackend();
+    const pilotDir = join(h.root, "pilot-chromium");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const profile = join(pilotDir, "chromium");
+    mkdirSync(profile, { recursive: true });
+    const fakeBin = join(h.root, "fakebin");
+    mkdirSync(fakeBin, { recursive: true });
+    const chromiumExe = join(fakeBin, "chromium");
+    cpSync(process.execPath, chromiumExe);
+    chmodSync(chromiumExe, 0o755);
+    const mainScript = join(h.root, "fake-chromium-main.cjs");
+    writeFileSync(
+      mainScript,
+      [
+        "const { spawn } = require('child_process');",
+        "const token = process.argv[2];",
+        "const dir = token.split('=')[1];",
+        "const kids = [",
+        "  spawn(process.argv[0], ['-e', 'setInterval(() => {}, 1000)', '--type=renderer', token], { stdio: 'ignore' }),",
+        "  spawn(process.argv[0], ['-e', 'setInterval(() => {}, 1000)', '--type=zygote', '--user-data-dir', dir], { stdio: 'ignore' }),",
+        "];",
+        "process.on('SIGTERM', () => { for (const k of kids) { try { k.kill('SIGTERM'); } catch {} } setTimeout(() => process.exit(0), 300); });",
+        "setInterval(() => {}, 1000);",
+        "",
+      ].join("\n"),
+    );
+    const uid = process.getuid?.() ?? 0;
+    const bashLib = (call: string) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${SCRIPTS}"; export MIROLI_PILOT_DIR="${pilotDir}"; . "${SCRIPTS}/lib.sh"; ${call}`,
+        ],
+        { encoding: "utf8", timeout: 60_000 },
+      );
+
+    // Empty success: confirmed absence, rc 0, empty output.
+    const emptyScan = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"`);
+    expect(emptyScan.stdout).toContain("rc=0");
+
+    const main = spawn(chromiumExe, [mainScript, `--user-data-dir=${profile}`], {
+      cwd: pilotDir,
+      stdio: "ignore",
+    });
+    children.push(main);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+
+    // Real multiline python output (main + 2 children) parses cleanly.
+    const scan = bashLib(
+      `chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"; diagnose_pilot_chromium; echo "diag=$?"`,
+    );
+    expect(scan.stdout).toContain("rc=0");
+    expect(scan.stdout).toContain("diag=0");
+    const lines = scan.stdout.trim().split("\n");
+    const mainLines = lines.filter((l) => l.startsWith("main "));
+    const childLines = lines.filter((l) => l.startsWith("child "));
+    expect(mainLines).toEqual([`main ${main.pid}`]);
+    expect(childLines.length).toBeGreaterThanOrEqual(2);
+
+    // Exact-pair contains on the multiline form.
+    const contains = (scanText: string, pid: number) =>
+      spawnSync(
+        "bash",
+        [
+          "-c",
+          `export MIROLI_SCRIPTS_DIR="${SCRIPTS}"; . "${SCRIPTS}/lib.sh"; chromium_scan_contains "$1" main "$2"`,
+          "bash",
+          scanText,
+          String(pid),
+        ],
+        { encoding: "utf8" },
+      ).status;
+    expect(contains("main 1234\nchild 99\nchild 100", main.pid!)).toBe(0);
+    expect(contains("main 1234\nchild 99", 123)).not.toBe(0);
+
+    // Stop actually terminates the tree via the multiline scan.
+    const stopped = bashLib(`stop_pilot_chromium; echo "rc=$?"`);
+    expect(stopped.stdout).toContain("rc=0");
+    await expectExited(main);
+    const after = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"`);
+    expect(after.stdout.trim()).toBe("rc=0");
+
+    // Children-only state: diagnosis refuses (rc 1).
+    const orphan = spawn(
+      chromiumExe,
+      ["-e", "setInterval(() => {}, 1000)", "--type=renderer", `--user-data-dir=${profile}`],
+      { cwd: pilotDir, stdio: "ignore" },
+    );
+    children.push(orphan);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const diagChildren = bashLib(`diagnose_pilot_chromium`);
+    expect(diagChildren.status).toBe(1);
+    orphan.kill("SIGKILL");
+  }, 180_000);
+
+  it("27. ambiguous chromium mains abort migration before the backend is stopped (R4-F1)", async () => {
+    killStubBackend();
+    const pilotDir = join(h.root, "pilot-ambchrom");
+    mkdirSync(join(pilotDir, "data/access"), { recursive: true });
+    writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
+    writeFileSync(join(pilotDir, "data/access/access.json"), "{}");
+    const profile = join(pilotDir, "chromium");
+    mkdirSync(profile, { recursive: true });
+    const fakeBin = join(h.root, "fakebin2");
+    mkdirSync(fakeBin, { recursive: true });
+    const chromiumExe = join(fakeBin, "chromium");
+    cpSync(process.execPath, chromiumExe);
+    chmodSync(chromiumExe, 0o755);
+    const mainScript = join(h.root, "fake-chromium-main2.cjs");
+    writeFileSync(mainScript, "setInterval(() => {}, 1000);\n");
+    const mains = [1, 2].map(() =>
+      spawn(chromiumExe, [mainScript, `--user-data-dir=${profile}`], {
+        cwd: pilotDir,
+        stdio: "ignore",
+      }),
+    );
+    children.push(...mains);
+    const backend = launchFakePilot(pilotDir, false);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+
+    const env = envFor({
+      MIROLI_CORE_ROOT: join(h.root, "core-ambchrom"),
+      MIROLI_DATA_DIR: join(h.root, "data-ambchrom"),
+      MIROLI_PILOT_DIR: pilotDir,
+      MIROLI_ENV_FILE: join(h.root, "etc-ambchrom", "core.env"),
+      MIROLI_SYSTEMD_DIR: join(h.root, "systemd-ambchrom"),
+      MIROLI_BACKUP_DIR: join(h.root, "backups-ambchrom"),
+    });
+    const result = runScript("migrate-pilot.sh", [h.bundleA], env);
+    expect(result.status).not.toBe(0);
+    // Backend was NOT stopped: pre-diagnosis runs before any signal.
+    expect(backend.exitCode).toBeNull();
+    expect(existsSync(join(h.root, "core-ambchrom/current"))).toBe(false);
+    expect(readdirSync(join(h.root, "data-ambchrom"))).toEqual([]);
+    backend.kill("SIGKILL");
+    for (const m of mains) m.kill("SIGKILL");
+  }, 180_000);
+
+  it("28. mDNS publisher stays alive with no announcements and exits on SIGTERM", async () => {
     const child = spawn(process.execPath, [DIST_PUBLISHER], {
       env: {
         ...process.env,

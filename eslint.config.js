@@ -30,6 +30,16 @@ export default tseslint.config(
     },
   },
   {
+    // Standalone Node deployment scripts (deployment/scripts/*.mjs).
+    files: ["deployment/scripts/**/*.mjs"],
+    languageOptions: {
+      globals: {
+        console: "readonly",
+        process: "readonly",
+      },
+    },
+  },
+  {
     files: [
       "apps/display/src/**/*.{ts,vue}",
       "apps/display/test/**/*.ts",

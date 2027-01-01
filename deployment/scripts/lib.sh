@@ -170,7 +170,9 @@ backend_port_state() {
       *) backend_port="$env_port" ;;
     esac
   fi
-  python3 "$MIROLI_SCRIPTS_DIR/check-port.py" "$backend_host" "$backend_port"
+  # node:net semantics identical to the real Backend listen (R4-F2):
+  # SO_REUSEADDR on, reusePort off, no connect probes needed.
+  "$NODE_BIN" "$MIROLI_SCRIPTS_DIR/check-port.mjs" "$backend_host" "$backend_port"
 }
 
 port_3000_state() {
@@ -220,6 +222,15 @@ chromium_scan_raw() {
   rc=$?
   set -e
   [ "$rc" -eq 0 ] || return 3
+  # Contract normalization (R4-F1): proc-check.py emits one
+  # "<kind> <pid>" pair per LINE; shell tokenisation below works on a
+  # single space-separated line. Collapse all whitespace runs (incl.
+  # newlines) to single spaces and trim, preserving strict validation.
+  if [ -z "$(printf '%s' "$out" | tr -d ' \t\n\r')" ]; then
+    printf ''
+    return 0
+  fi
+  out="$(printf '%s' "$out" | tr '\n\t\r' '   ' | tr -s ' ' | sed 's/^ //; s/ $//')"
   # Validate token pairs: kind in {main,child}, pid numeric.
   scan_rest="$out"
   while [ -n "$scan_rest" ]; do
@@ -246,7 +257,9 @@ chromium_scan_raw() {
 # chromium_scan_contains <scanOutput> <kind> <pid>: exact pair match
 # (main 123 must not match main 1234).
 chromium_scan_contains() {
-  scan_rest="$1"
+  # Accepts the raw multiline scan output as well as the normalized
+  # single-line form; comparison is exact kind+pid (R4-F1).
+  scan_rest="$(printf '%s' "$1" | tr '\n\t\r' '   ' | tr -s ' ' | sed 's/^ //; s/ $//')"
   want_kind="$2"
   want_pid="$3"
   while [ -n "$scan_rest" ]; do
@@ -306,6 +319,46 @@ find_pilot_backend() {
     return 0
   fi
   return 1
+}
+
+# diagnose_pilot_chromium: read-only pre-diagnosis (R4-F1) run BEFORE
+# the pilot Backend is stopped. Returns 0 when the pilot Chromium
+# state is unambiguous (no processes, or exactly one main with any
+# children), 2 on multiple mains, 1 on children-without-main, 3 on
+# diagnostic error. Callers must not stop the Backend on nonzero.
+diagnose_pilot_chromium() {
+  profile="$(readlink -f "$MIROLI_PILOT_DIR/chromium" 2>/dev/null || echo "$MIROLI_PILOT_DIR/chromium")"
+  owner_uid="$(stat -c %u "$MIROLI_PILOT_DIR" 2>/dev/null || echo "")"
+  [ -n "$owner_uid" ] || return 3
+  set +e
+  scan="$(chromium_scan_raw "$profile" "$owner_uid")"
+  scan_rc=$?
+  set -e
+  [ "$scan_rc" -eq 0 ] || return 3
+  mains=0
+  children=0
+  scan_rest="$scan"
+  while [ -n "$scan_rest" ]; do
+    kind="${scan_rest%% *}"
+    rest="${scan_rest#* }"
+    pid="${rest%% *}"
+    if [ "$kind" = "main" ]; then
+      mains=$((mains + 1))
+    else
+      children=$((children + 1))
+    fi
+    if [ "$rest" = "$pid" ]; then
+      break
+    fi
+    scan_rest="${rest#* }"
+  done
+  if [ "$mains" -gt 1 ]; then
+    return 2
+  fi
+  if [ "$mains" -eq 0 ] && [ "$children" -gt 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 stop_pilot_chromium() {

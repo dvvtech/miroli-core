@@ -100,6 +100,15 @@ if [ "$find_rc" -eq 0 ]; then
   if [ "$recheck" != "match" ]; then
     die "pilot process $pilot_pid no longer matches the expected identity; not signalling"
   fi
+  # Pre-diagnose Chromium BEFORE stopping the Backend (R4-F1): an
+  # ambiguous/error state aborts with the Backend still untouched.
+  set +e
+  diagnose_pilot_chromium
+  diag_rc=$?
+  set -e
+  if [ "$diag_rc" -ne 0 ]; then
+    die "pilot Chromium pre-diagnosis failed (rc=$diag_rc); pilot Backend NOT stopped"
+  fi
   log "stopping pilot backend pid $pilot_pid (verified UID/exe/argv/cwd)"
   run kill -TERM "$pilot_pid"
   if ! is_dry_run; then
@@ -112,6 +121,13 @@ if [ "$find_rc" -eq 0 ]; then
   fi
 else
   log "no running pilot backend found"
+  set +e
+  diagnose_pilot_chromium
+  diag_rc=$?
+  set -e
+  if [ "$diag_rc" -ne 0 ]; then
+    die "pilot Chromium pre-diagnosis failed (rc=$diag_rc); refusing to proceed"
+  fi
 fi
 stop_pilot_chromium || die "pilot Chromium stop failed or was ambiguous; refusing to proceed (permanent Display must not run beside a pilot kiosk)"
 if ! is_dry_run; then
