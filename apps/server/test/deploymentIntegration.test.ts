@@ -1238,8 +1238,9 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
         "const exe = process.argv[3];",
         "const dir = token.split('=')[1];",
         "const kids = [",
-        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--type=renderer', token], { stdio: 'ignore' }),",
-        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--type=zygote', '--user-data-dir', dir], { stdio: 'ignore' }),",
+        // '--' stops node itself from eating --type as its own option.
+        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--', '--type=renderer', token], { stdio: 'ignore' }),",
+        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--', '--type=zygote', '--user-data-dir', dir], { stdio: 'ignore' }),",
         "];",
         "process.on('SIGTERM', () => { for (const k of kids) { try { k.kill('SIGTERM'); } catch {} } setTimeout(() => process.exit(0), 300); });",
         "setInterval(() => {}, 1000);",
@@ -1342,7 +1343,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     // Children-only state: diagnosis refuses (rc 1).
     const orphan = spawn(
       chromiumExe,
-      ["-e", "setInterval(() => {}, 1000)", "--type=renderer", `--user-data-dir=${profile}`],
+      ["-e", "setInterval(() => {}, 1000)", "--", "--type=renderer", `--user-data-dir=${profile}`],
       { cwd: pilotDir, stdio: "ignore" },
     );
     children.push(orphan);
