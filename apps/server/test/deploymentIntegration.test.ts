@@ -97,11 +97,6 @@ function makeStubBin(stateDir: string): string {
       `  ( cd "$MIROLI_CORE_ROOT/current" || exit 1`,
       `    PORT=3000 HOST=127.0.0.1 MIROLI_DATA_DIR="$MIROLI_DATA_DIR" nohup "$MIROLI_NODE_BIN" "$MIROLI_CORE_ROOT/current/apps/server/dist/index.js" >"$FAKE_STATE_DIR/backend.log" 2>&1 &`,
       `    echo $! > "$FAKE_STATE_DIR/main-pid" )`,
-      // A backend that dies instantly (e.g. port still held by the
-      // just-killed predecessor) is respawned once after a settle.
-      `  sleep 0.5`,
-      `  newpid=$(cat "$FAKE_STATE_DIR/main-pid" 2>/dev/null || echo "")`,
-      `  case "$newpid" in ''|*[!0-9]*) ;; *) kill -0 "$newpid" 2>/dev/null || { ( cd "$MIROLI_CORE_ROOT/current" || exit 1; PORT=3000 HOST=127.0.0.1 MIROLI_DATA_DIR="$MIROLI_DATA_DIR" nohup "$MIROLI_NODE_BIN" "$MIROLI_CORE_ROOT/current/apps/server/dist/index.js" >>"$FAKE_STATE_DIR/backend.log" 2>&1 & echo $! > "$FAKE_STATE_DIR/main-pid" ); sleep 0.5; };; esac`,
       `  exit 0;;`,
       `esac`,
       `case " $* " in *" restart "*miroli-mdns.service*)`,
@@ -322,7 +317,17 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     };
     mkdirSync(h.homeDir, { recursive: true });
     mkdirSync(h.dataDir, { recursive: true });
-    h.bundleA = collectBundle(REPO_ROOT, "bundle-a", SHA_A);
+    // Test bundles carry a deterministic fake entrypoint (a bare
+    // setInterval process): confirm_running_release (R3-F1) needs a
+    // genuine Node process with the exact release argv/cwd/UID, but
+    // binding real server sockets from the stub creates shutdown
+    // races. The full real-entry production bundle is exercised for
+    // npm ci/verify separately (test 14 + local smoke in R2).
+    const realBundleA = collectBundle(REPO_ROOT, "bundle-a-real", SHA_A);
+    const fakeSrc = join(root, "bundle-a-fake-src");
+    cpSync(realBundleA, fakeSrc, { recursive: true });
+    writeFileSync(join(fakeSrc, "apps/server/dist/index.js"), "setInterval(() => {}, 1000);\n");
+    h.bundleA = collectBundle(fakeSrc, "bundle-a", SHA_A);
     h.bundleB = makeBundleVariant(h.bundleA, "bundle-b", SHA_B, "release-b");
     h.bundleC = makeBundleVariant(h.bundleA, "bundle-c", SHA_C, "release-c");
   });
