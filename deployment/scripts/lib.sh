@@ -279,7 +279,9 @@ find_pilot_backend() {
   # CONFIRMED none (scan succeeded, zero pids), 2 ambiguous, 3
   # diagnostic error (caller must signal nothing and abort).
   entry="$(pilot_backend_entry)"
-  [ -n "$entry" ] || return 3
+  # No entry file at the pilot location means no pilot backend can be
+  # running from it: a confirmed absence (rc 1), not a diagnostic error.
+  [ -n "$entry" ] || return 1
   owner_uid="$(stat -c %u "$MIROLI_PILOT_DIR" 2>/dev/null || echo "")"
   [ -n "$owner_uid" ] || return 3
   set +e

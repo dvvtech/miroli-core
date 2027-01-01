@@ -97,6 +97,11 @@ function makeStubBin(stateDir: string): string {
       `  ( cd "$MIROLI_CORE_ROOT/current" || exit 1`,
       `    PORT=3000 HOST=127.0.0.1 MIROLI_DATA_DIR="$MIROLI_DATA_DIR" nohup "$MIROLI_NODE_BIN" "$MIROLI_CORE_ROOT/current/apps/server/dist/index.js" >"$FAKE_STATE_DIR/backend.log" 2>&1 &`,
       `    echo $! > "$FAKE_STATE_DIR/main-pid" )`,
+      // A backend that dies instantly (e.g. port still held by the
+      // just-killed predecessor) is respawned once after a settle.
+      `  sleep 0.5`,
+      `  newpid=$(cat "$FAKE_STATE_DIR/main-pid" 2>/dev/null || echo "")`,
+      `  case "$newpid" in ''|*[!0-9]*) ;; *) kill -0 "$newpid" 2>/dev/null || { ( cd "$MIROLI_CORE_ROOT/current" || exit 1; PORT=3000 HOST=127.0.0.1 MIROLI_DATA_DIR="$MIROLI_DATA_DIR" nohup "$MIROLI_NODE_BIN" "$MIROLI_CORE_ROOT/current/apps/server/dist/index.js" >>"$FAKE_STATE_DIR/backend.log" 2>&1 & echo $! > "$FAKE_STATE_DIR/main-pid" ); sleep 0.5; };; esac`,
       `  exit 0;;`,
       `esac`,
       `case " $* " in *" restart "*miroli-mdns.service*)`,

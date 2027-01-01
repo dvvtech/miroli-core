@@ -242,8 +242,11 @@ confirm_running_release() {
           if [ "$result" = "ok $expected" ]; then
             return 0
           fi
-          case "$active_state" in
-            activating*|auto-restart*) ;;
+          # A process that vanishes between the /proc check and the
+          # python read is a transitional restart race, not a verdict:
+          # retry within the bounded wait. Every other mismatch fails.
+          case "$result" in
+            *"process unavailable"*) ;;
             *) echo "error: running process $main_pid does not provably run release $expected ($result)" >&2; return 1 ;;
           esac
         fi
