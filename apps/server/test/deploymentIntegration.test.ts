@@ -1574,17 +1574,22 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
       "fail",
     ]);
 
-    // Real /proc CLI: a sleep binary copied to a file named
+    // Real /proc CLI: a Node binary copied to a file named
     // "chromium" is a chromium exe by basename, with this test
     // process's cgroup passed as the unit cgroup.
     // NB: the fake lives in the workspace, not under /tmp: on Linux CI
     // chmod on a /tmp copy raised EPERM and exec of the copy failed
-    // (the child died before its /proc entry could be read). Writing
-    // the bytes with an explicit mode avoids a chmod call entirely.
+    // (the child died before its /proc entry could be read). The copy
+    // source is the Node binary itself (copied with GNU cp, which
+    // keeps the executable mode): a copied coreutils `sleep`, invoked
+    // under the name "chromium", exited 1 immediately on the CI image
+    // (multicall-style behaviour), while Node ignores argv0 here and
+    // simply runs the -e program.
     const fakeDir = mkdtempSync(join(REPO_ROOT, ".fake-chromium-"));
     const fakeExe = join(fakeDir, "chromium");
-    writeFileSync(fakeExe, readFileSync("/usr/bin/sleep"), { mode: 0o755 });
-    const fake = spawn(fakeExe, ["60"], { stdio: "ignore" });
+    const copied = spawnSync("cp", [process.execPath, fakeExe], { encoding: "utf8" });
+    expect(copied.status, copied.stderr).toBe(0);
+    const fake = spawn(fakeExe, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     children.push(fake);
     let fakeError = "";
     fake.on("error", (error) => {
