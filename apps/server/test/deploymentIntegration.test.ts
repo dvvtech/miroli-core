@@ -1257,7 +1257,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
       );
 
     // Empty success: confirmed absence, rc 0, empty output.
-    const emptyScan = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"`);
+    const emptyScan = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo; echo "rc=$?"`);
     expect(emptyScan.stdout).toContain("rc=0");
 
     const main = spawn(chromiumExe, [mainScript, `--user-data-dir=${profile}`], {
@@ -1269,7 +1269,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
 
     // Real multiline python output (main + 2 children) parses cleanly.
     const scan = bashLib(
-      `chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"; diagnose_pilot_chromium; echo "diag=$?"`,
+      `chromium_scan_raw "${profile}" ${uid}; echo; echo "rc=$?"; diagnose_pilot_chromium; echo "diag=$?"`,
     );
     expect(scan.stdout).toContain("rc=0");
     expect(scan.stdout).toContain("diag=0");
