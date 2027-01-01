@@ -1578,8 +1578,9 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     // "chromium" is a chromium exe by basename, with this test
     // process's cgroup passed as the unit cgroup.
     const fakeExe = join(h.root, "chromium");
-    cpSync("/usr/bin/sleep", fakeExe);
-    chmodSync(fakeExe, 0o755);
+    // NB: no chmodSync after cpSync — on Linux CI that raised EPERM;
+    // writing the bytes with an explicit mode avoids the extra call.
+    writeFileSync(fakeExe, readFileSync("/usr/bin/sleep"), { mode: 0o755 });
     const fake = spawn(fakeExe, ["60"], { stdio: "ignore" });
     children.push(fake);
     const cgroupOf = (pid: number) =>
