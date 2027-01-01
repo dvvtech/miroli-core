@@ -1294,7 +1294,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
         ],
         { encoding: "utf8" },
       ).status;
-    expect(contains("main 1234\nchild 99\nchild 100", main.pid!)).toBe(0);
+    expect(contains("main 1234\nchild 99\nchild 100", 1234)).toBe(0);
     expect(contains("main 1234\nchild 99", 123)).not.toBe(0);
 
     // Stop actually terminates the tree via the multiline scan.
