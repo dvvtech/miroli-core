@@ -1583,6 +1583,9 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     writeFileSync(fakeExe, readFileSync("/usr/bin/sleep"), { mode: 0o755 });
     const fake = spawn(fakeExe, ["60"], { stdio: "ignore" });
     children.push(fake);
+    // Let the child exec (same settling wait as test 16): immediately
+    // after spawn its /proc exe still points at the Node parent.
+    await new Promise((resolve) => setTimeout(resolve, 300));
     const cgroupOf = (pid: number) =>
       readFileSync(`/proc/${pid}/cgroup`, "utf8")
         .split("\n")
@@ -1600,7 +1603,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
         },
       );
     let r = cli(fake.pid!, uid, cg);
-    expect(r.status, r.stderr).toBe(0);
+    expect(r.status, `${r.stdout} ${r.stderr}`).toBe(0);
     expect(r.stdout.trim()).toBe("ok");
     r = cli(fake.pid!, uid + 4242, cg);
     expect(r.status).toBe(1);
