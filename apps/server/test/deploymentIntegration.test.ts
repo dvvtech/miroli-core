@@ -287,6 +287,20 @@ function launchFakePilot(pilotDir: string, listen: boolean): ChildProcess {
   return child;
 }
 
+/** Stop any stub-spawned backend from earlier scenarios (shared stub state). */
+function killStubBackend(): void {
+  try {
+    const pidFile = join(h.stateDir, "main-pid");
+    if (existsSync(pidFile)) {
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
+      rmSync(pidFile, { force: true });
+    }
+  } catch {
+    // already gone
+  }
+}
+
 async function expectExited(child: ChildProcess, ms = 10_000): Promise<void> {
   const deadline = Date.now() + ms;
   while (child.exitCode === null && Date.now() < deadline) {
@@ -409,6 +423,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
   });
 
   it("6. dry-run changes nothing (new install and migration)", () => {
+    killStubBackend();
     const pilotDir = join(h.root, "pilot-dry");
     mkdirSync(join(pilotDir, "data/access"), { recursive: true });
     writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
@@ -446,6 +461,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
   });
 
   it("7. migration stops a health-failing pilot by identity and preserves its data", async () => {
+    killStubBackend();
     const pilotDir = join(h.root, "pilot-live");
     mkdirSync(join(pilotDir, "data/access"), { recursive: true });
     writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1,"revision":3}');
@@ -472,6 +488,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
   });
 
   it("8. ambiguous pilot identity: nothing is signalled, nothing is copied", async () => {
+    killStubBackend();
     const pilotDir = join(h.root, "pilot-amb");
     mkdirSync(join(pilotDir, "data/access"), { recursive: true });
     writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":1}');
@@ -1045,6 +1062,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     }
 
     // Incompatible migration dry-run checks the PILOT data.
+    killStubBackend();
     const pilotDir = join(h.root, "pilot-badcompat");
     mkdirSync(join(pilotDir, "data/access"), { recursive: true });
     writeFileSync(join(pilotDir, "data/miroli.json"), '{"schemaVersion":99}');
@@ -1072,6 +1090,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
   it("24. lock revalidation, signal termination and release (R3-F6)", async () => {
     // State changes between the pre-lock check and the under-lock
     // recheck: the stub's is-active flips to active on the 2nd call.
+    killStubBackend();
     rmSync(join(h.stateDir, "is-active-count"), { force: true });
     writeFileSync(join(h.stateDir, "state-changed-active"), "");
     const pilotDir = join(h.root, "pilot-recheck");
