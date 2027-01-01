@@ -1,5 +1,7 @@
-# Shell/systemd deployment artifacts must keep LF endings everywhere,
-# including Windows checkouts (bash -n and systemd reject CRLF surprises).
+# LF endings for every text file on every platform: Windows checkouts
+# must not turn sources into CRLF (prettier enforces endOfLine=lf, and
+# bash/systemd artifacts would break). Binary files are auto-detected.
+* text=auto eol=lf
 *.sh text eol=lf
 deployment/systemd/** text eol=lf
 deployment/chromium/** text eol=lf
