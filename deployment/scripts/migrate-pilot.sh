@@ -15,22 +15,40 @@ for arg in "$@"; do
     *) BUNDLE_DIR="$arg" ;;
   esac
 done
-[ -n "$BUNDLE_DIR" ] && [ -d "$BUNDLE_DIR" ] || die "usage: migrate-pilot.sh <bundle-dir>"
+[ -n "$BUNDLE_DIR" ] && [ -d "$BUNDLE_DIR" ] || die "usage: migrate-pilot.sh <bundle-dir> [--dry-run]"
 [ -d "$MIROLI_PILOT_DIR/data" ] || die "pilot data not found at $MIROLI_PILOT_DIR/data"
 [ ! -e "$MIROLI_DATA_DIR_SYSTEM/miroli.json" ] || die "permanent data already exists; refusing to overwrite (use upgrade.sh/rollback.sh)"
 [ -z "$(ls -A "$MIROLI_DATA_DIR_SYSTEM" 2>/dev/null)" ] || die "permanent data dir is not empty; refusing"
 
+# --- Confirm the expected pilot store before touching anything (F7).
+for required in "$MIROLI_PILOT_DIR/data/miroli.json" "$MIROLI_PILOT_DIR/data/access/access.json"; do
+  [ -f "$required" ] && [ ! -L "$required" ] || die "expected pilot file missing or a symlink: $required"
+done
+if find "$MIROLI_PILOT_DIR/data" -type l | grep -q .; then
+  die "pilot data contains symlinks; refusing to migrate through them"
+fi
+if systemctl is-active --quiet miroli-core.service 2>/dev/null; then
+  die "permanent miroli-core.service is already active; refusing concurrent-instance migration"
+fi
+
 require_root
 "$SCRIPT_DIR/preflight.sh" "$BUNDLE_DIR"
 
-# Space for: staged release + dependencies + a consistent backup of the
-# pilot data + reserve — all checked BEFORE anything is stopped.
-bundle_bytes="$(release_size_bytes "$BUNDLE_DIR")"
-pilot_bytes="$(release_size_bytes "$MIROLI_PILOT_DIR/data")"
-needed=$((bundle_bytes * 3 + pilot_bytes * 2 + 157286400))
-if [ "${MIROLI_DRY_RUN:-0}" != "1" ]; then
-  MIROLI_DEPLOY_CLI="$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
-    node "$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" check-space / "$needed"
+# Concurrency lock (skipped in dry-run, which changes nothing).
+lock_dir="$MIROLI_CORE_ROOT/.install.lock.d"
+cleanup_lock() {
+  if [ "${MIROLI_LOCK_HELD:-0}" = "1" ]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+  fi
+}
+if ! is_dry_run; then
+  mkdir -p "$MIROLI_CORE_ROOT" 2>/dev/null || true
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    die "another installation operation appears in progress ($lock_dir exists)"
+  fi
+  MIROLI_LOCK_HELD=1
+  export MIROLI_LOCK_HELD
+  trap cleanup_lock 0 INT TERM
 fi
 
 ensure_system_user
@@ -38,44 +56,84 @@ ensure_directories
 stage_release "$BUNDLE_DIR"
 install_env_file
 install_system_units
-switch_to_release "$STAGED_SHA"
 
-# Stop the pilot by its exact command line (never a broad pkill/killall,
-# never PID/pidfile alone), then confirm the backend port is silent so
-# no second backend can write the same store.
-pilot_pids="$(pgrep -f "miroli-core-pilot/app/apps/server/dist/index.js" || true)"
-[ "$(printf '%s' "$pilot_pids" | grep -c . || true)" -le 1 ] || die "multiple pilot backends matched; refusing to guess"
-pilot_pid="$(printf '%s\n' "$pilot_pids" | head -n 1)"
-if [ -n "$pilot_pid" ]; then
-  log "stopping pilot backend pid $pilot_pid (exact pilot command line)"
+# Re-check the peak space estimate immediately before stopping the
+# pilot (F8): staging is done, the backup + copy are next.
+if ! is_dry_run; then
+  bundle_bytes="$(release_size_bytes "$BUNDLE_DIR")"
+  pilot_bytes="$(release_size_bytes "$MIROLI_PILOT_DIR/data")"
+  inode_estimate="$(file_count_inodes "$BUNDLE_DIR" "$MIROLI_PILOT_DIR/data")"
+  MIROLI_DEPLOY_CLI="$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
+    node "$BUNDLE_DIR/apps/server/dist/deployment/deployCli.js" \
+    estimate-space / "$bundle_bytes" "$pilot_bytes" 0 "$inode_estimate" >/dev/null
+fi
+
+# --- Stop the pilot backend by verified identity (F7). Ambiguity means
+# no signal is sent and the migration aborts before any copy.
+set +e
+pilot_pid="$(find_pilot_backend)"
+find_rc=$?
+set -e
+if [ "$find_rc" -eq 2 ]; then
+  die "pilot backend identity is ambiguous (multiple matching processes); refusing to signal any of them"
+fi
+if [ "$find_rc" -eq 0 ]; then
+  # Re-verify identity immediately before signalling.
+  if [ "$(pilot_process_matches "$pilot_pid")" != "match" ]; then
+    die "pilot process $pilot_pid no longer matches the expected identity; not signalling"
+  fi
+  log "stopping pilot backend pid $pilot_pid (verified UID/exe/argv/cwd)"
   run kill -TERM "$pilot_pid"
-  attempt=0
-  while kill -0 "$pilot_pid" 2>/dev/null; do
-    attempt=$((attempt + 1))
-    [ "$attempt" -lt 25 ] || die "pilot did not stop after SIGTERM; aborting before any copy"
-    sleep 1
-  done
+  if ! is_dry_run; then
+    attempt=0
+    while kill -0 "$pilot_pid" 2>/dev/null; do
+      attempt=$((attempt + 1))
+      [ "$attempt" -lt 25 ] || die "pilot did not stop after SIGTERM; aborting before any copy"
+      sleep 1
+    done
+  fi
 else
   log "no running pilot backend found"
 fi
-if ! curl -fsS --max-time 2 "http://127.0.0.1:3000/api/v1/health" >/dev/null 2>&1; then
-  log "pilot port is quiet"
+stop_pilot_chromium
+if ! is_dry_run; then
+  # Absence of HTTP 200 is not proof: require the process gone AND
+  # nothing answering on the port (connection-level check).
+  if [ "$find_rc" -eq 0 ] && kill -0 "$pilot_pid" 2>/dev/null; then
+    die "pilot process still exists after SIGTERM; refusing to copy"
+  fi
+  if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:3000/" 2>/dev/null; then
+    die "something still answers on :3000 — refusing to copy data under a live backend"
+  fi
+  log "pilot process gone and port :3000 quiet"
 else
-  die "something still answers on :3000 — refusing to copy data under a live backend"
+  log "DRY-RUN: would confirm pilot absence and a quiet :3000 before copying"
 fi
 
-# Consistent protected backup first, then the copy; verify with checksums.
-backup_dir="/var/backups/miroli-core-pre-migrate-$(date +%Y%m%d%H%M%S)"
-run install -d -m 0700 "$backup_dir"
-run cp -a "$MIROLI_PILOT_DIR/data/." "$backup_dir/data/"
-run cp -a "$MIROLI_PILOT_DIR/data/." "$MIROLI_DATA_DIR_SYSTEM/"
-run chown -R "$MIROLI_USER:$MIROLI_USER" "$MIROLI_DATA_DIR_SYSTEM"
-run chmod 0700 "$MIROLI_DATA_DIR_SYSTEM"
-( cd "$MIROLI_PILOT_DIR/data" && find . -type f -exec sha256sum {} + | sort ) > "$backup_dir/SHA256SUMS.pilot"
-( cd "$MIROLI_DATA_DIR_SYSTEM" && sha256sum -c "$backup_dir/SHA256SUMS.pilot" >/dev/null ) \
-  || die "checksum verification of migrated data failed (backup kept at $backup_dir)"
+# --- Consistent protected backup first, then the copy; verify BOTH
+# copies against the pilot checksums. Current is switched only after
+# the copy verified, right before starting the permanent backend.
+backup_dir="$MIROLI_BACKUP_DIR/miroli-core-pre-migrate-$(date +%Y%m%d%H%M%S)"
+if ! is_dry_run; then
+  run install -d -m 0700 "$backup_dir"
+  run cp -a "$MIROLI_PILOT_DIR/data/." "$backup_dir/data/"
+  run cp -a "$MIROLI_PILOT_DIR/data/." "$MIROLI_DATA_DIR_SYSTEM/"
+  run chown -R "$MIROLI_USER:$MIROLI_USER" "$MIROLI_DATA_DIR_SYSTEM"
+  run chmod 0700 "$MIROLI_DATA_DIR_SYSTEM"
+  ( cd "$MIROLI_PILOT_DIR/data" && find . -type f -exec sha256sum {} + | sort ) > "$backup_dir/SHA256SUMS.pilot"
+  ( cd "$backup_dir/data" && sha256sum -c "$backup_dir/SHA256SUMS.pilot" >/dev/null ) \
+    || die "backup checksum verification failed (backup kept at $backup_dir)"
+  ( cd "$MIROLI_DATA_DIR_SYSTEM" && sha256sum -c "$backup_dir/SHA256SUMS.pilot" >/dev/null ) \
+    || die "checksum verification of migrated data failed (backup kept at $backup_dir, permanent copy not started)"
+  log "backup and migrated copy both verified against pilot checksums ($backup_dir)"
+else
+  log "DRY-RUN: would create protected backup in $MIROLI_BACKUP_DIR, copy data, verify checksums of both copies"
+fi
 
-restart_backend
-wait_for_health
-log "permanent backend is up on migrated data; pilot copy left untouched at $MIROLI_PILOT_DIR"
-log "next: verify from the owner's phone, then separately enable autoload (docs/deployment/README.md)"
+switch_to_release "$STAGED_SHA"
+if ! is_dry_run; then
+  restart_backend
+  wait_for_health 30 || die "permanent backend did not become healthy (see journalctl -u miroli-core)"
+fi
+log "permanent backend prepared on migrated data; pilot copy left untouched at $MIROLI_PILOT_DIR"
+log "next: run verify.sh, confirm on the owner's phone, then separately enable autoload (docs/deployment/README.md)"

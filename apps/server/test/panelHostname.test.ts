@@ -298,6 +298,30 @@ describe("selectPanelUrls fallback behaviour", () => {
     ).toEqual({ panelUrl: "http://192.168.1.5:3000/", fallbackUrl: "http://192.168.1.5:3000/" });
   });
 
+  it("stale explicit IPv4 after DHCP change does not hide a usable hostname (F5)", () => {
+    expect(
+      selectPanelUrls({
+        interfaces: ifaces(["192.168.1.5"]),
+        port: 3000,
+        bindAddress: "0.0.0.0",
+        explicitAddress: "203.0.113.7",
+        panelHostname: HOSTNAME,
+      }),
+    ).toEqual({
+      panelUrl: `http://${HOSTNAME}:3000/`,
+      fallbackUrl: "http://192.168.1.5:3000/",
+    });
+    // Without a hostname the old unavailable behaviour is preserved.
+    expect(
+      selectPanelUrls({
+        interfaces: ifaces(["192.168.1.5"]),
+        port: 3000,
+        bindAddress: "0.0.0.0",
+        explicitAddress: "203.0.113.7",
+      }),
+    ).toEqual({ panelUrl: undefined, fallbackUrl: undefined });
+  });
+
   it("without hostname the old selection is unchanged", () => {
     expect(
       selectPanelUrls({ interfaces: ifaces(["192.168.1.5"]), port: 3000, bindAddress: "0.0.0.0" }),

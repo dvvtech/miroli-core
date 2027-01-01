@@ -7,10 +7,19 @@
  * respawns them when interfaces/addresses change, and never substitutes
  * a different name on conflict. Failure here must never stop the real
  * backend: it runs as its own optional systemd unit beside it.
+ *
+ * Multiple addresses under one name: each avahi-publish-address process
+ * registers one A record for the hostname; several such processes give
+ * the name several A records. This is standard mDNS behaviour and is
+ * the documented intent here, but it was NOT verified against a real
+ * Avahi 0.8 on the Pi in MC-003J5B/R1 (mock spawns in tests prove only
+ * the supervisor logic). If Avahi ever rejected a second record for
+ * the same name, that process exits, is retried under the same name,
+ * and the name still resolves via the first address.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { networkInterfaces } from "node:os";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./entrypoint.js";
 import { localNetworkAddresses } from "../access/transport.js";
 import { parsePanelExcludedAddresses, parsePanelHostname } from "../config.js";
 
@@ -164,8 +173,12 @@ export function main(deps: MdnsMainDeps): number {
   }
   const setIntervalFn = deps.setIntervalFn ?? setInterval;
   const clearIntervalFn = deps.clearIntervalFn ?? clearInterval;
+  // Deliberately NOT unref'd (F5): with no usable interface and no
+  // live announcements this interval is the only thing keeping the
+  // process alive, so systemd's Restart=on-failure is not needed for
+  // the "started before the network" case and the publisher simply
+  // keeps retrying on its poll cadence (no fast loop).
   const timer = setIntervalFn(() => publisher.tick(), deps.pollMs ?? 5_000);
-  timer.unref?.();
   const onSignal =
     deps.onSignal ??
     ((signal, listener) => {
@@ -181,8 +194,7 @@ export function main(deps: MdnsMainDeps): number {
   return 0;
 }
 
-const invokedAsScript =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedAsScript = isMainModule(import.meta.url);
 
 if (invokedAsScript) {
   try {

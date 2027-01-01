@@ -1,3 +1,4 @@
+# Managed by miroli-core (MC-003J5B)
 [Unit]
 Description=Miroli Core backend
 Documentation=file:///opt/miroli/core/current/deployment/README.md
@@ -18,8 +19,11 @@ Environment=NODE_ENV=production
 ExecStart=/usr/bin/node /opt/miroli/core/current/apps/server/dist/index.js
 Restart=on-failure
 RestartSec=5
-# The app closes HTTP/Socket.IO on SIGTERM; 10s matches its forced-exit timer.
-TimeoutStopSec=10
+# The app closes HTTP/Socket.IO on SIGTERM with its own 10s forced-exit
+# timer; systemd waits a little longer (15s) so the app's graceful path
+# wins. MemoryDenyWriteExecute is deliberately NOT set: it breaks the
+# V8 JIT in stock Node.js 22 (MC-003J5B-R1 F4).
+TimeoutStopSec=15
 KillSignal=SIGTERM
 SyslogIdentifier=miroli-core
 
@@ -32,7 +36,6 @@ ReadWritePaths=/var/lib/miroli/core
 # port 3000 is unprivileged.
 CapabilityBoundingSet=
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 RestrictSUIDSGID=yes
 
 [Install]

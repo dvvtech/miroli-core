@@ -9,10 +9,13 @@ DISPLAY_URL="${MIROLI_DISPLAY_URL:-http://127.0.0.1:3000/display/}"
 PROFILE_DIR="${HOME}/.local/share/miroli/chromium"
 
 # --- Wayland: use the session value, else discover the wayland socket
-# in the runtime dir (never assume wayland-0 or a fixed UID).
-if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-  runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-  for candidate in "$runtime_dir"/wayland-*; do
+# in the runtime dir (never assume wayland-0 or a fixed UID). Bounded
+# wait (about 120 s) for a delayed graphical session instead of a
+# single probe (F10): with no socket yet we simply keep looking.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+wayland_attempt=0
+while [ -z "${WAYLAND_DISPLAY:-}" ]; do
+  for candidate in "$XDG_RUNTIME_DIR"/wayland-*; do
     case "$candidate" in
       *-lock) continue ;;
     esac
@@ -21,13 +24,17 @@ if [ -z "${WAYLAND_DISPLAY:-}" ]; then
       break
     fi
   done
-fi
-if [ -z "${WAYLAND_DISPLAY:-}" ]; then
-  echo "miroli-display: no Wayland socket found yet" >&2
-  exit 1
-fi
+  if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    break
+  fi
+  wayland_attempt=$((wayland_attempt + 1))
+  if [ "$wayland_attempt" -ge 60 ]; then
+    echo "miroli-display: no Wayland socket after bounded wait" >&2
+    exit 1
+  fi
+  sleep 2
+done
 export WAYLAND_DISPLAY
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 
 # --- D-Bus session bus: pass the session one through when present.
 if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then

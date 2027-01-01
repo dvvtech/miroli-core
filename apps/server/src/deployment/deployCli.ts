@@ -2,11 +2,21 @@
  * Small CLI over deployLogic/packageRelease used by the bash installers
  * on the device (and by tests). Exit code 0 = success, 1 = refusal with
  * a message on stderr; refusals happen before any mutation they guard.
+ *
+ * Argument rule (F3): flags are parsed as flags wherever they appear;
+ * an unknown `--flag`, a missing argument or an extra positional is an
+ * error — never silently treated as a path.
  */
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./entrypoint.js";
 import {
   assertSpace,
+  checkDataCompatibility,
   diskSpaceReport,
+  estimatePeakSpace,
+  MEASURED_CHROMIUM_PROFILE_BYTES,
+  MEASURED_INSTALLED_APP_BYTES,
+  NPM_CACHE_ALLOWANCE_BYTES,
+  OS_RESERVE_BYTES,
   readCurrentSha,
   removeAutostartFile,
   switchCurrent,
@@ -14,12 +24,47 @@ import {
 } from "./deployLogic.js";
 import { verifyRelease } from "./packageRelease.js";
 
+interface ParsedArgs {
+  positionals: string[];
+  flags: Set<string>;
+}
+
+function parseArgs(rest: string[], allowedFlags: readonly string[], usage: string): ParsedArgs {
+  const positionals: string[] = [];
+  const flags = new Set<string>();
+  for (const arg of rest) {
+    if (arg.startsWith("--")) {
+      if (!allowedFlags.includes(arg)) throw new Error(`unknown flag ${arg} (usage: ${usage})`);
+      flags.add(arg);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function exactly(positionals: string[], count: number, usage: string): string[] {
+  if (positionals.length !== count) throw new Error(`usage: ${usage}`);
+  return positionals;
+}
+
+function nonNegativeInt(raw: string | undefined, usage: string): number {
+  const value = Number(raw);
+  if (raw === undefined || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`usage: ${usage}`);
+  }
+  return value;
+}
+
 export function main(argv: string[]): number {
   const [command, ...rest] = argv;
   switch (command) {
     case "verify-release": {
-      const manifest = verifyRelease(rest[0] ?? "", {
-        allowNodeModules: rest.includes("--installed"),
+      const usage = "verify-release [--installed] <dir>";
+      const { positionals, flags } = parseArgs(rest, ["--installed"], usage);
+      const [dir] = exactly(positionals, 1, usage);
+      const manifest = verifyRelease(dir ?? "", {
+        allowNodeModules: flags.has("--installed"),
       });
       console.log(`ok ${manifest.sha} ${manifest.version}`);
       return 0;
@@ -32,45 +77,90 @@ export function main(argv: string[]): number {
       return 0;
     }
     case "autostart-remove": {
-      const changed = removeAutostartFile(rest[0] ?? "");
+      const usage = "autostart-remove <file>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [file] = exactly(positionals, 1, usage);
+      const changed = removeAutostartFile(file ?? "");
       console.log(changed ? "updated" : "unchanged");
       return 0;
     }
     case "check-space": {
       // check-space <path> <neededBytes> [neededInodes]
-      const [path, neededRaw, inodesRaw] = rest;
-      const needed = Number(neededRaw);
-      if (!path || !Number.isSafeInteger(needed) || needed < 0) {
-        throw new Error("check-space <path> <neededBytes> [neededInodes]");
-      }
-      const report = diskSpaceReport(path);
-      assertSpace(report, needed, Number(inodesRaw ?? 0) || 0);
+      const usage = "check-space <path> <neededBytes> [neededInodes]";
+      const { positionals } = parseArgs(rest, [], usage);
+      if (positionals.length < 2 || positionals.length > 3) throw new Error(`usage: ${usage}`);
+      const [path, neededRaw, inodesRaw] = positionals;
+      const needed = nonNegativeInt(neededRaw, usage);
+      const inodes = inodesRaw === undefined ? 0 : nonNegativeInt(inodesRaw, usage);
+      const report = diskSpaceReport(path ?? "");
+      assertSpace(report, needed, inodes);
       console.log(JSON.stringify(report));
       return 0;
     }
+    case "estimate-space": {
+      // estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate>
+      // Conservative peak estimate (F8) checked against <path> in one step.
+      const usage =
+        "estimate-space <path> <bundleBytes> <dataBytes> <bundlePresentBytes> <inodeEstimate>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [path, bundleRaw, dataRaw, presentRaw, inodesRaw] = exactly(positionals, 5, usage);
+      const estimate = estimatePeakSpace({
+        bundlePresentBytes: nonNegativeInt(presentRaw, usage),
+        bundleBytes: nonNegativeInt(bundleRaw, usage),
+        installedAppBytes: MEASURED_INSTALLED_APP_BYTES,
+        npmCacheBytes: NPM_CACHE_ALLOWANCE_BYTES,
+        dataBackupBytes: nonNegativeInt(dataRaw, usage),
+        chromiumProfileBytes: MEASURED_CHROMIUM_PROFILE_BYTES,
+        reserveBytes: OS_RESERVE_BYTES,
+        inodeEstimate: nonNegativeInt(inodesRaw, usage),
+      });
+      const report = assertSpace(
+        diskSpaceReport(path ?? ""),
+        estimate.neededBytes,
+        estimate.neededInodes,
+      );
+      console.log(JSON.stringify({ ...report, ...estimate }));
+      return 0;
+    }
     case "space-report": {
-      console.log(JSON.stringify(diskSpaceReport(rest[0] ?? "")));
+      const usage = "space-report <path>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [path] = exactly(positionals, 1, usage);
+      console.log(JSON.stringify(diskSpaceReport(path ?? "")));
+      return 0;
+    }
+    case "check-data-compat": {
+      // check-data-compat <dataDir> <releaseDir> — F11 gate before switching.
+      const usage = "check-data-compat <dataDir> <releaseDir>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [dataDir, releaseDir] = exactly(positionals, 2, usage);
+      const result = checkDataCompatibility(dataDir ?? "", releaseDir ?? "");
+      console.log(`ok schemaVersion=${result.schemaVersion ?? "new"}`);
       return 0;
     }
     case "switch-current": {
-      const [root, sha] = rest;
-      if (!root || !sha) throw new Error("switch-current <releasesRoot> <sha>");
-      console.log(switchCurrent(root, sha));
+      // switch-current <coreRoot> <sha> — layout: <coreRoot>/current -> releases/<sha>
+      const usage = "switch-current <coreRoot> <sha>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [root, sha] = exactly(positionals, 2, usage);
+      console.log(switchCurrent(root ?? "", sha ?? ""));
       return 0;
     }
     case "current-sha": {
-      console.log(readCurrentSha(rest[0] ?? "") ?? "");
+      const usage = "current-sha <coreRoot>";
+      const { positionals } = parseArgs(rest, [], usage);
+      const [root] = exactly(positionals, 1, usage);
+      console.log(readCurrentSha(root ?? "") ?? "");
       return 0;
     }
     default:
       throw new Error(
-        "usage: deployCli <verify-release|autostart-add|autostart-remove|check-space|space-report|switch-current|current-sha> ...",
+        "usage: deployCli <verify-release|autostart-add|autostart-remove|check-space|estimate-space|space-report|check-data-compat|switch-current|current-sha> ...",
       );
   }
 }
 
-const invokedAsScript =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedAsScript = isMainModule(import.meta.url);
 
 if (invokedAsScript) {
   try {

@@ -39,9 +39,9 @@ switch_to_release "$STAGED_SHA"
 if [ "$INITIALIZE" -eq 1 ]; then
   log "confirmed-new instance: running the standard first-init sequence (access:init, then config:init) as $MIROLI_USER"
   run sudo -u "$MIROLI_USER" sh -c \
-    "cd '$MIROLI_CORE_ROOT/current' && MIROLI_DATA_DIR='$MIROLI_DATA_DIR_SYSTEM' /usr/bin/node apps/server/dist/accessInit.js"
+    "cd '$MIROLI_CORE_ROOT/current' && MIROLI_DATA_DIR='$MIROLI_DATA_DIR_SYSTEM' $NODE_BIN apps/server/dist/accessInit.js"
   run sudo -u "$MIROLI_USER" sh -c \
-    "cd '$MIROLI_CORE_ROOT/current' && MIROLI_DATA_DIR='$MIROLI_DATA_DIR_SYSTEM' /usr/bin/node apps/server/dist/configInit.js"
+    "cd '$MIROLI_CORE_ROOT/current' && MIROLI_DATA_DIR='$MIROLI_DATA_DIR_SYSTEM' $NODE_BIN apps/server/dist/configInit.js"
 else
   log "next (new device only): edit $MIROLI_ENV_FILE, then run access:init and config:init exactly once, start miroli-core, verify, and only then enable."
 fi

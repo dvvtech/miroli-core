@@ -17,7 +17,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "./entrypoint.js";
 import { assertReleaseSha } from "./deployLogic.js";
 
 export const RELEASE_MANIFEST = "release.json";
@@ -59,15 +59,33 @@ function walkFiles(root: string, base = root): string[] {
     a.name.localeCompare(b.name),
   )) {
     const full = join(base, entry.name);
+    // F9: symlinks are never silently skipped (or followed) in a bundle.
+    if (entry.isSymbolicLink()) {
+      throw new Error(`release must not contain symlinks: ${relative(root, full)}`);
+    }
     if (entry.isDirectory()) result.push(...walkFiles(root, full));
     else if (entry.isFile()) result.push(relative(root, full).split(sep).join("/"));
   }
   return result;
 }
 
+/** A manifest/present path must stay inside the bundle root (F9). */
+export function assertSafeRelativePath(path: string): void {
+  if (
+    path === "" ||
+    path.startsWith("/") ||
+    path.includes("\\") ||
+    path.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
+  ) {
+    throw new Error(`unsafe path in release: ${path}`);
+  }
+}
+
 export interface ReleaseManifest {
   sha: string;
   version: string;
+  /** Configuration schema versions this release can load (F11 compat gate). */
+  supportedSchemaVersions: number[];
   files: Record<string, string>;
 }
 
@@ -80,7 +98,7 @@ export function buildManifest(root: string, sha: string, version: string): Relea
       .digest("hex");
     files[path] = hash;
   }
-  return { sha: assertReleaseSha(sha), version, files };
+  return { sha: assertReleaseSha(sha), version, supportedSchemaVersions: [1], files };
 }
 
 export function verifyRelease(
@@ -120,7 +138,20 @@ export function verifyRelease(
       throw new Error(`release must not contain TypeScript sources: ${path}`);
     }
   }
+  if (
+    manifest.supportedSchemaVersions !== undefined &&
+    (!Array.isArray(manifest.supportedSchemaVersions) ||
+      !manifest.supportedSchemaVersions.every((v) => Number.isInteger(v) && v >= 1))
+  ) {
+    throw new Error("release manifest supportedSchemaVersions is invalid");
+  }
   // Integrity: every hashed file must match; the manifest is the contract.
+  // Paths are confined to the bundle root (F9): no absolute, `..`, empty
+  // or backslash segments, and the manifest never lists itself.
+  for (const path of Object.keys(manifest.files)) {
+    assertSafeRelativePath(path);
+    if (path === RELEASE_MANIFEST) throw new Error("release manifest must not list itself");
+  }
   for (const [path, expected] of Object.entries(manifest.files)) {
     const full = join(root, path);
     if (!existsSync(full)) throw new Error(`release manifest lists a missing file: ${path}`);
@@ -217,8 +248,7 @@ export function main(argv: string[]): number {
   return 0;
 }
 
-const invokedAsScript =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+const invokedAsScript = isMainModule(import.meta.url);
 
 if (invokedAsScript) {
   try {

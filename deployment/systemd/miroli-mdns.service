@@ -1,3 +1,4 @@
+# Managed by miroli-core (MC-003J5B)
 [Unit]
 Description=Miroli Core panel hostname announcement (Avahi)
 Documentation=file:///opt/miroli/core/current/deployment/README.md

@@ -1,12 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { vi } from "vitest";
 import {
   assertSpace,
+  checkDataCompatibility,
+  estimatePeakSpace,
   estimateRequiredSpace,
+  MEASURED_CHROMIUM_PROFILE_BYTES,
+  MEASURED_INSTALLED_APP_BYTES,
   readCurrentSha,
   removeAutostartFile,
   removeManagedBlock,
@@ -14,13 +19,19 @@ import {
   upsertAutostartFile,
   upsertManagedBlock,
 } from "../src/deployment/deployLogic.js";
+import { main as deployCliMain } from "../src/deployment/deployCli.js";
 import {
   MdnsPublisher,
   main as mdnsMain,
   planPublishDiff,
   type PublishHandle,
 } from "../src/deployment/mdnsPublisher.js";
-import { buildManifest, collectRelease, verifyRelease } from "../src/deployment/packageRelease.js";
+import {
+  assertSafeRelativePath,
+  buildManifest,
+  collectRelease,
+  verifyRelease,
+} from "../src/deployment/packageRelease.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -102,11 +113,108 @@ describe("disk space preflight", () => {
   });
 });
 
+describe("peak space estimate (F8)", () => {
+  it("counts staging+deps, cache, backup, profile and reserve, minus already-present bytes", () => {
+    const MiB = 1024 * 1024;
+    const estimate = estimatePeakSpace({
+      bundlePresentBytes: 2 * MiB,
+      bundleBytes: 2 * MiB,
+      installedAppBytes: MEASURED_INSTALLED_APP_BYTES,
+      npmCacheBytes: 64 * MiB,
+      dataBackupBytes: 10 * MiB,
+      chromiumProfileBytes: MEASURED_CHROMIUM_PROFILE_BYTES,
+      reserveBytes: 150 * MiB,
+      inodeEstimate: 12345,
+    });
+    expect(MEASURED_INSTALLED_APP_BYTES).toBe(86 * MiB);
+    expect(MEASURED_CHROMIUM_PROFILE_BYTES).toBe(137 * MiB);
+    expect(estimate.neededBytes).toBe((2 + 86 + 64 + 10 + 137 + 150 - 2) * MiB);
+    expect(estimate.neededInodes).toBe(12345);
+    expect(() =>
+      estimatePeakSpace({
+        bundlePresentBytes: 0,
+        bundleBytes: -1,
+        installedAppBytes: 0,
+        npmCacheBytes: 0,
+        dataBackupBytes: 0,
+        chromiumProfileBytes: 0,
+        reserveBytes: 0,
+        inodeEstimate: 0,
+      }),
+    ).toThrow(/>= 0/);
+  });
+});
+
+describe("data compatibility gate (F11)", () => {
+  async function fixture(schemaVersion: number | undefined, supported?: number[]) {
+    const root = await tempDir();
+    const release = join(root, "release");
+    const data = join(root, "data");
+    await mkdir(release, { recursive: true });
+    await mkdir(data, { recursive: true });
+    await writeFile(
+      join(release, "release.json"),
+      JSON.stringify(supported === undefined ? {} : { supportedSchemaVersions: supported }),
+    );
+    if (schemaVersion !== undefined) {
+      await writeFile(join(data, "miroli.json"), JSON.stringify({ schemaVersion }));
+    }
+    return { data, release };
+  }
+
+  it("accepts supported schemas and new installs, refuses everything else", async () => {
+    expect(
+      checkDataCompatibility(...(Object.values(await fixture(1, [1])) as [string, string])),
+    ).toEqual({
+      schemaVersion: 1,
+    });
+    const fresh = await fixture(undefined, [1]);
+    expect(checkDataCompatibility(fresh.data, fresh.release)).toEqual({ schemaVersion: undefined });
+    const future = await fixture(2, [1]);
+    expect(() => checkDataCompatibility(future.data, future.release)).toThrow(/not supported/);
+    const undeclared = await fixture(1, undefined);
+    expect(() => checkDataCompatibility(undeclared.data, undeclared.release)).toThrow(
+      /compatibility unconfirmed/,
+    );
+  });
+});
+
+describe("deployCli argument parsing (F3)", () => {
+  it("verify-release accepts --installed in any position and rejects bad calls", async () => {
+    const source = await tempDir("miroli-cli-src-");
+    await writeFakeBundle(source);
+    const out = join(await tempDir("miroli-cli-out-"), "bundle");
+    collectRelease(source, out, SHA_A);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    try {
+      expect(deployCliMain(["verify-release", "--installed", out])).toBe(0);
+      expect(deployCliMain(["verify-release", out, "--installed"])).toBe(0);
+      expect(log.mock.calls.flat().join(" ")).toContain(`ok ${SHA_A}`);
+      expect(() => deployCliMain(["verify-release"])).toThrow(/usage/);
+      expect(() => deployCliMain(["verify-release", out, "extra"])).toThrow(/usage/);
+      expect(() => deployCliMain(["verify-release", "--bogus", out])).toThrow(/unknown flag/);
+      expect(() => deployCliMain(["current-sha"])).toThrow(/usage/);
+      expect(() => deployCliMain(["no-such-command"])).toThrow(/usage/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("manifest paths cannot escape the bundle root (F9)", () => {
+    expect(() => assertSafeRelativePath("../escape")).toThrow(/unsafe/);
+    expect(() => assertSafeRelativePath("/absolute")).toThrow(/unsafe/);
+    expect(() => assertSafeRelativePath("a\\b")).toThrow(/unsafe/);
+    expect(() => assertSafeRelativePath("ok/file.js")).not.toThrow();
+  });
+});
+
 describe("release switching", () => {
+  // F1 layout: <coreRoot>/current -> releases/<sha>, releases under
+  // <coreRoot>/releases/<sha>. releasesRoot() returns the CORE root.
   async function releasesRoot(): Promise<string> {
     const root = await tempDir();
-    await mkdir(join(root, SHA_A));
-    await mkdir(join(root, SHA_B));
+    await mkdir(join(root, "releases", SHA_A), { recursive: true });
+    await mkdir(join(root, "releases", SHA_B), { recursive: true });
     return root;
   }
 
@@ -126,13 +234,34 @@ describe("release switching", () => {
     try {
       expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
       expect(readCurrentSha(root)).toBe(SHA_A);
+      expect(await readlink(join(root, "current"))).toBe(join("releases", SHA_A));
       expect(switchCurrent(root, SHA_B)).toBe(SHA_B);
+      expect(existsSync(join(root, "releases", SHA_A))).toBe(true);
+      expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
+      expect(readCurrentSha(root)).toBe(SHA_A);
     } catch (error) {
       skipIfSymlinkUnavailable(ctx, error);
     }
-    expect(existsSync(join(root, SHA_A))).toBe(true);
-    expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
+  });
+
+  it("accepts an absolute in-layout target and refuses unexpected targets", async (ctx) => {
+    const root = await releasesRoot();
+    try {
+      await symlink(join(root, "releases", SHA_A), join(root, "current"));
+    } catch (error) {
+      skipIfSymlinkUnavailable(ctx, error);
+    }
     expect(readCurrentSha(root)).toBe(SHA_A);
+    const other = await releasesRoot();
+    const elsewhere = join(other, "elsewhere");
+    await mkdir(elsewhere);
+    try {
+      await symlink(elsewhere, join(other, "current"));
+    } catch (error) {
+      skipIfSymlinkUnavailable(ctx, error);
+    }
+    expect(() => readCurrentSha(other)).toThrow(/unexpected target/);
+    expect(() => switchCurrent(other, SHA_A)).toThrow(/unexpected target/);
   });
 
   it("refuses missing releases, bad shas and symlink release targets", async (ctx) => {
@@ -142,7 +271,7 @@ describe("release switching", () => {
     const linkTarget = join(root, "elsewhere");
     await mkdir(linkTarget);
     try {
-      await symlink(linkTarget, join(root, "d".repeat(40)));
+      await symlink(linkTarget, join(root, "releases", "d".repeat(40)));
     } catch (error) {
       skipIfSymlinkUnavailable(ctx, error);
     }
@@ -367,13 +496,18 @@ describe("deployment shell scripts (Linux-only syntax checks)", () => {
       "ProtectSystem=strict",
       "ReadWritePaths=/var/lib/miroli/core",
       "StartLimitBurst=3",
+      "TimeoutStopSec=15",
     ]) {
       expect(core).toContain(expected);
     }
+    // F4: stock Node.js/V8 cannot run under MemoryDenyWriteExecute.
+    expect(core).not.toContain("MemoryDenyWriteExecute=yes");
     expect(core).not.toContain("MIROLI_DEV_DISPLAY_IPS");
     const display = await readFile(join(unitsDir, "user", "miroli-display.service"), "utf8");
     expect(display).toContain("SyslogIdentifier=miroli-display");
     expect(display).toContain("ExecStart=%h/.local/share/miroli/display-start.sh");
     expect(display).not.toContain("UID=1000");
+    // F10: no default.target autoload; labwc-autostart is the one path.
+    expect(display).not.toContain("WantedBy=default.target");
   });
 });

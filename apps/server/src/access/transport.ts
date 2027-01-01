@@ -308,9 +308,16 @@ export function selectPanelUrls(args: {
   if (args.explicitAddress !== undefined) {
     const explicit = normalizeIpAddress(args.explicitAddress);
     if (explicit === undefined || !eligible.includes(explicit)) {
-      return none;
+      // Stale explicit IPv4 (e.g. after a DHCP change): without a
+      // hostname this stays "unavailable" as before, but a usable
+      // configured hostname must not disappear with it (F5) — the
+      // hostname URL below is returned with fallbackUrl undefined,
+      // falling back to the sole/bind address when one is derivable.
+      if (args.panelHostname === undefined) return none;
+      fallback = specificBind ?? (eligible.length === 1 ? eligible[0] : undefined);
     } else if (specificBind !== undefined && specificBind !== explicit) {
-      return none;
+      if (args.panelHostname === undefined) return none;
+      fallback = specificBind;
     } else {
       fallback = explicit;
     }

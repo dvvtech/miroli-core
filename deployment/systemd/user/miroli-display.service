@@ -1,3 +1,4 @@
+# Managed by miroli-core (MC-003J5B)
 [Unit]
 Description=Miroli Display (Chromium kiosk)
 Documentation=file:///opt/miroli/core/current/deployment/README.md
@@ -7,8 +8,8 @@ Wants=graphical-session.target
 # even with a working graphical session, so the labwc-autostart trigger
 # (see deployment/scripts/install-display-autostart.sh) starts this unit;
 # these dependencies merely order it when the target does appear.
-StartLimitIntervalSec=120
-StartLimitBurst=5
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
@@ -26,5 +27,7 @@ SyslogIdentifier=miroli-display
 PassEnvironment=WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS DISPLAY
 Environment=MIROLI_DISPLAY_URL=http://127.0.0.1:3000/display/
 
-[Install]
-WantedBy=default.target
+# Deliberately no [Install] target (F10): the one agreed launch path is
+# labwc-autostart -> `systemctl --user start miroli-display.service`
+# once a graphical session exists. Enabling via default.target would
+# race the session and is not used.

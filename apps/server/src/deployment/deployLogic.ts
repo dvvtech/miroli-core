@@ -15,7 +15,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const AUTOSTART_BEGIN = "# >>> miroli display (managed by miroli-core, MC-003J5B)";
 export const AUTOSTART_END = "# <<< miroli display (managed by miroli-core, MC-003J5B)";
@@ -126,7 +126,13 @@ export function diskSpaceReport(path: string): DiskSpaceReport {
   const stats = statfsSync(path);
   return {
     freeBytes: stats.bavail * stats.bsize,
-    freeInodes: stats.files !== undefined && stats.ffree !== undefined ? stats.ffree : undefined,
+    // Some filesystems (e.g. Windows NTFS via Node) report no inode
+    // accounting at all (files/ffree == 0): treat that as "unknown",
+    // not as "zero free inodes".
+    freeInodes:
+      stats.files !== undefined && stats.files > 0 && stats.ffree !== undefined
+        ? stats.ffree
+        : undefined,
   };
 }
 
@@ -156,40 +162,59 @@ export function assertReleaseSha(sha: string): string {
   return sha.toLowerCase();
 }
 
-/** Absolute/relative target stored in the `current` symlink, as its release directory name. */
-export function readCurrentSha(releasesRoot: string): string | undefined {
-  const currentPath = join(releasesRoot, "current");
+/**
+ * Layout (MC-003J5B-R1 F1): `<coreRoot>/current -> releases/<sha>` and
+ * `<coreRoot>/releases/<sha>/`. Both the canonical relative target
+ * (`releases/<sha>`) and an absolute target inside the same layout are
+ * accepted; anything else is an unexpected symlink target and refused.
+ */
+export function readCurrentSha(coreRoot: string): string | undefined {
+  const currentPath = join(coreRoot, "current");
   if (!existsSync(currentPath)) return undefined;
   const stat = lstatSync(currentPath);
   if (!stat.isSymbolicLink()) throw new Error("current exists but is not a symlink: refusing");
-  return basename(readlinkSync(currentPath));
+  const target = readlinkSync(currentPath);
+  const relative = /^releases\/([0-9a-f]{40})$/i.exec(target.replaceAll("\\", "/"));
+  if (relative?.[1]) return relative[1].toLowerCase();
+  const absolute = /^(.+)\/releases\/([0-9a-f]{40})$/i.exec(target.replaceAll("\\", "/"));
+  if (absolute?.[1] && absolute[2]) {
+    if (resolve(absolute[1]) === resolve(coreRoot)) return absolute[2].toLowerCase();
+  }
+  throw new Error(`current symlink has an unexpected target: ${target}`);
 }
 
 /**
- * Atomically point `<releasesRoot>/current` at `releases/<sha>` by
- * renaming a fresh temporary symlink over it. The target release must be
- * an existing real directory (not a symlink). Previous releases are
- * never deleted here; rollback is another call with the old sha.
+ * Atomically point `<coreRoot>/current` at `releases/<sha>` (relative
+ * target, F1 layout) by renaming a fresh temporary symlink over it.
+ * The target release must be an existing real directory under
+ * `<coreRoot>/releases` (not a symlink). An existing `current` must be
+ * a symlink to this same layout; anything else is refused. Previous
+ * releases are never deleted here; rollback is another call.
  */
-export function switchCurrent(releasesRoot: string, shaInput: string): string {
+export function switchCurrent(coreRoot: string, shaInput: string): string {
   const sha = assertReleaseSha(shaInput);
+  const releasesRoot = join(coreRoot, "releases");
   const target = join(releasesRoot, sha);
   if (!existsSync(target)) throw new Error(`release not found: ${target}`);
   const stat = lstatSync(target);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error(`release ${sha} is not a real directory: refusing`);
   }
-  const currentPath = join(releasesRoot, "current");
-  if (existsSync(currentPath) && !lstatSync(currentPath).isSymbolicLink()) {
-    throw new Error("current exists but is not a symlink: refusing to overwrite");
+  const currentPath = join(coreRoot, "current");
+  if (existsSync(currentPath)) {
+    if (!lstatSync(currentPath).isSymbolicLink()) {
+      throw new Error("current exists but is not a symlink: refusing to overwrite");
+    }
+    // Validate the existing target belongs to this layout (throws otherwise).
+    readCurrentSha(coreRoot);
   }
-  const temporary = join(releasesRoot, `.current.tmp-${process.pid}`);
+  const temporary = join(coreRoot, `.current.tmp-${process.pid}`);
   try {
     unlinkSync(temporary);
   } catch {
     // Not present is the expected case.
   }
-  symlinkSync(sha, temporary);
+  symlinkSync(join("releases", sha), temporary);
   try {
     renameSync(temporary, currentPath);
   } catch (error) {
@@ -210,4 +235,103 @@ export function switchCurrent(releasesRoot: string, shaInput: string): string {
     renameSync(temporary, currentPath);
   }
   return sha;
+}
+
+/** Measured on the target device in MC-003J3 (conservative allowances). */
+export const MEASURED_INSTALLED_APP_BYTES = 86 * 1024 * 1024;
+export const MEASURED_CHROMIUM_PROFILE_BYTES = 137 * 1024 * 1024;
+export const NPM_CACHE_ALLOWANCE_BYTES = 64 * 1024 * 1024;
+export const OS_RESERVE_BYTES = 150 * 1024 * 1024;
+
+export interface PeakSpaceInput {
+  /** Bundle already present on the target filesystem (0 when it is not). */
+  bundlePresentBytes: number;
+  /** Bundle bytes that will be copied into staging. */
+  bundleBytes: number;
+  /** Final installed application size allowance (measured ~86 MiB). */
+  installedAppBytes: number;
+  npmCacheBytes: number;
+  /** Consistent backup of the existing data directory. */
+  dataBackupBytes: number;
+  chromiumProfileBytes: number;
+  reserveBytes: number;
+  inodeEstimate: number;
+}
+
+/**
+ * Peak additional consumption of one install/upgrade operation (F8):
+ * staging holds bundle + installed dependencies at once, the npm cache
+ * is separate, the backup and the fresh Chromium profile are new, and
+ * an OS reserve stays free. Bytes already occupying the target
+ * filesystem (the bundle itself when already there, previous releases,
+ * existing data/profile) are not counted again.
+ */
+export function estimatePeakSpace(input: PeakSpaceInput): {
+  neededBytes: number;
+  neededInodes: number;
+} {
+  const fields: Array<[string, number]> = [
+    ["bundlePresentBytes", input.bundlePresentBytes],
+    ["bundleBytes", input.bundleBytes],
+    ["installedAppBytes", input.installedAppBytes],
+    ["npmCacheBytes", input.npmCacheBytes],
+    ["dataBackupBytes", input.dataBackupBytes],
+    ["chromiumProfileBytes", input.chromiumProfileBytes],
+    ["reserveBytes", input.reserveBytes],
+    ["inodeEstimate", input.inodeEstimate],
+  ];
+  for (const [name, value] of fields) {
+    if (!Number.isFinite(value) || value < 0) throw new Error(`${name} must be >= 0`);
+  }
+  const stagingBytes = input.bundleBytes + input.installedAppBytes;
+  const gross =
+    stagingBytes +
+    input.npmCacheBytes +
+    input.dataBackupBytes +
+    input.chromiumProfileBytes +
+    input.reserveBytes;
+  const neededBytes = Math.max(0, gross - input.bundlePresentBytes);
+  if (!Number.isSafeInteger(neededBytes)) throw new Error("space estimate overflow");
+  return { neededBytes, neededInodes: input.inodeEstimate };
+}
+
+/**
+ * Data compatibility gate for upgrade/rollback (F11), checked BEFORE
+ * switching `current`: the target release must declare supported
+ * configuration schema versions in its manifest, and the existing
+ * `miroli.json` (when present) must declare one of them. Only the
+ * schema version number is read; no settings or secrets are exposed.
+ */
+export function checkDataCompatibility(
+  dataDir: string,
+  releaseDir: string,
+): { schemaVersion: number | undefined } {
+  const manifestPath = join(releaseDir, "release.json");
+  if (!existsSync(manifestPath)) throw new Error("target release has no manifest: refusing");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    supportedSchemaVersions?: unknown;
+  };
+  const supported = manifest.supportedSchemaVersions;
+  if (
+    !Array.isArray(supported) ||
+    supported.length === 0 ||
+    !supported.every((v) => Number.isInteger(v) && (v as number) >= 1)
+  ) {
+    throw new Error(
+      "target release declares no supported schema versions: compatibility unconfirmed, refusing",
+    );
+  }
+  const configPath = join(dataDir, "miroli.json");
+  if (!existsSync(configPath)) return { schemaVersion: undefined };
+  const doc = JSON.parse(readFileSync(configPath, "utf8")) as { schemaVersion?: unknown };
+  if (!Number.isInteger(doc.schemaVersion) || (doc.schemaVersion as number) < 1) {
+    throw new Error("existing configuration has no valid schemaVersion: refusing");
+  }
+  const schemaVersion = doc.schemaVersion as number;
+  if (!supported.includes(schemaVersion)) {
+    throw new Error(
+      `existing data schemaVersion ${schemaVersion} is not supported by target release (${supported.join(", ")}): refusing to switch`,
+    );
+  }
+  return { schemaVersion };
 }
