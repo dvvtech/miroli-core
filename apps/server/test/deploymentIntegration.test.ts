@@ -1235,10 +1235,11 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
       [
         "const { spawn } = require('child_process');",
         "const token = process.argv[2];",
+        "const exe = process.argv[3];",
         "const dir = token.split('=')[1];",
         "const kids = [",
-        "  spawn(process.argv[0], ['-e', 'setInterval(() => {}, 1000)', '--type=renderer', token], { stdio: 'ignore' }),",
-        "  spawn(process.argv[0], ['-e', 'setInterval(() => {}, 1000)', '--type=zygote', '--user-data-dir', dir], { stdio: 'ignore' }),",
+        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--type=renderer', token], { stdio: 'ignore' }),",
+        "  spawn(exe, ['-e', 'setInterval(() => {}, 1000)', '--type=zygote', '--user-data-dir', dir], { stdio: 'ignore' }),",
         "];",
         "process.on('SIGTERM', () => { for (const k of kids) { try { k.kill('SIGTERM'); } catch {} } setTimeout(() => process.exit(0), 300); });",
         "setInterval(() => {}, 1000);",
@@ -1260,7 +1261,7 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     const emptyScan = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo; echo "rc=$?"`);
     expect(emptyScan.stdout).toContain("rc=0");
 
-    const main = spawn(chromiumExe, [mainScript, `--user-data-dir=${profile}`], {
+    const main = spawn(chromiumExe, [mainScript, `--user-data-dir=${profile}`, chromiumExe], {
       cwd: pilotDir,
       stdio: "ignore",
     });
@@ -1301,6 +1302,42 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     await expectExited(main);
     const after = bashLib(`chromium_scan_raw "${profile}" ${uid}; echo "rc=$?"`);
     expect(after.stdout.trim()).toBe("rc=0");
+
+    // Deterministic multiline contract: a stub checker emitting the
+    // exact real format (one pair per line) must parse through the
+    // shell layer (normalization), incl. diagnose counting.
+    const stubDir = join(h.root, "stub-scripts-multiline");
+    mkdirSync(stubDir, { recursive: true });
+    writeFileSync(
+      join(stubDir, "proc-check.py"),
+      "import sys\nif sys.argv[1] == 'chromium-scan':\n    print('main 111')\n    print('child 222')\n    print('child 333')\n",
+    );
+    const stubScan = spawnSync(
+      "bash",
+      [
+        "-c",
+        `export MIROLI_SCRIPTS_DIR="${stubDir}"; export MIROLI_PILOT_DIR="${pilotDir}"; . "${SCRIPTS}/lib.sh"; chromium_scan_raw "${profile}" ${uid}; echo; echo "rc=$?"; diagnose_pilot_chromium; echo "diag=$?"`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(stubScan.stdout).toContain("main 111");
+    expect(stubScan.stdout).toContain("child 222");
+    expect(stubScan.stdout).toContain("child 333");
+    expect(stubScan.stdout).toContain("rc=0");
+    expect(stubScan.stdout).toContain("diag=0");
+    writeFileSync(
+      join(stubDir, "proc-check.py"),
+      "import sys\nif sys.argv[1] == 'chromium-scan':\n    print('main 111')\n    print('main 222')\n",
+    );
+    const stubAmbiguous = spawnSync(
+      "bash",
+      [
+        "-c",
+        `export MIROLI_SCRIPTS_DIR="${stubDir}"; export MIROLI_PILOT_DIR="${pilotDir}"; . "${SCRIPTS}/lib.sh"; diagnose_pilot_chromium || echo "diag=$?"`,
+      ],
+      { encoding: "utf8" },
+    );
+    expect(stubAmbiguous.stdout).toContain("diag=2");
 
     // Children-only state: diagnosis refuses (rc 1).
     const orphan = spawn(
