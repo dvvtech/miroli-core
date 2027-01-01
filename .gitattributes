@@ -1,1 +1,6 @@
-* text=auto eol=lf
+# Shell/systemd deployment artifacts must keep LF endings everywhere,
+# including Windows checkouts (bash -n and systemd reject CRLF surprises).
+*.sh text eol=lf
+deployment/systemd/** text eol=lf
+deployment/chromium/** text eol=lf
+deployment/env/** text eol=lf

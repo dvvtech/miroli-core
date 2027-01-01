@@ -110,23 +110,42 @@ describe("release switching", () => {
     return root;
   }
 
-  it("switches atomically, keeps the previous release, and rolls back", async () => {
+  // Windows runners without symlink privilege: same ctx.skip() policy
+  // as the storage tests (symlink creation is the environment's limit,
+  // not a product failure). Linux targets always run these.
+  function skipIfSymlinkUnavailable(ctx: { skip: () => never }, error: unknown): never {
+    const code = (error as { code?: unknown }).code;
+    if (code === "EPERM" || code === "EACCES" || code === "ENOSYS" || code === "EOPNOTSUPP") {
+      ctx.skip();
+    }
+    throw error;
+  }
+
+  it("switches atomically, keeps the previous release, and rolls back", async (ctx) => {
     const root = await releasesRoot();
-    expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
-    expect(readCurrentSha(root)).toBe(SHA_A);
-    expect(switchCurrent(root, SHA_B)).toBe(SHA_B);
+    try {
+      expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
+      expect(readCurrentSha(root)).toBe(SHA_A);
+      expect(switchCurrent(root, SHA_B)).toBe(SHA_B);
+    } catch (error) {
+      skipIfSymlinkUnavailable(ctx, error);
+    }
     expect(existsSync(join(root, SHA_A))).toBe(true);
     expect(switchCurrent(root, SHA_A)).toBe(SHA_A);
     expect(readCurrentSha(root)).toBe(SHA_A);
   });
 
-  it("refuses missing releases, bad shas and symlink release targets", async () => {
+  it("refuses missing releases, bad shas and symlink release targets", async (ctx) => {
     const root = await releasesRoot();
     expect(() => switchCurrent(root, "c".repeat(40))).toThrow(/not found/);
     expect(() => switchCurrent(root, "../escape")).toThrow(/invalid release sha/);
     const linkTarget = join(root, "elsewhere");
     await mkdir(linkTarget);
-    await symlink(linkTarget, join(root, "d".repeat(40)));
+    try {
+      await symlink(linkTarget, join(root, "d".repeat(40)));
+    } catch (error) {
+      skipIfSymlinkUnavailable(ctx, error);
+    }
     expect(() => switchCurrent(root, "d".repeat(40))).toThrow(/not a real directory/);
   });
 
@@ -312,15 +331,15 @@ describe("deployment shell scripts (Linux-only syntax checks)", () => {
   const startScript = join(process.cwd(), "..", "..", "deployment", "chromium", "display-start.sh");
 
   it("bash -n passes where bash exists", () => {
-    let bash: string;
     try {
-      bash = execFileSync("bash", ["-c", "command -v bash"], { encoding: "utf8" }).trim();
+      execFileSync("bash", ["-c", "true"]);
     } catch {
-      return; // no bash on this host (e.g. plain Windows): covered by Linux CI
+      return; // no usable bash on this host: covered by Linux CI
     }
     for (const script of [...scripts.map((name) => join(scriptsDir, name)), startScript]) {
       expect(existsSync(script), script).toBe(true);
-      execFileSync(bash, ["-n", script]);
+      // Git Bash on Windows wants POSIX separators for its arguments.
+      execFileSync("bash", ["-n", script.split("\\").join("/")]);
     }
     // ShellCheck where available; its absence is not a failure here,
     // the dedicated CI step reports it explicitly.
