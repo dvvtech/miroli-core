@@ -1577,15 +1577,24 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     // Real /proc CLI: a sleep binary copied to a file named
     // "chromium" is a chromium exe by basename, with this test
     // process's cgroup passed as the unit cgroup.
-    const fakeExe = join(h.root, "chromium");
-    // NB: no chmodSync after cpSync — on Linux CI that raised EPERM;
-    // writing the bytes with an explicit mode avoids the extra call.
+    // NB: the fake lives in the workspace, not under /tmp: on Linux CI
+    // chmod on a /tmp copy raised EPERM and exec of the copy failed
+    // (the child died before its /proc entry could be read). Writing
+    // the bytes with an explicit mode avoids a chmod call entirely.
+    const fakeDir = mkdtempSync(join(REPO_ROOT, ".fake-chromium-"));
+    const fakeExe = join(fakeDir, "chromium");
     writeFileSync(fakeExe, readFileSync("/usr/bin/sleep"), { mode: 0o755 });
     const fake = spawn(fakeExe, ["60"], { stdio: "ignore" });
     children.push(fake);
+    let fakeError = "";
+    fake.on("error", (error) => {
+      fakeError = error.message;
+    });
     // Let the child exec (same settling wait as test 16): immediately
     // after spawn its /proc exe still points at the Node parent.
     await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(fakeError, "fake chromium spawn failed").toBe("");
+    expect(fake.exitCode, "fake chromium exited before the check").toBeNull();
     const cgroupOf = (pid: number) =>
       readFileSync(`/proc/${pid}/cgroup`, "utf8")
         .split("\n")
@@ -1645,5 +1654,6 @@ describe.skipIf(!linuxReady)("deployment integration (Linux, stubbed system effe
     rmSync(join(h.stateDir, "display-cg"), { force: true });
     fake.kill("SIGKILL");
     launcher.kill("SIGKILL");
+    rmSync(fakeDir, { recursive: true, force: true });
   });
 });
