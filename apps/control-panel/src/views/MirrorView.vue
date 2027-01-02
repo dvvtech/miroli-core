@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeRouteLeave } from "vue-router";
 import { useI18n } from "vue-i18n";
 import { ChevronLeft, ChevronRight, Maximize2, Pencil, X } from "lucide-vue-next";
 import { panelContextKey } from "../context.js";
-import { usePanelStore, type ExpectedVersion } from "../stores/panel.js";
+import { usePanelStore, type ConfirmedDoc, type ExpectedVersion } from "../stores/panel.js";
+import { displayValue, fetchFreshDoc, threeWayMerge, type MergeConflict } from "../lib/merge.js";
+import { editAllowed } from "../lib/guard.js";
 import PageThumbnail from "../components/PageThumbnail.vue";
 import { duplicatePage } from "../lib/pageOps.js";
 import { isDuplicateSupported, outcomeMessageKey } from "../lib/saveErrors.js";
@@ -32,6 +35,17 @@ const position = computed(() => {
 });
 const several = computed(() => pageCount.value > 1);
 const canEdit = computed(() => (ctx.isOwner.value || ctx.isPanel.value) && store.config !== null);
+const writeBlocked = computed(() => (ctx.readyStatus.value?.writeObstacles.length ?? 0) > 0);
+const editDisabled = computed(
+  () =>
+    !editAllowed({
+      canEditRole: canEdit.value,
+      connected: ctx.connectionState.value === "connected",
+      accessPending: ctx.accessCheckPending.value,
+      saving: store.saving,
+      writeBlocked: writeBlocked.value,
+    }),
+);
 
 const statusLabel = computed(() => {
   if (ctx.connectionState.value === "connected")
@@ -108,7 +122,14 @@ onBeforeUnmount(() => {
 const sheetOpen = ref(false);
 const sheetTargetId = ref<string | null>(null);
 const sheetTargetName = ref("");
+const renameBaseName = ref("");
 const sheetBase = ref<ExpectedVersion | null>(null);
+const sheetToken = ref(0);
+const conflictInfo = ref<{
+  fresh: ConfirmedDoc;
+  mergedName: string;
+  conflicts: MergeConflict[];
+} | null>(null);
 const renameDraft = ref("");
 const sheetError = ref<string | null>(null);
 const sheetConflict = ref(false);
@@ -128,31 +149,105 @@ const targetGone = computed(
 function openSheet() {
   const page = currentPage.value;
   if (!page || !store.doc) return;
+  sheetToken.value += 1;
   sheetTargetId.value = page.id;
   sheetTargetName.value = page.name;
+  renameBaseName.value = page.name;
   sheetBase.value = { generationId: store.doc.generationId, revision: store.doc.revision };
   renameDraft.value = page.name;
   sheetError.value = null;
   sheetConflict.value = false;
+  conflictInfo.value = null;
   sheetOpen.value = true;
   void nextTick(() => renameInputEl.value?.focus({ preventScroll: true }));
 }
-function closeSheet() {
+function closeSheet(force = false) {
+  if (
+    !force &&
+    sheetOpen.value &&
+    renameDraft.value !== renameBaseName.value &&
+    !window.confirm(t("pages.discardConfirm"))
+  )
+    return;
+  sheetToken.value += 1;
   sheetOpen.value = false;
+  conflictInfo.value = null;
   void nextTick(() => editButtonEl.value?.focus({ preventScroll: true }));
 }
-function rereadSheet() {
-  const page = targetPage.value;
-  if (!page || !store.doc) {
-    sheetError.value = t("pages.targetGone");
-    sheetConflict.value = true;
+onBeforeRouteLeave(() => {
+  if (!ctx.authorized.value) return true;
+  if (
+    sheetOpen.value &&
+    renameDraft.value !== renameBaseName.value &&
+    !window.confirm(t("pages.discardConfirm"))
+  )
+    return false;
+  return true;
+});
+async function rereadSheet() {
+  const id = sheetTargetId.value;
+  if (!id) return;
+  const fresh = await fetchFreshDoc(ctx.panelFetch);
+  if (!fresh || !ctx.isCurrentSession()) {
+    sheetError.value = t("errors.rereadFailed");
     return;
   }
-  sheetTargetName.value = page.name;
-  sheetBase.value = { generationId: store.doc.generationId, revision: store.doc.revision };
-  renameDraft.value = page.name;
+  const freshPage = fresh.configuration.pages.find((p) => p.id === id);
+  if (!freshPage) {
+    sheetError.value = t("pages.targetGone");
+    return;
+  }
+  const { merged, conflicts } = threeWayMerge(
+    { name: renameBaseName.value },
+    { name: freshPage.name },
+    { name: renameDraft.value.trim() },
+  );
+  conflictInfo.value = { fresh, mergedName: merged.name, conflicts };
   sheetError.value = null;
+}
+async function applyConflict() {
+  const info = conflictInfo.value;
+  const id = sheetTargetId.value;
+  if (!info || !id) return;
+  const freshPage = info.fresh.configuration.pages.find((p) => p.id === id);
+  if (!freshPage) {
+    sheetError.value = t("pages.targetGone");
+    return;
+  }
+  store.adoptDoc(info.fresh);
+  sheetBase.value = { generationId: info.fresh.generationId, revision: info.fresh.revision };
+  sheetTargetName.value = freshPage.name;
+  renameBaseName.value = freshPage.name;
+  renameDraft.value = info.mergedName;
+  conflictInfo.value = null;
   sheetConflict.value = false;
+  if (info.mergedName === freshPage.name) {
+    closeSheet(true);
+    return;
+  }
+  const name = info.mergedName;
+  const ok = await sheetSave((draft) => {
+    const p = draft.pages.find((x) => x.id === id);
+    if (p) p.name = name;
+  });
+  if (ok) closeSheet(true);
+}
+function discardConflict() {
+  const info = conflictInfo.value;
+  const id = sheetTargetId.value;
+  if (!info || !id) return;
+  const freshPage = info.fresh.configuration.pages.find((p) => p.id === id);
+  store.adoptDoc(info.fresh);
+  conflictInfo.value = null;
+  sheetConflict.value = false;
+  sheetError.value = null;
+  if (freshPage) {
+    sheetBase.value = { generationId: info.fresh.generationId, revision: info.fresh.revision };
+    sheetTargetName.value = freshPage.name;
+    renameBaseName.value = freshPage.name;
+    renameDraft.value = freshPage.name;
+  }
+  closeSheet(true);
 }
 async function sheetSave(mutate: (draft: MiroliConfiguration) => void): Promise<boolean> {
   sheetError.value = null;
@@ -177,7 +272,7 @@ async function saveRename() {
     const p = draft.pages.find((x) => x.id === id);
     if (p) p.name = name;
   });
-  if (ok) closeSheet();
+  if (ok) closeSheet(true);
 }
 async function duplicateCurrent() {
   const page = targetPage.value;
@@ -187,7 +282,7 @@ async function duplicateCurrent() {
     return;
   }
   const copy = duplicatePage(page, page.name + t("pages.copySuffix"));
-  if (await sheetSave((draft) => void draft.pages.push(copy))) closeSheet();
+  if (await sheetSave((draft) => void draft.pages.push(copy))) closeSheet(true);
 }
 async function setStartCurrent() {
   const id = sheetTargetId.value;
@@ -197,7 +292,7 @@ async function setStartCurrent() {
       draft.activePageId = id;
     })
   )
-    closeSheet();
+    closeSheet(true);
 }
 const isStart = computed(
   () => !!sheetTargetId.value && store.config?.activePageId === sheetTargetId.value,
@@ -316,11 +411,42 @@ const renameUnchanged = computed(
       </div>
     </div>
 
-    <div v-if="sheetOpen && canEdit" class="sheet-backdrop" @click.self="closeSheet">
+    <div v-if="sheetOpen && canEdit" class="sheet-backdrop" @click.self="() => closeSheet()">
       <section class="sheet" role="dialog" aria-modal="true" :aria-label="t('mirror.editPage')">
         <h2>{{ t("mirror.editPage") }}: {{ sheetTargetName }}</h2>
         <p v-if="sheetError" class="error" role="alert">{{ sheetError }}</p>
         <p v-if="targetGone" class="error" role="alert">{{ t("pages.targetGone") }}</p>
+        <div v-if="conflictInfo" class="confirm-block" data-testid="mirror-conflict-panel">
+          <p>{{ t("pages.conflictTitle") }}</p>
+          <p v-for="c in conflictInfo.conflicts" :key="c.path" class="hint">
+            {{
+              t("pages.conflictField", {
+                field: c.path,
+                ours: displayValue(c.ours),
+                theirs: displayValue(c.theirs),
+              })
+            }}
+          </p>
+          <div class="button-row">
+            <button
+              type="button"
+              class="primary"
+              data-testid="mirror-conflict-apply"
+              :disabled="editDisabled"
+              @click="applyConflict"
+            >
+              {{ t("pages.conflictApply") }}
+            </button>
+            <button
+              type="button"
+              class="secondary"
+              data-testid="mirror-conflict-discard"
+              @click="discardConflict"
+            >
+              {{ t("pages.conflictDiscard") }}
+            </button>
+          </div>
+        </div>
         <label for="current-page-name">{{ t("pages.nameLabel") }}</label>
         <input
           id="current-page-name"
@@ -328,19 +454,13 @@ const renameUnchanged = computed(
           v-model="renameDraft"
           type="text"
           maxlength="128"
-          :disabled="targetGone"
+          :disabled="targetGone || store.saving"
         />
         <button
           type="button"
           class="primary"
           data-testid="current-page-rename-save"
-          :disabled="
-            store.saving ||
-            targetGone ||
-            !renameDraft.trim() ||
-            renameUnchanged ||
-            !ctx.commandsEnabled.value
-          "
+          :disabled="editDisabled || targetGone || !renameDraft.trim() || renameUnchanged"
           @click="saveRename"
         >
           {{ t("common.save") }}
@@ -349,7 +469,7 @@ const renameUnchanged = computed(
           type="button"
           class="secondary"
           data-testid="current-page-duplicate"
-          :disabled="store.saving || targetGone || !ctx.commandsEnabled.value"
+          :disabled="editDisabled || targetGone"
           @click="duplicateCurrent"
         >
           {{ t("pages.duplicate") }}
@@ -358,7 +478,7 @@ const renameUnchanged = computed(
           type="button"
           class="secondary"
           data-testid="current-page-set-start"
-          :disabled="store.saving || targetGone || isStart || !ctx.commandsEnabled.value"
+          :disabled="editDisabled || targetGone || isStart"
           @click="setStartCurrent"
         >
           {{ t("pages.setStart") }}
@@ -372,7 +492,7 @@ const renameUnchanged = computed(
         >
           {{ t("pages.reread") }}
         </button>
-        <button type="button" class="secondary" @click="closeSheet">
+        <button type="button" class="secondary" @click="() => closeSheet()">
           {{ t("common.cancel") }}
         </button>
       </section>

@@ -156,6 +156,12 @@ function alignFor(widget: WidgetInstance, key: string): "left" | "center" | "rig
   const v = str(asRecord(widget.settings)[key], "center");
   return v === "left" || v === "right" ? v : "center";
 }
+function secondsStyle(widget: WidgetInstance, h: number): Record<string, string> {
+  return {
+    color: colorFor(widget, "secondsColor", "#BDBDBD"),
+    fontSize: `${timeSize(widget, h) * (num(asRecord(widget.settings).secondsFontSize, 40) / 100)}px`,
+  };
+}
 function vertFor(widget: WidgetInstance): "top" | "center" | "bottom" {
   const v = str(asRecord(widget.settings).verticalAlignment, "center");
   return v === "top" || v === "bottom" ? v : "center";
@@ -229,12 +235,10 @@ function vertFor(widget: WidgetInstance): "top" | "center" | "bottom" {
                   }}<span
                     v-if="clockTexts[item.widget.id]?.seconds"
                     class="clock-seconds"
-                    :style="{
-                      color: colorFor(item.widget, 'secondsColor', '#BDBDBD'),
-                      fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).secondsFontSize, 40) / 100)}px`,
-                    }"
-                    >:{{ clockTexts[item.widget.id]?.seconds }}</span
+                    :style="secondsStyle(item.widget, item.h)"
                   >
+                    :{{ clockTexts[item.widget.id]?.seconds }}
+                  </span>
                 </template>
               </div>
               <div
@@ -306,6 +310,10 @@ function vertFor(widget: WidgetInstance): "top" | "center" | "bottom" {
   line-height: 1;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+.clock-seconds {
+  /* Collapse the formatting newline before the separator. */
+  margin-left: -0.26em;
 }
 .clock-date,
 .clock-city {

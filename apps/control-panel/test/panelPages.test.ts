@@ -12,6 +12,8 @@ import {
 } from "../src/lib/pageOps";
 import { randomUuid } from "../src/lib/uuid";
 import { clockPreviewText, resolveClockSettings } from "../src/lib/clockPreview";
+import { threeWayMerge } from "../src/lib/merge";
+import { editAllowed } from "../src/lib/guard";
 import { createApp } from "vue";
 import PageThumbnail from "../src/components/PageThumbnail.vue";
 import { createPanelI18n } from "../src/i18n";
@@ -379,6 +381,91 @@ describe("panel store save/switch semantics", () => {
     expect(store.doc?.configuration.pages[0]!.name).toBe("Updated");
   });
 
+  it("a pages GET started before an event cannot replace that event", async () => {
+    const store = usePanelStore();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    const pending = store.loadPages(
+      async () => {
+        if (++reads > 1) return json(view("p3"));
+        await gate;
+        return json(view("p1"));
+      },
+      () => true,
+    );
+    store.applyPageChanged(view("p3"));
+    release();
+    await pending;
+    expect(store.currentPageId).toBe("p3");
+  });
+
+  it("a delayed PUT response cannot replace a newer confirmed GET", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    const committed = doc();
+    committed.revision = 2;
+    committed.configuration.revision = 2;
+    committed.configuration.pages[0]!.name = "Edited";
+    const newer = doc();
+    newer.revision = 3;
+    newer.configuration.revision = 3;
+    newer.configuration.pages[0]!.name = "Another edit";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = store.save(
+      async (url, init) => {
+        if (init?.method !== "PUT") {
+          return url.endsWith("/pages/current") ? json(view("p1")) : json(newer);
+        }
+        await gate;
+        return json({ ...committed, status: "saved" });
+      },
+      (draft) => {
+        draft.pages[0]!.name = "Edited";
+      },
+      () => true,
+    );
+    await store.loadDoc(
+      async () => json(newer),
+      () => true,
+    );
+    release();
+    await pending;
+    expect(store.doc?.revision).toBe(3);
+  });
+
+  it("a cleared session must not start a follow-up configuration read", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const calls: string[] = [];
+    let current = true;
+    const pending = store.resync(
+      async (url) => {
+        calls.push(url);
+        await gate;
+        return json(view("p1"));
+      },
+      () => current,
+      { doc: true },
+    );
+    current = false;
+    store.clearAll();
+    const before = calls.length;
+    release();
+    await pending;
+    expect(calls.length).toBe(before);
+    expect(store.doc).toBeNull();
+  });
+
   it("saves with the loaded generation/revision pair and adopts the server reply", async () => {
     const store = usePanelStore();
     store.doc = doc();
@@ -605,6 +692,76 @@ describe("panel store save/switch semantics", () => {
     expect(store.doc?.generationId).toBe("g2");
     expect(store.doc?.revision).toBe(1);
     expect(store.docStale).toBe(false);
+  });
+
+  it("three-way merge keeps their other-field change and reports same-field conflicts", () => {
+    const base = { name: "Старое", timeZone: "Europe/Moscow" };
+    const theirs = { name: "Чужое", timeZone: "Europe/London" };
+    const oursNameOnly = { name: "Моё", timeZone: "Europe/Moscow" };
+    const m1 = threeWayMerge(base, theirs, oursNameOnly);
+    expect(m1.merged).toEqual({ name: "Моё", timeZone: "Europe/London" });
+    expect(m1.conflicts.map((c) => c.path)).toEqual(["name"]);
+    const oursBoth = { name: "Моё", timeZone: "UTC" };
+    const m2 = threeWayMerge(base, theirs, oursBoth);
+    expect(m2.conflicts.map((c) => c.path).sort()).toEqual(["name", "timeZone"]);
+    expect(m2.conflicts.find((c) => c.path === "timeZone")?.theirs).toBe("Europe/London");
+  });
+
+  it("edit guard requires role, connection, settled access, idle and writable state", () => {
+    const ok = {
+      canEditRole: true,
+      connected: true,
+      accessPending: false,
+      saving: false,
+      writeBlocked: false,
+    };
+    expect(editAllowed(ok)).toBe(true);
+    expect(editAllowed({ ...ok, connected: false })).toBe(false);
+    expect(editAllowed({ ...ok, accessPending: true })).toBe(false);
+    expect(editAllowed({ ...ok, saving: true })).toBe(false);
+    expect(editAllowed({ ...ok, writeBlocked: true })).toBe(false);
+    expect(editAllowed({ ...ok, canEditRole: false })).toBe(false);
+  });
+
+  it("failed document re-read does not clear docStale", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    store.docStale = true;
+    const ok = await store.loadDoc((async () => json({ code: "x" }, 503)) as never, () => true);
+    expect(ok).toBe(false);
+    expect(store.docStale).toBe(true);
+    expect(store.doc?.revision).toBe(1);
+  });
+
+  it("generation change during a delayed PUT keeps the newer generation document", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    const gen2 = doc();
+    gen2.generationId = "g2";
+    gen2.revision = 1;
+    gen2.configuration.revision = 1;
+    gen2.configuration.pages[0]!.name = "Новое поколение";
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const committed = doc();
+    committed.revision = 2;
+    committed.configuration.revision = 2;
+    const pending = store.save(
+      async (url, init) => {
+        if (init?.method !== "PUT") {
+          return url.endsWith("/pages/current") ? json(view("p1")) : json(gen2);
+        }
+        await gate;
+        return json({ ...committed, status: "saved" });
+      },
+      () => undefined,
+      () => true,
+    );
+    await store.loadDoc((async () => json(gen2)) as never, () => true);
+    release();
+    await pending;
+    expect(store.doc?.generationId).toBe("g2");
+    expect(store.doc?.configuration.pages[0]!.name).toBe("Новое поколение");
   });
 
   it("reverse order: POST result applied, then a later page event wins", async () => {

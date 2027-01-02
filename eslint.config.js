@@ -74,7 +74,10 @@ export default tseslint.config(
     rules: {
       "vue/html-self-closing": "off",
       "vue/html-indent": "off",
-      "vue/html-closing-bracket-newline": "off",
+      // Prettier (the formatter of record above) puts the closing bracket
+      // of a multiline tag on its own line; keep the rule active with
+      // parameters aligned to that layout instead of disabling it.
+      "vue/html-closing-bracket-newline": ["warn", { singleline: "never", multiline: "always" }],
     },
   },
   {

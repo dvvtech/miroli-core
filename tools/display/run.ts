@@ -2960,6 +2960,26 @@ async function main(): Promise<number> {
           .waitFor({ state: "visible", timeout: 20_000 });
         const kept = await world.ownerPage.locator("#rename-page").inputValue();
         assert(kept === "Правка владельца", "conflict lost the local form");
+        step("explicit reread shows the merge; confirming saves ours on fresh data");
+        await world.ownerPage.locator('[data-testid="page-menu-reread"]').click();
+        await world.ownerPage
+          .locator('[data-testid="page-conflict-panel"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const keptAfterReread = await world.ownerPage.locator("#rename-page").inputValue();
+        assert(keptAfterReread === "Правка владельца", "reread discarded the local input");
+        await world.ownerPage.locator('[data-testid="page-conflict-apply"]').click();
+        await world.ownerPage.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+        const mergedName = await world.ownerPage.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          const b = (await r.json()) as {
+            configuration: { pages: Array<{ name: string }> };
+          };
+          return b.configuration.pages.map((p) => p.name);
+        });
+        assert(
+          mergedName.includes("Правка владельца"),
+          `confirmed save after merge did not persist: ${JSON.stringify(mergedName)}`,
+        );
         step("guest never requests the full document");
         // Leaving the open conflicted form asks before discarding (F3).
         world.ownerPage.on("dialog", (dialog) => dialog.accept().catch(() => undefined));

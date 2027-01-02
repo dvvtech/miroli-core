@@ -14,6 +14,8 @@ import {
   roleLabel,
 } from "../access/accessView.js";
 import { outcomeMessageKey } from "../lib/saveErrors.js";
+import { displayValue, fetchFreshDoc, threeWayMerge, type MergeConflict } from "../lib/merge.js";
+import { editAllowed } from "../lib/guard.js";
 
 const ctx = inject(panelContextKey)!;
 const store = usePanelStore();
@@ -38,6 +40,21 @@ const devBase = ref<DeviceConfiguration | null>(null);
 const devBaseVersion = ref<ExpectedVersion | null>(null);
 const devError = ref<string | null>(null);
 const devConflict = ref(false);
+const devConflictInfo = ref<{
+  fresh: import("../stores/panel.js").ConfirmedDoc;
+  merged: DeviceConfiguration;
+  conflicts: MergeConflict[];
+} | null>(null);
+const deviceFormsDisabled = computed(
+  () =>
+    !editAllowed({
+      canEditRole: ctx.isOwner.value && store.config !== null,
+      connected: ctx.connectionState.value === "connected",
+      accessPending: ctx.accessCheckPending.value,
+      saving: store.saving,
+      writeBlocked: writeBlocked.value,
+    }),
+);
 const writeBlocked = computed(() => (ctx.readyStatus.value?.writeObstacles.length ?? 0) > 0);
 const devDirty = computed(() => {
   const b = devBase.value;
@@ -64,6 +81,7 @@ function initDevice(force = false) {
     ? { generationId: store.doc.generationId, revision: store.doc.revision }
     : null;
   devConflict.value = false;
+  devConflictInfo.value = null;
   devError.value = null;
 }
 watch(
@@ -73,8 +91,10 @@ watch(
 );
 
 async function saveDevice() {
+  if (deviceFormsDisabled.value) return;
   devError.value = null;
   devConflict.value = false;
+  devConflictInfo.value = null;
   const submitted: DeviceConfiguration = {
     name: devName.value.trim(),
     language: devLanguage.value.trim(),
@@ -107,7 +127,49 @@ async function saveDevice() {
     devError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
   }
 }
-function rereadDevice() {
+async function rereadDevice() {
+  const base = devBase.value;
+  if (!base) return;
+  const fresh = await fetchFreshDoc(ctx.panelFetch);
+  if (!fresh || !ctx.isCurrentSession()) {
+    devError.value = t("errors.rereadFailed");
+    return;
+  }
+  const ours: DeviceConfiguration = {
+    name: devName.value.trim(),
+    language: devLanguage.value.trim(),
+    timeZone: devZone.value.trim(),
+    hourFormat: devHour.value,
+    dateFormat: devDate.value,
+  };
+  const { merged, conflicts } = threeWayMerge({ ...base }, { ...fresh.configuration.device }, ours);
+  devConflictInfo.value = { fresh, merged, conflicts };
+  devError.value = null;
+}
+async function applyDeviceConflict() {
+  const info = devConflictInfo.value;
+  if (!info || deviceFormsDisabled.value) return;
+  store.adoptDoc(info.fresh);
+  devBase.value = { ...info.fresh.configuration.device };
+  devBaseVersion.value = {
+    generationId: info.fresh.generationId,
+    revision: info.fresh.revision,
+  };
+  devName.value = info.merged.name;
+  devLanguage.value = info.merged.language;
+  devZone.value = info.merged.timeZone;
+  devHour.value = info.merged.hourFormat;
+  devDate.value = info.merged.dateFormat;
+  devConflictInfo.value = null;
+  devConflict.value = false;
+  await saveDevice();
+  if (!devError.value) initDevice(true);
+}
+function discardDeviceConflict() {
+  const info = devConflictInfo.value;
+  if (!info) return;
+  store.adoptDoc(info.fresh);
+  devConflictInfo.value = null;
   initDevice(true);
 }
 onBeforeRouteLeave(() => {
@@ -147,6 +209,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           type="text"
           maxlength="128"
           data-testid="device-settings-name"
+          :disabled="store.saving"
         />
         <label for="dev-lang">{{ t("settings.deviceLanguage") }}</label>
         <input
@@ -154,20 +217,68 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           v-model="devLanguage"
           type="text"
           data-testid="device-settings-language"
+          :disabled="store.saving"
         />
         <label for="dev-zone">{{ t("settings.timeZone") }}</label>
-        <input id="dev-zone" v-model="devZone" type="text" data-testid="device-settings-timezone" />
+        <input
+          id="dev-zone"
+          v-model="devZone"
+          type="text"
+          data-testid="device-settings-timezone"
+          :disabled="store.saving"
+        />
         <label for="dev-hour">{{ t("settings.hourFormat") }}</label>
-        <select id="dev-hour" v-model="devHour" data-testid="device-settings-hour">
+        <select
+          id="dev-hour"
+          v-model="devHour"
+          data-testid="device-settings-hour"
+          :disabled="store.saving"
+        >
           <option value="24">24</option>
           <option value="12">12</option>
         </select>
         <label for="dev-date">{{ t("settings.dateFormat") }}</label>
-        <select id="dev-date" v-model="devDate" data-testid="device-settings-date">
+        <select
+          id="dev-date"
+          v-model="devDate"
+          data-testid="device-settings-date"
+          :disabled="store.saving"
+        >
           <option v-for="f in dateFormats" :key="f" :value="f">{{ f }}</option>
         </select>
         <p class="hint">{{ t("settings.regionalNote") }}</p>
         <p v-if="devError" class="error" role="alert">{{ devError }}</p>
+        <div v-if="devConflictInfo" class="confirm-block" data-testid="device-conflict-panel">
+          <p>{{ t("pages.conflictTitle") }}</p>
+          <p v-for="c in devConflictInfo.conflicts" :key="c.path" class="hint">
+            {{
+              t("pages.conflictField", {
+                field: c.path,
+                ours: displayValue(c.ours),
+                theirs: displayValue(c.theirs),
+              })
+            }}
+          </p>
+          <div class="button-row">
+            <button
+              type="button"
+              class="primary"
+              data-testid="device-conflict-apply"
+              :disabled="deviceFormsDisabled"
+              @click="applyDeviceConflict"
+            >
+              {{ t("pages.conflictApply") }}
+            </button>
+            <button
+              type="button"
+              class="secondary"
+              data-testid="device-conflict-discard"
+              @click="discardDeviceConflict"
+            >
+              {{ t("pages.conflictDiscard") }}
+            </button>
+          </div>
+        </div>
         <button
           v-if="devConflict"
           type="button"
@@ -181,7 +292,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           type="submit"
           class="primary"
           data-testid="device-settings-save"
-          :disabled="store.saving || !devDirty || !ctx.commandsEnabled.value || writeBlocked"
+          :disabled="deviceFormsDisabled || !devDirty"
         >
           {{ t("settings.saveMirror") }}
         </button>
@@ -278,16 +389,16 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             <span>{{ t("access.role") }}:</span><span>{{ roleLabel(device.role, loc()) }}</span>
           </p>
           <p class="row">
-            <span>{{ t("access.connectedAt") }}:</span
-            ><span>{{ formatDateTimeRu(device.createdAt, loc()) }}</span>
+            <span>{{ t("access.connectedAt") }}:</span>
+            <span>{{ formatDateTimeRu(device.createdAt, loc()) }}</span>
           </p>
           <p class="row">
-            <span>{{ t("access.lastActivity") }}:</span
-            ><span>{{ formatDateTimeRu(device.lastActivityAt, loc()) }}</span>
+            <span>{{ t("access.lastActivity") }}:</span>
+            <span>{{ formatDateTimeRu(device.lastActivityAt, loc()) }}</span>
           </p>
           <p class="row">
-            <span>{{ t("access.connection") }}:</span
-            ><span>{{
+            <span>{{ t("access.connection") }}:</span>
+            <span>{{
               device.connected ? t("access.connectedNow") : t("access.notConnected")
             }}</span>
           </p>
@@ -370,12 +481,12 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               {{ t("access.inviteWaiting", { role: roleLabel(ctx.invite.value.role, loc()) }) }}
             </p>
             <p class="row">
-              <span>{{ t("access.timeLeft") }}:</span
-              ><span>{{ formatCountdown(ctx.inviteRemaining.value, loc()) }}</span>
+              <span>{{ t("access.timeLeft") }}:</span>
+              <span>{{ formatCountdown(ctx.inviteRemaining.value, loc()) }}</span>
             </p>
             <p class="row">
-              <span>{{ t("access.attemptsInput") }}:</span
-              ><span>{{ ctx.invite.value.attemptsRemaining }}</span>
+              <span>{{ t("access.attemptsInput") }}:</span>
+              <span>{{ ctx.invite.value.attemptsRemaining }}</span>
             </p>
             <button
               type="button"
@@ -388,14 +499,14 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             </button>
           </div>
           <form v-else class="form" @submit.prevent="ctx.submitInvite()">
-            <label
-              ><input v-model="ctx.inviteRole.value" type="radio" value="panel" />
-              {{ t("access.invitePanelRole") }}</label
-            >
-            <label
-              ><input v-model="ctx.inviteRole.value" type="radio" value="display" />
-              {{ t("access.inviteDisplayRole") }}</label
-            >
+            <label>
+              <input v-model="ctx.inviteRole.value" type="radio" value="panel" />
+              {{ t("access.invitePanelRole") }}
+            </label>
+            <label>
+              <input v-model="ctx.inviteRole.value" type="radio" value="display" />
+              {{ t("access.inviteDisplayRole") }}
+            </label>
             <button
               type="submit"
               class="primary"
@@ -492,8 +603,8 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
       <section v-if="ctx.isOwner.value" class="card" data-testid="security-section">
         <h2>{{ t("access.security") }}</h2>
         <p class="row">
-          <span>{{ t("access.protectionLabel") }}:</span
-          ><span>{{ ctx.access.value?.protectionEnabled ? t("access.on") : t("access.off") }}</span>
+          <span>{{ t("access.protectionLabel") }}:</span>
+          <span>{{ ctx.access.value?.protectionEnabled ? t("access.on") : t("access.off") }}</span>
         </p>
         <template v-if="ctx.access.value?.protectionEnabled">
           <p class="hint">

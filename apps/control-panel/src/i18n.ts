@@ -88,7 +88,11 @@ const ru = {
     dragHint: "Долгое нажатие и перетаскивание меняет порядок. Действие также доступно в меню «…».",
     nameLabel: "Название страницы",
     targetGone: "Страница больше не существует. Закройте форму и перечитайте список.",
-    reread: "Перечитать и повторить",
+    reread: "Перечитать с сервера",
+    conflictTitle: "Конфликт с другой панелью. Ваш ввод сохранён — проверьте различия:",
+    conflictField: "{field}: ваше «{ours}» / на сервере «{theirs}»",
+    conflictApply: "Сохранить поверх свежих данных",
+    conflictDiscard: "Отказаться от своих правок",
     discardConfirm: "Есть несохранённые правки. Выйти без сохранения?",
   },
   settings: {
@@ -128,6 +132,7 @@ const ru = {
     revisionOverflow: "Достигнут предел ревизий. Обновите данные.",
     notCommitted:
       "Изменение не сохранено. Проверьте актуальное состояние и повторите действие осознанно.",
+    rereadFailed: "Не удалось перечитать актуальные данные. Ваш ввод сохранён в форме.",
     generic: "Не удалось выполнить действие. Попробуйте ещё раз.",
     unsupportedDuplicate:
       "Невозможно продублировать: страница содержит виджет неподдерживаемого типа или будущей версии. Исходник не изменён.",
@@ -196,7 +201,11 @@ const en: typeof ru = {
     dragHint: "Long-press and drag to reorder. The same actions are available in the “…” menu.",
     nameLabel: "Page name",
     targetGone: "This page no longer exists. Close the form and reload the list.",
-    reread: "Reload and retry",
+    reread: "Reload from server",
+    conflictTitle: "Conflict with another panel. Your input is kept — review the differences:",
+    conflictField: "{field}: yours “{ours}” / on server “{theirs}”",
+    conflictApply: "Save on top of fresh data",
+    conflictDiscard: "Discard my edits",
     discardConfirm: "You have unsaved edits. Leave without saving?",
   },
   settings: {
@@ -235,6 +244,7 @@ const en: typeof ru = {
     pageNotFound: "Page not found. The list will be refreshed.",
     revisionOverflow: "Revision limit reached. Refresh the data.",
     notCommitted: "The change was not saved. Check the current state and repeat deliberately.",
+    rereadFailed: "Could not reload the current data. Your input is kept in the form.",
     generic: "Could not complete the action. Try again.",
     unsupportedDuplicate:
       "Cannot duplicate: the page contains an unsupported or future-version widget. The source is unchanged.",

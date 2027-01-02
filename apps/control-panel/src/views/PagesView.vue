@@ -5,7 +5,9 @@ import { useI18n } from "vue-i18n";
 import { Ellipsis, GripVertical, Home, Plus } from "lucide-vue-next";
 import type { MiroliConfiguration, PageConfiguration } from "@miroli/shared";
 import { panelContextKey } from "../context.js";
-import { usePanelStore, type ExpectedVersion } from "../stores/panel.js";
+import { usePanelStore, type ConfirmedDoc, type ExpectedVersion } from "../stores/panel.js";
+import { displayValue, fetchFreshDoc, threeWayMerge, type MergeConflict } from "../lib/merge.js";
+import { editAllowed } from "../lib/guard.js";
 import PageThumbnail from "../components/PageThumbnail.vue";
 import {
   duplicatePage,
@@ -25,7 +27,14 @@ const { t } = useI18n();
 const canEdit = computed(() => (ctx.isOwner.value || ctx.isPanel.value) && store.config !== null);
 const writeBlocked = computed(() => (ctx.readyStatus.value?.writeObstacles.length ?? 0) > 0);
 const formsDisabled = computed(
-  () => store.saving || !ctx.commandsEnabled.value || writeBlocked.value,
+  () =>
+    !editAllowed({
+      canEditRole: canEdit.value,
+      connected: ctx.connectionState.value === "connected",
+      accessPending: ctx.accessCheckPending.value,
+      saving: store.saving,
+      writeBlocked: writeBlocked.value,
+    }),
 );
 function docVersion(): ExpectedVersion | null {
   return store.doc ? { generationId: store.doc.generationId, revision: store.doc.revision } : null;
@@ -43,6 +52,11 @@ const rotBaseValues = ref({ enabled: false, h: 0, m: 0, s: 30 });
 const rotBaseVersion = ref<ExpectedVersion | null>(null);
 const rotError = ref<string | null>(null);
 const rotConflict = ref(false);
+const rotConflictInfo = ref<{
+  fresh: ConfirmedDoc;
+  merged: { enabled: boolean; intervalSeconds: number };
+  conflicts: MergeConflict[];
+} | null>(null);
 const rotDirty = computed(
   () =>
     rotEnabled.value !== rotBaseValues.value.enabled ||
@@ -62,6 +76,7 @@ function initRotation(force = false) {
   rotBaseValues.value = { enabled: cfg.pageRotation.enabled, h: p.h, m: p.m, s: p.s };
   rotBaseVersion.value = docVersion();
   rotConflict.value = false;
+  rotConflictInfo.value = null;
   rotError.value = null;
 }
 watch(
@@ -71,8 +86,10 @@ watch(
 );
 
 async function saveRotation() {
+  if (formsDisabled.value) return;
   rotError.value = null;
   rotConflict.value = false;
+  rotConflictInfo.value = null;
   const total = joinSeconds(rotH.value, rotM.value, rotS.value);
   if (total === null || !validInterval(total)) {
     rotError.value = t("errors.invalid");
@@ -100,7 +117,63 @@ async function saveRotation() {
     rotError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
   }
 }
-function rereadRotation() {
+async function rereadRotation() {
+  const total = joinSeconds(rotH.value, rotM.value, rotS.value);
+  if (total === null) {
+    rotError.value = t("errors.invalid");
+    return;
+  }
+  const fresh = await fetchFreshDoc(ctx.panelFetch);
+  if (!fresh || !ctx.isCurrentSession()) {
+    rotError.value = t("errors.rereadFailed");
+    return;
+  }
+  const { merged, conflicts } = threeWayMerge(
+    {
+      enabled: rotBaseValues.value.enabled,
+      intervalSeconds: joinSeconds(
+        rotBaseValues.value.h,
+        rotBaseValues.value.m,
+        rotBaseValues.value.s,
+      ) as number,
+    },
+    { ...fresh.configuration.pageRotation },
+    { enabled: rotEnabled.value, intervalSeconds: total },
+  );
+  rotConflictInfo.value = { fresh, merged, conflicts };
+  rotError.value = null;
+}
+async function applyRotationConflict() {
+  const info = rotConflictInfo.value;
+  if (!info || formsDisabled.value) return;
+  if (!validInterval(info.merged.intervalSeconds)) {
+    rotError.value = t("errors.invalid");
+    return;
+  }
+  store.adoptDoc(info.fresh);
+  const submitted = { ...info.merged };
+  const outcome = await store.save(
+    ctx.panelFetch,
+    (draft) => {
+      draft.pageRotation = { ...submitted };
+    },
+    ctx.isCurrentSession,
+    { generationId: info.fresh.generationId, revision: info.fresh.revision },
+  );
+  if (outcome === "saved") {
+    rotConflictInfo.value = null;
+    rotConflict.value = false;
+    initRotation(true);
+  } else {
+    rotConflict.value = outcome === "conflict";
+    rotError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  }
+}
+function discardRotationConflict() {
+  const info = rotConflictInfo.value;
+  if (!info) return;
+  store.adoptDoc(info.fresh);
+  rotConflictInfo.value = null;
   initRotation(true);
 }
 
@@ -118,6 +191,22 @@ const menuTargetGone = computed(
 const renameDraft = ref("");
 const menuError = ref<string | null>(null);
 const menuConflict = ref(false);
+const menuToken = ref(0);
+interface MenuSnapshot {
+  name: string;
+  auto: boolean;
+  inherit: boolean;
+  h: number;
+  m: number;
+  s: number;
+  interval: number | null;
+}
+const menuSnapshot = ref<MenuSnapshot | null>(null);
+const menuConflictInfo = ref<{
+  fresh: ConfirmedDoc;
+  merged: { name: string; autoEnabled: boolean; autoInterval: number | null };
+  conflicts: MergeConflict[];
+} | null>(null);
 const pageAuto = ref(true);
 const pageInherit = ref(true);
 const pageH = ref(0);
@@ -131,16 +220,41 @@ const addInvoker = ref<HTMLElement | null>(null);
 const addInputEl = ref<HTMLElement | null>(null);
 
 const menuDirty = computed(() => {
-  const page = menuPage.value;
-  if (!page) return false;
-  if (renameDraft.value.trim() !== page.name) return true;
-  if (pageAuto.value !== page.autoRotation.enabled) return true;
-  if (pageInherit.value !== (page.autoRotation.intervalSeconds === null)) return true;
-  if (!pageInherit.value && page.autoRotation.intervalSeconds !== null) {
-    return joinSeconds(pageH.value, pageM.value, pageS.value) !== page.autoRotation.intervalSeconds;
+  const snap = menuSnapshot.value;
+  if (!snap) return false;
+  if (renameDraft.value.trim() !== snap.name) return true;
+  if (pageAuto.value !== snap.auto) return true;
+  if (pageInherit.value !== snap.inherit) return true;
+  if (!pageInherit.value) {
+    return joinSeconds(pageH.value, pageM.value, pageS.value) !== snap.interval;
   }
   return false;
 });
+function snapshotFrom(page: PageConfiguration): MenuSnapshot {
+  const interval = page.autoRotation.intervalSeconds;
+  const p =
+    interval !== null ? splitSeconds(interval) : { h: pageH.value, m: pageM.value, s: pageS.value };
+  return {
+    name: page.name,
+    auto: page.autoRotation.enabled,
+    inherit: interval === null,
+    h: p.h,
+    m: p.m,
+    s: p.s,
+    interval,
+  };
+}
+function setDraftsFromFlat(v: { name: string; autoEnabled: boolean; autoInterval: number | null }) {
+  renameDraft.value = v.name;
+  pageAuto.value = v.autoEnabled;
+  pageInherit.value = v.autoInterval === null;
+  if (v.autoInterval !== null) {
+    const p = splitSeconds(v.autoInterval);
+    pageH.value = p.h;
+    pageM.value = p.m;
+    pageS.value = p.s;
+  }
+}
 
 function fillMenuFrom(page: PageConfiguration) {
   renameDraft.value = page.name;
@@ -157,50 +271,150 @@ function fillMenuFrom(page: PageConfiguration) {
 function openMenu(page: PageConfiguration, e?: Event) {
   menuInvoker.value =
     (e?.currentTarget as HTMLElement | undefined) ?? (document.activeElement as HTMLElement | null);
+  menuToken.value += 1;
   menuPageId.value = page.id;
   menuBase.value = docVersion();
   menuError.value = null;
   menuConflict.value = false;
+  menuConflictInfo.value = null;
   confirmDeletePage.value = false;
   fillMenuFrom(page);
+  menuSnapshot.value = snapshotFrom(page);
   void nextTick(() => renameInputEl.value?.focus({ preventScroll: true }));
 }
 function closeMenu(force = false) {
   if (!force && menuDirty.value && !confirmDiscard()) return;
+  menuToken.value += 1;
   menuPageId.value = null;
   menuBase.value = null;
+  menuSnapshot.value = null;
+  menuConflictInfo.value = null;
   confirmDeletePage.value = false;
   menuConflict.value = false;
   void nextTick(() => menuInvoker.value?.focus({ preventScroll: true }));
 }
-function rereadMenu() {
-  const page = menuPage.value;
-  if (!page) {
-    menuError.value = t("pages.targetGone");
-    menuConflict.value = true;
+async function rereadMenu() {
+  const id = menuPageId.value;
+  const snap = menuSnapshot.value;
+  if (!id || !snap) return;
+  const fresh = await fetchFreshDoc(ctx.panelFetch);
+  if (!fresh || !ctx.isCurrentSession()) {
+    menuError.value = t("errors.rereadFailed");
     return;
   }
-  menuBase.value = docVersion();
-  fillMenuFrom(page);
+  const freshPage = fresh.configuration.pages.find((p) => p.id === id);
+  if (!freshPage) {
+    menuSnapshot.value = null;
+    menuError.value = t("pages.targetGone");
+    return;
+  }
+  const oursInterval = pageInherit.value
+    ? null
+    : joinSeconds(pageH.value, pageM.value, pageS.value);
+  if (!pageInherit.value && oursInterval === null) {
+    menuError.value = t("errors.invalid");
+    return;
+  }
+  const { merged, conflicts } = threeWayMerge(
+    { name: snap.name, autoEnabled: snap.auto, autoInterval: snap.interval },
+    {
+      name: freshPage.name,
+      autoEnabled: freshPage.autoRotation.enabled,
+      autoInterval: freshPage.autoRotation.intervalSeconds,
+    },
+    { name: renameDraft.value.trim(), autoEnabled: pageAuto.value, autoInterval: oursInterval },
+  );
+  menuConflictInfo.value = { fresh, merged, conflicts };
   menuError.value = null;
+}
+async function applyMenuConflict() {
+  const info = menuConflictInfo.value;
+  const id = menuPageId.value;
+  if (!info || !id || formsDisabled.value) return;
+  const freshPage = info.fresh.configuration.pages.find((p) => p.id === id);
+  if (!freshPage) {
+    menuError.value = t("pages.targetGone");
+    return;
+  }
+  store.adoptDoc(info.fresh);
+  menuBase.value = { generationId: info.fresh.generationId, revision: info.fresh.revision };
+  menuSnapshot.value = snapshotFrom(freshPage);
+  setDraftsFromFlat(info.merged);
+  menuConflictInfo.value = null;
   menuConflict.value = false;
-  confirmDeletePage.value = false;
+  const merged = { ...info.merged };
+  const theirs = {
+    name: freshPage.name,
+    autoEnabled: freshPage.autoRotation.enabled,
+    autoInterval: freshPage.autoRotation.intervalSeconds,
+  };
+  if (JSON.stringify(merged) === JSON.stringify(theirs)) {
+    closeMenu(true);
+    return;
+  }
+  await apply(
+    (draft) => {
+      const p = draft.pages.find((x) => x.id === id);
+      if (p) {
+        p.name = merged.name;
+        p.autoRotation = { enabled: merged.autoEnabled, intervalSeconds: merged.autoInterval };
+      }
+    },
+    () => {
+      if (menuSnapshot.value) {
+        menuSnapshot.value = {
+          ...menuSnapshot.value,
+          name: merged.name,
+          auto: merged.autoEnabled,
+          inherit: merged.autoInterval === null,
+          interval: merged.autoInterval,
+        };
+      }
+    },
+  );
+}
+function discardMenuConflict() {
+  const info = menuConflictInfo.value;
+  const id = menuPageId.value;
+  if (!info || !id) return;
+  const freshPage = info.fresh.configuration.pages.find((p) => p.id === id);
+  store.adoptDoc(info.fresh);
+  menuConflictInfo.value = null;
+  menuConflict.value = false;
+  menuError.value = null;
+  if (freshPage) {
+    menuBase.value = { generationId: info.fresh.generationId, revision: info.fresh.revision };
+    fillMenuFrom(freshPage);
+    menuSnapshot.value = snapshotFrom(freshPage);
+  }
+  closeMenu(true);
 }
 
-async function apply(op: (draft: MiroliConfiguration) => void): Promise<boolean> {
+async function apply(
+  op: (draft: MiroliConfiguration) => void,
+  updateSnapshot?: () => void,
+): Promise<boolean> {
+  if (formsDisabled.value) return false;
   menuError.value = null;
   menuConflict.value = false;
   if (menuTargetGone.value || !menuPage.value) {
     menuError.value = t("pages.targetGone");
     return false;
   }
+  const token = menuToken.value;
   const outcome = await store.save(ctx.panelFetch, op, ctx.isCurrentSession, menuBase.value);
   if (outcome === "saved") {
-    closeMenu(true);
+    // A form reopened for another page during the flight is not ours to close.
+    if (token !== menuToken.value) return true;
+    updateSnapshot?.();
+    menuBase.value = docVersion();
+    if (!menuDirty.value) closeMenu(true);
     return true;
   }
-  menuConflict.value = outcome === "conflict";
-  menuError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  if (token === menuToken.value) {
+    menuConflict.value = outcome === "conflict";
+    menuError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  }
   return false;
 }
 
@@ -209,10 +423,15 @@ async function saveRename() {
   const name = renameDraft.value.trim();
   if (!page || !name) return;
   const id = page.id;
-  await apply((draft) => {
-    const p = draft.pages.find((x) => x.id === id);
-    if (p) p.name = name;
-  });
+  await apply(
+    (draft) => {
+      const p = draft.pages.find((x) => x.id === id);
+      if (p) p.name = name;
+    },
+    () => {
+      if (menuSnapshot.value) menuSnapshot.value = { ...menuSnapshot.value, name };
+    },
+  );
 }
 async function savePageRotation() {
   const page = menuPage.value;
@@ -228,10 +447,26 @@ async function savePageRotation() {
   }
   const id = page.id;
   const enabled = pageAuto.value;
-  await apply((draft) => {
-    const p = draft.pages.find((x) => x.id === id);
-    if (p) p.autoRotation = { enabled, intervalSeconds: interval };
-  });
+  const inherit = pageInherit.value;
+  const submitted = { h: pageH.value, m: pageM.value, s: pageS.value };
+  await apply(
+    (draft) => {
+      const p = draft.pages.find((x) => x.id === id);
+      if (p) p.autoRotation = { enabled, intervalSeconds: interval };
+    },
+    () => {
+      if (menuSnapshot.value)
+        menuSnapshot.value = {
+          ...menuSnapshot.value,
+          auto: enabled,
+          inherit,
+          interval,
+          h: submitted.h,
+          m: submitted.m,
+          s: submitted.s,
+        };
+    },
+  );
 }
 async function duplicateMenuPage() {
   const page = menuPage.value;
@@ -286,10 +521,12 @@ const addOpen = ref(false);
 const addBase = ref<ExpectedVersion | null>(null);
 const addName = ref("");
 const addError = ref<string | null>(null);
+const addConflict = ref(false);
 function openAdd(e?: Event) {
   addInvoker.value = (e?.currentTarget as HTMLElement | undefined) ?? null;
   addName.value = t("pages.newPageName");
   addError.value = null;
+  addConflict.value = false;
   addBase.value = docVersion();
   addOpen.value = true;
   void nextTick(() => addInputEl.value?.focus({ preventScroll: true }));
@@ -307,6 +544,7 @@ function closeAdd(force = false) {
   void nextTick(() => addInvoker.value?.focus({ preventScroll: true }));
 }
 async function saveAdd() {
+  if (formsDisabled.value) return;
   const name = addName.value.trim();
   if (!name) return;
   const page = newPage(name);
@@ -317,7 +555,21 @@ async function saveAdd() {
     addBase.value,
   );
   if (outcome === "saved") closeAdd(true);
-  else addError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  else {
+    addConflict.value = outcome === "conflict";
+    addError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  }
+}
+async function rereadAdd() {
+  const fresh = await fetchFreshDoc(ctx.panelFetch);
+  if (!fresh || !ctx.isCurrentSession()) {
+    addError.value = t("errors.rereadFailed");
+    return;
+  }
+  store.adoptDoc(fresh);
+  addBase.value = { generationId: fresh.generationId, revision: fresh.revision };
+  addConflict.value = false;
+  addError.value = null;
 }
 
 // ---- Select on tap (not from menu/drag); surface every failure.
@@ -462,38 +714,75 @@ const displayPages = computed<PageConfiguration[]>(() => {
       </div>
       <div v-if="rotEnabled" class="interval-row">
         <span>{{ t("pages.interval") }}</span>
-        <label
-          >{{ t("pages.hours")
-          }}<input
+        <label>
+          {{ t("pages.hours") }}
+          <input
             v-model.number="rotH"
             type="number"
             min="0"
             max="24"
             data-testid="rotation-hours"
-        /></label>
-        <label
-          >{{ t("pages.minutes")
-          }}<input
+            :disabled="store.saving"
+          />
+        </label>
+        <label>
+          {{ t("pages.minutes") }}
+          <input
             v-model.number="rotM"
             type="number"
             min="0"
             max="59"
             data-testid="rotation-minutes"
-        /></label>
-        <label
-          >{{ t("pages.seconds")
-          }}<input
+            :disabled="store.saving"
+          />
+        </label>
+        <label>
+          {{ t("pages.seconds") }}
+          <input
             v-model.number="rotS"
             type="number"
             min="0"
             max="59"
             data-testid="rotation-seconds"
-        /></label>
+            :disabled="store.saving"
+          />
+        </label>
       </div>
       <p v-if="rotEnabled && participating < 2" class="hint">
         {{ t("pages.participatingHint", { count: participating }) }}
       </p>
       <p v-if="rotError" class="error" role="alert">{{ rotError }}</p>
+      <div v-if="rotConflictInfo" class="confirm-block" data-testid="rotation-conflict-panel">
+        <p>{{ t("pages.conflictTitle") }}</p>
+        <p v-for="c in rotConflictInfo.conflicts" :key="c.path" class="hint">
+          {{
+            t("pages.conflictField", {
+              field: c.path,
+              ours: displayValue(c.ours),
+              theirs: displayValue(c.theirs),
+            })
+          }}
+        </p>
+        <div class="button-row">
+          <button
+            type="button"
+            class="primary"
+            data-testid="rotation-conflict-apply"
+            :disabled="formsDisabled"
+            @click="applyRotationConflict"
+          >
+            {{ t("pages.conflictApply") }}
+          </button>
+          <button
+            type="button"
+            class="secondary"
+            data-testid="rotation-conflict-discard"
+            @click="discardRotationConflict"
+          >
+            {{ t("pages.conflictDiscard") }}
+          </button>
+        </div>
+      </div>
       <button
         v-if="rotConflict"
         type="button"
@@ -544,8 +833,9 @@ const displayPages = computed<PageConfiguration[]>(() => {
             v-if="page.id === store.currentPageId"
             class="badge-on-mirror"
             data-testid="page-on-mirror"
-            >{{ t("pages.onMirror") }}</span
           >
+            {{ t("pages.onMirror") }}
+          </span>
         </div>
         <div class="page-meta">
           <span class="page-name">
@@ -626,6 +916,37 @@ const displayPages = computed<PageConfiguration[]>(() => {
         >
           {{ t("pages.reread") }}
         </button>
+        <div v-if="menuConflictInfo" class="confirm-block" data-testid="page-conflict-panel">
+          <p>{{ t("pages.conflictTitle") }}</p>
+          <p v-for="c in menuConflictInfo.conflicts" :key="c.path" class="hint">
+            {{
+              t("pages.conflictField", {
+                field: c.path,
+                ours: displayValue(c.ours),
+                theirs: displayValue(c.theirs),
+              })
+            }}
+          </p>
+          <div class="button-row">
+            <button
+              type="button"
+              class="primary"
+              data-testid="page-conflict-apply"
+              :disabled="formsDisabled"
+              @click="applyMenuConflict"
+            >
+              {{ t("pages.conflictApply") }}
+            </button>
+            <button
+              type="button"
+              class="secondary"
+              data-testid="page-conflict-discard"
+              @click="discardMenuConflict"
+            >
+              {{ t("pages.conflictDiscard") }}
+            </button>
+          </div>
+        </div>
         <template v-if="!confirmDeletePage && menuPage">
           <label for="rename-page">{{ t("pages.nameLabel") }}</label>
           <input
@@ -634,6 +955,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
             v-model="renameDraft"
             type="text"
             maxlength="128"
+            :disabled="store.saving"
           />
           <button
             type="button"
@@ -643,7 +965,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
               formsDisabled ||
               !menuPage ||
               !renameDraft.trim() ||
-              renameDraft.trim() === menuPage.name
+              renameDraft.trim() === (menuSnapshot?.name ?? menuPage.name)
             "
             @click="saveRename"
           >
@@ -653,7 +975,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
             type="button"
             class="secondary"
             data-testid="page-duplicate"
-            :disabled="store.saving"
+            :disabled="formsDisabled"
             @click="duplicateMenuPage"
           >
             {{ t("pages.duplicate") }}
@@ -669,28 +991,61 @@ const displayPages = computed<PageConfiguration[]>(() => {
           </button>
           <div class="row-between">
             <label for="page-auto">{{ t("pages.autoOn") }}</label>
-            <input id="page-auto" v-model="pageAuto" type="checkbox" class="switch" />
+            <input
+              id="page-auto"
+              v-model="pageAuto"
+              type="checkbox"
+              class="switch"
+              :disabled="store.saving"
+            />
           </div>
           <div class="row-between">
             <label for="page-inherit">{{ t("pages.inheritInterval") }}</label>
-            <input id="page-inherit" v-model="pageInherit" type="checkbox" class="switch" />
+            <input
+              id="page-inherit"
+              v-model="pageInherit"
+              type="checkbox"
+              class="switch"
+              :disabled="store.saving"
+            />
           </div>
           <div v-if="pageAuto && !pageInherit" class="interval-row">
-            <label
-              >{{ t("pages.hours") }}<input v-model.number="pageH" type="number" min="0" max="24"
-            /></label>
-            <label
-              >{{ t("pages.minutes") }}<input v-model.number="pageM" type="number" min="0" max="59"
-            /></label>
-            <label
-              >{{ t("pages.seconds") }}<input v-model.number="pageS" type="number" min="0" max="59"
-            /></label>
+            <label>
+              {{ t("pages.hours") }}
+              <input
+                v-model.number="pageH"
+                type="number"
+                min="0"
+                max="24"
+                :disabled="store.saving"
+              />
+            </label>
+            <label>
+              {{ t("pages.minutes") }}
+              <input
+                v-model.number="pageM"
+                type="number"
+                min="0"
+                max="59"
+                :disabled="store.saving"
+              />
+            </label>
+            <label>
+              {{ t("pages.seconds") }}
+              <input
+                v-model.number="pageS"
+                type="number"
+                min="0"
+                max="59"
+                :disabled="store.saving"
+              />
+            </label>
           </div>
           <button
             type="button"
             class="secondary"
             data-testid="page-rotation-save"
-            :disabled="store.saving"
+            :disabled="formsDisabled"
             @click="savePageRotation"
           >
             {{ t("common.save") }}
@@ -700,7 +1055,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
               type="button"
               class="secondary"
               data-testid="page-move-up"
-              :disabled="store.saving"
+              :disabled="formsDisabled"
               @click="moveMenuPage(-1)"
             >
               {{ t("pages.moveUp") }}
@@ -709,7 +1064,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
               type="button"
               class="secondary"
               data-testid="page-move-down"
-              :disabled="store.saving"
+              :disabled="formsDisabled"
               @click="moveMenuPage(1)"
             >
               {{ t("pages.moveDown") }}
@@ -720,7 +1075,7 @@ const displayPages = computed<PageConfiguration[]>(() => {
             type="button"
             class="secondary danger"
             data-testid="page-delete"
-            :disabled="store.saving"
+            :disabled="formsDisabled"
             @click="confirmDeletePage = true"
           >
             {{ t("pages.delete") }}
@@ -779,12 +1134,28 @@ const displayPages = computed<PageConfiguration[]>(() => {
         <h2>{{ t("pages.add") }}</h2>
         <p v-if="addError" class="error" role="alert">{{ addError }}</p>
         <label for="new-page-name">{{ t("pages.nameLabel") }}</label>
-        <input id="new-page-name" ref="addInputEl" v-model="addName" type="text" maxlength="128" />
+        <input
+          id="new-page-name"
+          ref="addInputEl"
+          v-model="addName"
+          type="text"
+          maxlength="128"
+          :disabled="store.saving"
+        />
+        <button
+          v-if="addConflict"
+          type="button"
+          class="secondary"
+          data-testid="page-add-reread"
+          @click="rereadAdd"
+        >
+          {{ t("pages.reread") }}
+        </button>
         <button
           type="button"
           class="primary"
           data-testid="page-add-save"
-          :disabled="store.saving || !addName.trim()"
+          :disabled="formsDisabled || !addName.trim()"
           @click="saveAdd"
         >
           {{ t("common.save") }}
