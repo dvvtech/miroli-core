@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { MiroliConfiguration } from "@miroli/shared";
-import type { ConfigurationValidationIssue } from "./errors.js";
 import {
   loadConfiguration,
   type ConfigurationLoadReady,
@@ -19,17 +18,44 @@ export interface ConfigurationVersion {
   generationId: string;
   revision: number;
 }
+/**
+ * Outcome of the content-dependent authorization hook (MC-004A-R1):
+ * `invalid` carries stable widget-validation issues, never content.
+ * A plain boolean is still accepted for compatibility (`true` allows,
+ * `false` forbids).
+ */
+export type SaveAuthorization =
+  | { outcome: "allow" }
+  | { outcome: "forbidden" }
+  | { outcome: "invalid"; issues: Array<{ code: string; path: string }> };
+
+export type SaveAuthorizeHook = (
+  current: MiroliConfiguration,
+  candidate: MiroliConfiguration,
+) => SaveAuthorization | boolean;
+
 export interface SaveRequest {
   expected: ConfigurationVersion;
   candidate: unknown;
   /**
-   * Optional synchronous authorization re-check, invoked inside the
-   * manager queue with the still-current configuration immediately
-   * before the write (MC-004A). Returning false rejects the save as
-   * `forbidden` without touching storage; this closes the race between
-   * a transport-level permission check and a concurrent revocation.
+   * Operation-level permission re-check (MC-004A-R1), invoked
+   * synchronously inside the manager queue — after the queue wait and
+   * before any version facts or document are returned, and once more
+   * after a committed write before its snapshot is handed back.
+   * Returning false rejects as `forbidden` without disclosing the
+   * current version or document. The acceptance point of a write is
+   * the start of `storage.replace`: a revocation after that cannot
+   * un-commit it, but the caller still receives no protected data.
    */
-  authorize?: ((current: MiroliConfiguration) => boolean) | undefined;
+  checkAccess?: (() => boolean) | undefined;
+  /**
+   * Content-dependent authorization (admin-section diffs, widget
+   * settings), invoked inside the queue with the still-current
+   * configuration and the parsed candidate only after the expected
+   * version pair matched — so a stale caller always sees `conflict`,
+   * never a content-derived `forbidden`/`invalid`.
+   */
+  authorize?: SaveAuthorizeHook | undefined;
 }
 export interface ReadySnapshot {
   status: "ready";
@@ -53,7 +79,12 @@ export type ConfigurationSnapshot =
   | { status: "uninitialized" }
   | ManagerLoadResult
   | { status: "recovery"; code: "commit-uncertain"; diagnostic?: Uncertainty };
-type Invalid = { status: "invalid"; issues: Pick<ConfigurationValidationIssue, "code" | "path">[] };
+type Invalid = {
+  status: "invalid";
+  // Widget-validation hooks add their own stable codes beyond the
+  // structural validator's enum, so the wire type is plain strings.
+  issues: Array<{ code: string; path: string }>;
+};
 export type SaveResult =
   | { status: "saved" | "unchanged"; snapshot: ReadySnapshot }
   | { status: "conflict"; current: ConfigurationVersion }
@@ -67,9 +98,25 @@ type Prepared =
       status: "valid";
       expected: ConfigurationVersion;
       candidate: MiroliConfiguration;
-      authorize?: ((current: MiroliConfiguration) => boolean) | undefined;
+      checkAccess?: (() => boolean) | undefined;
+      authorize?: SaveAuthorizeHook | undefined;
     }
   | Invalid;
+
+function runCheckAccess(checkAccess: (() => boolean) | undefined): boolean {
+  if (checkAccess === undefined) return true;
+  try {
+    return checkAccess() === true;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeAuthorization(result: SaveAuthorization | boolean): SaveAuthorization {
+  if (result === true) return { outcome: "allow" };
+  if (result === false) return { outcome: "forbidden" };
+  return result;
+}
 function prepare(request: SaveRequest): Prepared {
   try {
     const expected = request.expected;
@@ -96,11 +143,13 @@ function prepare(request: SaveRequest): Prepared {
     if (parsed.value.revision !== revision)
       return { status: "invalid", issues: [{ code: "invalid_value", path: "revision" }] };
     const authorize = request.authorize;
+    const checkAccess = request.checkAccess;
     return {
       status: "valid",
       expected: { generationId, revision },
       candidate: parsed.value,
       ...(typeof authorize === "function" ? { authorize } : {}),
+      ...(typeof checkAccess === "function" ? { checkAccess } : {}),
     };
   } catch {
     return { status: "invalid", issues: [{ code: "invalid_value", path: "$" }] };
@@ -234,20 +283,31 @@ export class ConfigurationManager {
     if (state.lastLoad.writeObstacles.length) return { status: "write-blocked" };
     if (input.status === "invalid") return input;
     const { generationId, revision } = state.version;
+    // MC-004A-R1 F2/F3 ordering inside the queue, all synchronous until
+    // the write: operation access first (a revoked caller learns
+    // neither the current version nor the document), then the version
+    // pair (a stale caller gets `conflict`, never content-derived
+    // errors), then content-dependent authorization on that agreed
+    // snapshot, then the unchanged shortcut.
+    if (!runCheckAccess(input.checkAccess)) return { status: "forbidden" };
     if (input.expected.generationId !== generationId || input.expected.revision !== revision)
       return { status: "conflict", current: { ...state.version } };
+    if (input.authorize !== undefined) {
+      let authorization: SaveAuthorization;
+      try {
+        authorization = normalizeAuthorization(
+          input.authorize(structuredClone(state.configuration), structuredClone(input.candidate)),
+        );
+      } catch {
+        authorization = { outcome: "forbidden" };
+      }
+      if (authorization.outcome === "forbidden") return { status: "forbidden" };
+      if (authorization.outcome === "invalid")
+        return { status: "invalid", issues: authorization.issues };
+    }
     if (isDeepStrictEqual(input.candidate, state.configuration))
       return { status: "unchanged", snapshot: structuredClone(state) };
     if (revision === Number.MAX_SAFE_INTEGER) return { status: "revision-overflow" };
-    if (input.authorize !== undefined) {
-      let allowed: boolean;
-      try {
-        allowed = input.authorize(structuredClone(state.configuration)) === true;
-      } catch {
-        allowed = false;
-      }
-      if (!allowed) return { status: "forbidden" };
-    }
     const next = { ...input.candidate, revision: revision + 1 };
     let written: ConfigurationWriteResult;
     try {
@@ -276,6 +336,10 @@ export class ConfigurationManager {
           }
         }
         this.#notifyStateChange();
+        // MC-004A-R1 F2: the write was accepted at `storage.replace`
+        // above and cannot be un-committed, but a caller revoked while
+        // it was in flight must not receive the protected snapshot.
+        if (!runCheckAccess(input.checkAccess)) return { status: "forbidden" };
         return { status: "saved", snapshot: structuredClone(this.#state) };
       }
     }

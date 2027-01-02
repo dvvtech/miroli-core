@@ -57,5 +57,7 @@ export {
   type ReadySnapshot,
   type ManagerLoadResult,
   type ConfigurationSnapshot,
+  type SaveAuthorization,
+  type SaveAuthorizeHook,
   type SaveResult,
 } from "./manager.js";

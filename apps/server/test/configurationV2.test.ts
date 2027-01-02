@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -13,6 +13,8 @@ import {
   PRIMARY_FILE_NAME,
   BACKUP_FILE_NAME,
 } from "../src/configuration/index.js";
+import { ConfigurationManager } from "../src/configuration/index.js";
+import { checkDataCompatibility } from "../src/deployment/deployLogic.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -236,5 +238,164 @@ describe("v1 → v2 migration (MC-004A)", () => {
     const result = await loadConfiguration(new ConfigurationStorage(dir, { fileSystem }));
     expect(result).toMatchObject({ status: "recovery", code: "write-not-committed" });
     expect(await readFile(join(dir, PRIMARY_FILE_NAME))).toEqual(v1Bytes);
+  });
+});
+
+// MC-004A-R1 F4: manual rollback v2 → v1 on isolated temporary data.
+// The pre-MC-004A binary is modelled exactly as its loader was wired
+// then: target schema 1 with only the v1 validator and no migration
+// steps. Real release switching/installation is NOT performed; the
+// deployment compatibility gate is the production function itself.
+describe("MC-004A-R1 F4: full v1 → v2 → v1 rollback cycle on temporary data", () => {
+  const v1OnlyLoader = {
+    targetSchemaVersion: 1,
+    validators: { 1: parseConfigurationV1 },
+    migrations: {},
+  } as const;
+
+  async function releaseDir(supported: number[]): Promise<string> {
+    const dir = await tempDir();
+    await writeFile(
+      join(dir, "release.json"),
+      JSON.stringify({ supportedSchemaVersions: supported }),
+      "utf8",
+    );
+    return dir;
+  }
+
+  async function migratedDir(): Promise<{
+    dir: string;
+    v1Bytes: Buffer;
+    archiveName: string;
+  }> {
+    const dir = await tempDir();
+    const v1Bytes = Buffer.from(`${JSON.stringify(v1Document(), null, 2)}\n`, "utf8");
+    await writeFile(join(dir, PRIMARY_FILE_NAME), v1Bytes);
+    const loaded = await loadConfiguration(new ConfigurationStorage(dir));
+    expect(loaded).toMatchObject({ status: "ready", migrated: true, schemaVersion: 2 });
+    const archives = (await readdir(dir)).filter((n) => n.startsWith("miroli.pre-v2-migration."));
+    expect(archives).toHaveLength(1);
+    return { dir, v1Bytes, archiveName: archives[0]! };
+  }
+
+  it("negative: restoring only miroli.json from the archive leaves a v2 .bak as a write obstacle, archive untouched", async () => {
+    const { dir, v1Bytes, archiveName } = await migratedDir();
+    // One real v2 save: .bak now holds the migrated v2 document.
+    const manager = new ConfigurationManager(new ConfigurationStorage(dir));
+    const loaded = await manager.load({ allowInitialization: false });
+    expect(loaded.status).toBe("ready");
+    if (loaded.status !== "ready") return;
+    const candidate = structuredClone(loaded.configuration);
+    candidate.device.name = "V2 edit";
+    const saved = await manager.save({ expected: { ...loaded.version }, candidate });
+    expect(saved.status).toBe("saved");
+    const backupSchema = JSON.parse(await readFile(join(dir, BACKUP_FILE_NAME), "utf8")) as {
+      schemaVersion: number;
+    };
+    expect(backupSchema.schemaVersion).toBe(2);
+
+    // The old, incomplete rollback recipe: only the primary is restored.
+    await writeFile(join(dir, PRIMARY_FILE_NAME), v1Bytes);
+    const result = await loadConfiguration(new ConfigurationStorage(dir), v1OnlyLoader);
+    expect(result).toMatchObject({ status: "ready", migrated: false, schemaVersion: 1 });
+    if (result.status === "ready") {
+      expect(result.writeObstacles).toContainEqual(
+        expect.objectContaining({ code: "backup-unsupported-version", role: "backup" }),
+      );
+    }
+    expect(await readFile(join(dir, archiveName))).toEqual(v1Bytes);
+  });
+
+  it("full cycle: two v2 saves → gate blocks v1-only release → compatible v1 pair loads clean → saved v2 pair restores losslessly", async () => {
+    const { dir, v1Bytes, archiveName } = await migratedDir();
+    const v1Release = await releaseDir([1]);
+    const v2Release = await releaseDir([1, 2]);
+
+    // Two real manager saves on top of the migration.
+    const manager = new ConfigurationManager(new ConfigurationStorage(dir));
+    const loaded = await manager.load({ allowInitialization: false });
+    if (loaded.status !== "ready") throw new Error("expected ready");
+    const edit1 = structuredClone(loaded.configuration);
+    edit1.device.name = "V2 edit 1";
+    const save1 = await manager.save({ expected: { ...loaded.version }, candidate: edit1 });
+    expect(save1.status).toBe("saved");
+    if (save1.status !== "saved") return;
+    const edit2 = structuredClone(save1.snapshot.configuration);
+    edit2.pages[0]!.name = "V2 page edit 2";
+    const save2 = await manager.save({ expected: { ...save1.snapshot.version }, candidate: edit2 });
+    expect(save2.status).toBe("saved");
+    if (save2.status !== "saved") return;
+    expect(save2.snapshot.configuration.revision).toBe(4);
+
+    // The deployment gate refuses a v1-only release over v2 data,
+    // before any switch (production function, real manifest files).
+    expect(() => checkDataCompatibility(dir, v1Release)).toThrow(/not supported/);
+    expect(checkDataCompatibility(dir, v2Release)).toEqual({ schemaVersion: 2 });
+
+    // Preserve the current v2 pair aside, byte-exactly, before any change.
+    const savedPairDir = await tempDir();
+    await mkdir(join(savedPairDir, "pair"), { recursive: true });
+    const savedPrimary = await readFile(join(dir, PRIMARY_FILE_NAME));
+    const savedBackup = await readFile(join(dir, BACKUP_FILE_NAME));
+    await writeFile(join(savedPairDir, "pair", PRIMARY_FILE_NAME), savedPrimary);
+    await writeFile(join(savedPairDir, "pair", BACKUP_FILE_NAME), savedBackup);
+    expect(parseConfiguration(JSON.parse(savedPrimary.toString("utf8")) as unknown).success).toBe(
+      true,
+    );
+
+    // Choose the concrete archive by listing and verifying it (no
+    // wildcard substitution): exact pre-migration v1 bytes, valid v1.
+    const candidates = (await readdir(dir)).filter((n) => n.startsWith("miroli.pre-v2-migration."));
+    expect(candidates).toEqual([archiveName]);
+    const archiveBytes = await readFile(join(dir, archiveName));
+    expect(archiveBytes).toEqual(v1Bytes);
+    expect(parseConfigurationV1(JSON.parse(archiveBytes.toString("utf8")) as unknown).success).toBe(
+      true,
+    );
+
+    // Prepare a compatible v1 pair: BOTH files from the verified archive.
+    await writeFile(join(dir, PRIMARY_FILE_NAME), archiveBytes);
+    await writeFile(join(dir, BACKUP_FILE_NAME), archiveBytes);
+    expect(checkDataCompatibility(dir, v1Release)).toEqual({ schemaVersion: 1 });
+
+    // The modelled v1 loader accepts the pair with no write obstacles.
+    const v1Loaded = await loadConfiguration(new ConfigurationStorage(dir), v1OnlyLoader);
+    expect(v1Loaded).toMatchObject({
+      status: "ready",
+      migrated: false,
+      schemaVersion: 1,
+      warnings: [],
+      writeObstacles: [],
+    });
+
+    // Isolated-copy trial write through the loader's own storage
+    // publication: with the primary removed, the v1 loader restores it
+    // from the backup (a real write in the copy only).
+    const copyDir = await tempDir();
+    await writeFile(join(copyDir, PRIMARY_FILE_NAME), archiveBytes);
+    await writeFile(join(copyDir, BACKUP_FILE_NAME), archiveBytes);
+    await rm(join(copyDir, PRIMARY_FILE_NAME));
+    const trial = await loadConfiguration(new ConfigurationStorage(copyDir), v1OnlyLoader);
+    expect(trial).toMatchObject({ status: "ready", source: "recovery", schemaVersion: 1 });
+    expect(await readFile(join(copyDir, PRIMARY_FILE_NAME))).toEqual(archiveBytes);
+
+    // Rollback failure path: restoring the saved v2 pair brings back
+    // every v2 edit; the archive was never modified by any loader.
+    await writeFile(join(dir, PRIMARY_FILE_NAME), savedPrimary);
+    await writeFile(join(dir, BACKUP_FILE_NAME), savedBackup);
+    const restored = await loadConfiguration(new ConfigurationStorage(dir));
+    expect(restored).toMatchObject({
+      status: "ready",
+      migrated: false,
+      schemaVersion: 2,
+      writeObstacles: [],
+    });
+    if (restored.status === "ready") {
+      expect(restored.configuration.revision).toBe(4);
+      expect(restored.configuration.device.name).toBe("V2 edit 1");
+      expect(restored.configuration.pages[0]?.name).toBe("V2 page edit 2");
+    }
+    expect(await readFile(join(dir, archiveName))).toEqual(v1Bytes);
+    expect(checkDataCompatibility(dir, v2Release)).toEqual({ schemaVersion: 2 });
   });
 });

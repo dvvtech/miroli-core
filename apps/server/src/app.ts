@@ -50,7 +50,6 @@ import {
   ConfigurationManager,
   ConfigurationStorage,
   panelChangesAdminSections,
-  parseConfiguration,
   resolveDataDir,
   validateCandidateWidgets,
 } from "./configuration/index.js";
@@ -761,47 +760,47 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
         revision: number;
         configuration: unknown;
       };
-      // Pre-validate widgets against the registry (fast, precise codes);
-      // the manager guard below re-runs every check inside its queue so
-      // a concurrent revocation or role change cannot slip a write past.
-      const parsed = parseConfiguration(configuration);
-      if (parsed.success) {
-        const now = configurationManager.getSnapshot();
-        if (now.status === "ready") {
-          const widgetIssues = validateCandidateWidgets(now.configuration, parsed.value);
-          if (widgetIssues.length > 0) {
-            return sendApiError(reply, "invalid", 422, { issues: widgetIssues });
-          }
-          const principal = accessService.authenticate(secret);
-          if (
-            principal.kind === "device" &&
-            principal.role === "panel" &&
-            panelChangesAdminSections(now.configuration, parsed.value)
-          ) {
-            return sendApiError(reply, "forbidden", 403);
-          }
-        }
-      }
-      const authorize = (current: MiroliConfiguration): boolean => {
+      // MC-004A-R1 F2/F3: no content-dependent pre-checks here. The
+      // manager queue re-checks operation access before disclosing any
+      // version, then the version pair, then — on that agreed snapshot —
+      // widgets and admin sections. Widget problems stay `invalid`
+      // (422), admin-section changes by a panel stay `forbidden`.
+      const canWrite = (): boolean => hasAccess(request, "configuration.write");
+      const authorize = (
+        current: MiroliConfiguration,
+        candidate: MiroliConfiguration,
+      ):
+        | { outcome: "allow" }
+        | { outcome: "forbidden" }
+        | { outcome: "invalid"; issues: Array<{ code: string; path: string }> } => {
+        const widgetIssues = validateCandidateWidgets(current, candidate);
+        if (widgetIssues.length > 0) return { outcome: "invalid", issues: widgetIssues };
         const fresh = accessService.authenticate(secret);
-        if (!accessService.hasPermission(fresh, "configuration.write")) return false;
-        if (fresh.kind !== "device") return false;
         if (
+          fresh.kind === "device" &&
           fresh.role === "panel" &&
-          panelChangesAdminSections(current, parsed.success ? parsed.value : ({} as never))
+          panelChangesAdminSections(current, candidate)
         ) {
-          return false;
+          return { outcome: "forbidden" };
         }
-        if (parsed.success && validateCandidateWidgets(current, parsed.value).length > 0) {
-          return false;
-        }
-        return true;
+        return { outcome: "allow" };
       };
       const result = await configurationManager.save({
         expected: { generationId, revision },
         candidate: configuration,
+        checkAccess: canWrite,
         authorize,
       });
+      // Re-verify after the asynchronous wait before any protected
+      // data (document or version facts) leaves this handler.
+      if (
+        (result.status === "saved" ||
+          result.status === "unchanged" ||
+          result.status === "conflict") &&
+        !canWrite()
+      ) {
+        return sendApiError(reply, "forbidden", 403);
+      }
       reply.header("Cache-Control", "no-store");
       switch (result.status) {
         case "saved":
