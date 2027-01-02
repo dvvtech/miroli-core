@@ -412,9 +412,18 @@ function assertTrackerCleanExceptStoppedSocket(t: Tracker, label: string): numbe
   // expected disconnect evidence — classify and count them, keep every
   // other failed request / console error as a failure.
   const isExpected = (entry: string): boolean =>
-    entry.includes("/socket.io/") && entry.includes("ERR_CONNECTION_REFUSED");
+    (entry.includes("/socket.io/") && entry.includes("ERR_CONNECTION_REFUSED")) ||
+    // MC-004B panel re-reads pages/configuration on (re)connect; during the
+    // forced recovery stop the backend answers 503 not-ready for both.
+    (entry.startsWith("503 ") &&
+      (entry.includes("/api/v1/pages/current") || entry.endsWith("/api/v1/configuration")));
   const expectedFailed = t.failed.filter(isExpected);
-  const expectedConsole = t.consoleErrors.filter((e) => e.includes("ERR_CONNECTION_REFUSED"));
+  const expectedConsole = t.consoleErrors.filter(
+    (e) =>
+      e.includes("ERR_CONNECTION_REFUSED") ||
+      // Browser console echoes of the classified recovery 503 responses.
+      e.includes("503 (Service Unavailable)"),
+  );
   const unexpectedFailed = t.failed.filter((e) => !isExpected(e));
   const unexpectedConsole = t.consoleErrors.filter((e) => !expectedConsole.includes(e));
   assert(t.external.length === 0, `${label}: external requests ${JSON.stringify(t.external)}`);
@@ -693,6 +702,7 @@ async function main(): Promise<number> {
   const i2Scenarios: ScenarioResult[] = [];
   const i3Scenarios: ScenarioResult[] = [];
   const i3rScenarios: ScenarioResult[] = [];
+  const b004Scenarios: ScenarioResult[] = [];
   const tempDirs: string[] = [];
   const backends = new Set<Backend>();
   let browser: Browser | undefined;
@@ -789,6 +799,32 @@ async function main(): Promise<number> {
       const detail =
         err === timeout ? `${base} at step ${currentStep}` : `${base} (step ${currentStep})`;
       i3rScenarios.push({ name, pass: false, durationMs: Date.now() - started, detail });
+      console.log(`FAIL ${name}: ${detail}`);
+      if (err === timeout) throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function bScenario(
+    name: string,
+    fn: (step: (label: string) => void) => Promise<string>,
+  ): Promise<void> {
+    const started = Date.now();
+    let currentStep = "start";
+    const timeout = new Error(name + ": scenario deadline exceeded");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(timeout), 240_000);
+      });
+      const detail = await Promise.race([fn((label) => (currentStep = label)), deadline]);
+      b004Scenarios.push({ name, pass: true, durationMs: Date.now() - started, detail });
+      console.log(`PASS ${name} (${Date.now() - started}ms) ${detail}`);
+    } catch (err) {
+      const base = err instanceof Error ? err.message : String(err);
+      const detail =
+        err === timeout ? `${base} at step ${currentStep}` : `${base} (step ${currentStep})`;
+      b004Scenarios.push({ name, pass: false, durationMs: Date.now() - started, detail });
       console.log(`FAIL ${name}: ${detail}`);
       if (err === timeout) throw err;
     } finally {
@@ -1685,6 +1721,9 @@ async function main(): Promise<number> {
         const panel = await ctx.newPage();
         const panelTracker = attachTracker(panel, backend.origin);
         await panel.goto(`${backend.origin}/`, { waitUntil: "domcontentloaded" });
+        await panel.evaluate(() => {
+          window.location.hash = "#/settings";
+        });
         const seqBeforeTest = backend.built.displayStateService.getSnapshot().sequence;
         const btn = panel.getByRole("button", { name: "Проверить экран" });
         await btn.waitFor({ state: "visible", timeout: 15_000 });
@@ -2006,6 +2045,9 @@ async function main(): Promise<number> {
 
         // The authorized panel UI becomes usable in that same context.
         await panelPage.reload({ waitUntil: "domcontentloaded" });
+        await panelPage.evaluate(() => {
+          window.location.hash = "#/settings";
+        });
         await panelPage
           .getByRole("button", { name: "Проверить экран" })
           .waitFor({ state: "visible", timeout: 15_000 });
@@ -2087,6 +2129,11 @@ async function main(): Promise<number> {
       ownerPage: Page;
       close: () => Promise<void>;
     }
+    async function goPanelSettings(page: Page): Promise<void> {
+      await page.evaluate(() => {
+        window.location.hash = "#/settings";
+      });
+    }
     async function redeemViaForm(
       panelOrigin: string,
       pin: string,
@@ -2106,6 +2153,7 @@ async function main(): Promise<number> {
         await page.waitForURL("**/display/", { timeout: 20_000 });
         await waitSnap(page, "additional display clock", () => true, 20_000);
       } else {
+        await goPanelSettings(page);
         await page
           .locator('[data-testid="devices-section"]')
           .waitFor({ state: "visible", timeout: 20_000 });
@@ -2122,6 +2170,7 @@ async function main(): Promise<number> {
       role: "panel" | "display",
       previousPin?: string,
     ): Promise<string> {
+      await goPanelSettings(world.ownerPage);
       await world.ownerPage.locator(`input[type="radio"][value="${role}"]`).check();
       await world.ownerPage.locator('[data-testid="invite-create"]').click();
       await world.ownerPage
@@ -2212,6 +2261,7 @@ async function main(): Promise<number> {
         try {
           step("reload the owner panel");
           await world.ownerPage.reload({ waitUntil: "domcontentloaded" });
+          await goPanelSettings(world.ownerPage);
           await world.ownerPage
             .locator('[data-testid="devices-section"]')
             .waitFor({ state: "visible", timeout: 20_000 });
@@ -2233,6 +2283,7 @@ async function main(): Promise<number> {
           await world.ownerPage.goto(`http://${world.lanAddress}:${restarted.port}/`, {
             waitUntil: "domcontentloaded",
           });
+          await goPanelSettings(world.ownerPage);
           await world.ownerPage
             .locator('[data-testid="devices-section"]')
             .waitFor({ state: "visible", timeout: 20_000 });
@@ -2271,6 +2322,7 @@ async function main(): Promise<number> {
             .waitFor({ state: "visible", timeout: 20_000 });
           secondTab = await panelCtx.newPage();
           await secondTab.goto(`${world.panelOrigin}/`, { waitUntil: "domcontentloaded" });
+          await goPanelSettings(secondTab);
           await secondTab
             .locator('[data-testid="devices-section"]')
             .waitFor({ state: "visible", timeout: 20_000 });
@@ -2570,6 +2622,255 @@ async function main(): Promise<number> {
       },
     );
 
+    /* --------------------------- MC-004B scenarios ------------------------------ */
+    await bScenario("MC004B-01 pages CRUD, preview, persistence, 320px", async (step) => {
+      const world = await startI3World(step);
+      const page = world.ownerPage;
+      try {
+        const initialCount = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          const b = (await r.json()) as { configuration: { pages: unknown[] } };
+          return b.configuration.pages.length;
+        });
+        step("arrows shown only with several pages; preview opens and closes");
+        await page.evaluate(() => {
+          window.location.hash = "#/";
+        });
+        await page
+          .locator('[data-testid="mirror-thumb"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const expectedArrows = initialCount > 1 ? 1 : 0;
+        assert(
+          (await page.locator('[data-testid="page-next"]').count()) === expectedArrows,
+          "next arrow presence does not match page count",
+        );
+        assert(
+          (await page.locator('[data-testid="page-prev"]').count()) === expectedArrows,
+          "prev arrow presence does not match page count",
+        );
+        await page.locator('[data-testid="preview-open"]').click();
+        await page
+          .locator('[data-testid="preview-close"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await page.locator('[data-testid="preview-close"]').click();
+        step("create a page through the sheet");
+        await page.evaluate(() => {
+          window.location.hash = "#/pages";
+        });
+        await page.locator('[data-testid="page-add"]').click();
+        await page.locator("#new-page-name").fill("Утро B");
+        await page.locator('[data-testid="page-add-save"]').click();
+        await page
+          .locator('[data-testid^="page-open-"]')
+          .nth(initialCount)
+          .waitFor({ state: "visible", timeout: 20_000 });
+        step("tap the new card selects it on the mirror without a config write");
+        const before = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          return ((await r.json()) as { revision: number }).revision;
+        });
+        await page.locator('[data-testid^="page-open-"]').nth(initialCount).click();
+        await page
+          .locator('[data-testid="page-on-mirror"]')
+          .first()
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const after = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          return ((await r.json()) as { revision: number }).revision;
+        });
+        assert(before === after, "page switch wrote the configuration");
+        step("duplicate the first page from its menu");
+        await page.locator('[data-testid^="page-menu-"]').first().click();
+        await page.locator('[data-testid="page-duplicate"]').click();
+        await page
+          .locator('[data-testid^="page-open-"]')
+          .nth(initialCount + 1)
+          .waitFor({ state: "visible", timeout: 20_000 });
+        step("reload persists every page");
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.evaluate(() => {
+          window.location.hash = "#/pages";
+        });
+        await page.waitForFunction(
+          (expected) =>
+            document.querySelectorAll('[data-testid^="page-open-"]').length === expected,
+          initialCount + 2,
+          { timeout: 20_000 },
+        );
+        step("320px viewport has no horizontal page scroll");
+        await page.setViewportSize({ width: 320, height: 700 });
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - window.innerWidth,
+        );
+        assert(overflow <= 1, `horizontal overflow at 320px: ${overflow}px`);
+        await page.screenshot({ path: join(shotsDir, "mc004b-pages-320.png") });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.screenshot({ path: join(shotsDir, "mc004b-pages-390.png") });
+        return "arrow presence matches page count, fullscreen preview in-panel, create+duplicate+tap-select persisted across reload without revision change on switch, 320px no h-scroll";
+      } finally {
+        await world.close();
+      }
+    });
+
+    await bScenario("MC004B-02 two-panel conflict and guest without document", async (step) => {
+      const world = await startI3World(step);
+      let panelCtx: I3World["ownerCtx"] | undefined;
+      let guestCtx: I3World["ownerCtx"] | undefined;
+      try {
+        const pin = await createInviteViaUi(world, "panel");
+        panelCtx = (await redeemViaForm(world.panelOrigin, pin, "Панель B", false)).ctx;
+        const panelPage = panelCtx.pages()[0]!;
+        const toPages = async (p: Page) => {
+          await p.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await p
+            .locator('[data-testid^="page-open-"]')
+            .first()
+            .waitFor({ state: "visible", timeout: 20_000 });
+        };
+        step("both panels open the rename form; the second save wins");
+        await toPages(world.ownerPage);
+        await toPages(panelPage);
+        await world.ownerPage.locator('[data-testid^="page-menu-"]').first().click();
+        await world.ownerPage.locator("#rename-page").fill("Правка владельца");
+        await panelPage.locator('[data-testid^="page-menu-"]').first().click();
+        await panelPage.locator("#rename-page").fill("Правка панели");
+        await panelPage.locator('[data-testid="page-rename-save"]').click();
+        await panelPage.waitForFunction(
+          () => document.body.innerText.includes("Правка панели"),
+          undefined,
+          { timeout: 20_000 },
+        );
+        step("the stale owner save conflicts and keeps the typed form");
+        await world.ownerPage.locator('[data-testid="page-rename-save"]').click();
+        await world.ownerPage
+          .locator("text=изменилась на другом устройстве")
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const kept = await world.ownerPage.locator("#rename-page").inputValue();
+        assert(kept === "Правка владельца", "conflict lost the local form");
+        step("guest never requests the full document");
+        await goPanelSettings(world.ownerPage);
+        await world.ownerPage.locator('[data-testid="protection-off"]').click();
+        await world.ownerPage.locator('[data-testid="protection-off-confirm"]').click();
+        await world.ownerPage
+          .locator('[data-testid="protection-on"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        guestCtx = await browser!.newContext({ viewport: { width: 390, height: 844 } });
+        const guestPage = await guestCtx.newPage();
+        const docGets: string[] = [];
+        guestPage.on("request", (r) => {
+          if (r.method() === "GET" && r.url().endsWith("/api/v1/configuration"))
+            docGets.push(r.url());
+        });
+        await guestPage.goto(`${world.panelOrigin}/`, { waitUntil: "domcontentloaded" });
+        await guestPage
+          .locator('[data-testid="guest-banner"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await guestPage.evaluate(() => {
+          window.location.hash = "#/pages";
+        });
+        await guestPage
+          .locator('[data-testid^="guest-page-"]')
+          .first()
+          .waitFor({ state: "visible", timeout: 20_000 });
+        assert(docGets.length === 0, `guest requested the full document ${docGets.length}x`);
+        await goPanelSettings(world.ownerPage);
+        await world.ownerPage.locator('[data-testid="protection-on"]').click();
+        return "second panel save won, stale save got 409 conflict with form preserved, guest saw names only and never GET the configuration document";
+      } finally {
+        await guestCtx?.close().catch(() => undefined);
+        await panelCtx?.close().catch(() => undefined);
+        await world.close();
+      }
+    });
+
+    await bScenario("MC004B-03 rotation settings, EN panel, device rename", async (step) => {
+      const world = await startI3World(step);
+      const page = world.ownerPage;
+      try {
+        step("exclude all pages but the first from the cycle, then enable rotation at 5s");
+        await page.evaluate(() => {
+          window.location.hash = "#/pages";
+        });
+        await page
+          .locator('[data-testid^="page-open-"]')
+          .first()
+          .waitFor({ state: "visible", timeout: 20_000 });
+        const { pageCount, initialDeviceLanguage } = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          const b = (await r.json()) as {
+            configuration: { pages: unknown[]; device: { language: string } };
+          };
+          return {
+            pageCount: b.configuration.pages.length,
+            initialDeviceLanguage: b.configuration.device.language,
+          };
+        });
+        for (let i = pageCount - 1; i >= 1; i--) {
+          await page.locator('[data-testid^="page-menu-"]').nth(i).click();
+          await page.locator("#page-auto").uncheck();
+          await page.locator('[data-testid="page-rotation-save"]').click();
+          await page.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+        }
+        await page
+          .locator('[data-testid="rotation-enabled"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await page.locator('[data-testid="rotation-enabled"]').check();
+        await page.locator('[data-testid="rotation-seconds"]').fill("5");
+        await page.locator('[data-testid="rotation-save"]').click();
+        await page.waitForFunction(
+          () => document.body.innerText.includes("минимум две участвующие"),
+          undefined,
+          { timeout: 20_000 },
+        );
+        step("switch panel language to English without touching device language");
+        await goPanelSettings(page);
+        await page.locator('[data-testid="panel-locale"]').selectOption("en");
+        await page
+          .locator('[data-testid="nav-pages"]')
+          .getByText("Pages")
+          .waitFor({ state: "visible", timeout: 20_000 });
+        step("owner renames the mirror device; device.language is unchanged");
+        await page.locator('[data-testid="device-settings-name"]').fill("Зеркало B");
+        await page.locator('[data-testid="device-settings-save"]').click();
+        await page.waitForFunction(
+          async (expected) => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            const b = (await r.json().catch(() => null)) as {
+              configuration?: { device?: { name?: string } };
+            } | null;
+            return b?.configuration?.device?.name === expected;
+          },
+          "Зеркало B",
+          { timeout: 20_000 },
+        );
+        const device = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+          const b = (await r.json()) as {
+            configuration: { device: { name: string; language: string } };
+          };
+          return b.configuration.device;
+        });
+        assert(device.name === "Зеркало B", `device name not saved: ${device.name}`);
+        assert(
+          device.language === initialDeviceLanguage,
+          `panel EN rewrote device language: ${device.language}`,
+        );
+        await page.evaluate(() => {
+          window.location.hash = "#/";
+        });
+        await page
+          .locator('[data-testid="mirror-thumb"]')
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await page.screenshot({ path: join(shotsDir, "mc004b-mirror-wide-en.png") });
+        return "global rotation saved at the 5s bound with <2 participating hint, panel EN independent from device language, device rename persisted";
+      } finally {
+        await world.close();
+      }
+    });
+
     /* --------------------------- H5 scenarios ------------------------------ */
     {
       const rig: H5Rig = {
@@ -2632,6 +2933,12 @@ async function main(): Promise<number> {
     const i3rIds = i3rScenarios.map((s) => s.name.split(" ")[0]);
     const i3rExact =
       i3rScenarios.length === 1 && new Set(i3rIds).size === 1 && i3rIds.includes("I3R-01");
+    const failedB004 = b004Scenarios.filter((s) => !s.pass);
+    const b004Ids = b004Scenarios.map((s) => s.name.split(" ")[0]);
+    const b004Exact =
+      b004Scenarios.length === 3 &&
+      new Set(b004Ids).size === 3 &&
+      ["MC004B-01", "MC004B-02", "MC004B-03"].every((id) => b004Ids.includes(id));
     const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
     const h5Exact =
       h5Scenarios.length === 6 &&
@@ -2671,6 +2978,12 @@ async function main(): Promise<number> {
         exactSet: i3rExact,
         scenarios: i3rScenarios,
       },
+      mc004b: {
+        total: b004Scenarios.length,
+        passed: b004Scenarios.length - failedB004.length,
+        exactSet: b004Exact,
+        scenarios: b004Scenarios,
+      },
       pass:
         failedCases.length === 0 &&
         failedScenarios.length === 0 &&
@@ -2678,7 +2991,9 @@ async function main(): Promise<number> {
         failedI2.length === 0 &&
         failedI3.length === 0 &&
         failedI3r.length === 0 &&
+        failedB004.length === 0 &&
         h5Exact &&
+        b004Exact &&
         i2Exact &&
         i3Exact &&
         i3rExact &&
@@ -2708,6 +3023,10 @@ async function main(): Promise<number> {
       ),
       `I3R scenarios: ${report.i3r.passed}/1 passed (exact set: ${i3rExact})`,
       ...i3rScenarios.map(
+        (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
+      ),
+      `MC-004B scenarios: ${report.mc004b.passed}/3 passed (exact set: ${b004Exact})`,
+      ...b004Scenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
       `demo intact: ${demoIntact}`,

@@ -1,7 +1,10 @@
 import { createApp, type App as VueApp } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccessSessionResponse } from "@miroli/shared";
+import { createPinia } from "pinia";
 import App from "../src/App.vue";
+import { router } from "../src/router";
+import { createPanelI18n } from "../src/i18n";
 
 /* ------------------------------------------------------------------ */
 /* Fake Socket.IO client                                               */
@@ -324,8 +327,13 @@ function mountPanel(): HTMLElement {
   root = document.createElement("div");
   document.body.append(root);
   vi.stubGlobal("fetch", server.fetch);
+  window.location.hash = "#/settings";
   app = createApp(App);
+  app.use(createPinia());
+  app.use(createPanelI18n("ru"));
+  app.use(router);
   app.mount(root);
+  void router.push("/settings");
   return root;
 }
 

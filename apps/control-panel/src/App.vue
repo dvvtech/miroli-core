@@ -9,8 +9,11 @@ import {
   type HealthResponse,
   type ServerToClientEvents,
 } from "@miroli/shared";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref } from "vue";
 import { io, type Socket } from "socket.io-client";
+import { usePanelStore } from "./stores/panel";
+import { panelContextKey } from "./context";
+import BottomNav from "./components/BottomNav.vue";
 import {
   type AccessFetch,
   AccessApiError,
@@ -19,12 +22,9 @@ import {
 } from "./access/accessApi";
 import {
   browserSuggestedName,
-  canRenameDevice,
-  canRevokeDevice,
   formatCountdown,
   formatDateTimeRu,
   remainingMs,
-  roleLabel,
   sanitizePinInput,
   validateDeviceName,
 } from "./access/accessView";
@@ -49,6 +49,7 @@ const panelFetch: AccessFetch = (url, init) => {
   return fetch(url, { ...init, signal });
 };
 const api = createAccessApi(panelFetch);
+const panelStore = usePanelStore();
 const connectionState = ref<ConnectionState>("connecting");
 const health = ref<HealthResponse | null>(null);
 const healthError = ref<string | null>(null);
@@ -125,6 +126,7 @@ function cancelAccessRetry(): void {
 }
 
 function clearPrivateData(): void {
+  panelStore.clearAll();
   sessionEpoch += 1;
   devicesSeq += 1;
   devices.value = null;
@@ -368,7 +370,20 @@ async function enterAuthorized(): Promise<void> {
   if (socket?.connected) connectionState.value = "connected";
   const epoch = sessionEpoch;
   await loadDevices();
-  if (epoch === sessionEpoch && authorized.value) await refreshAll();
+  if (epoch !== sessionEpoch || !authorized.value) return;
+  await refreshAll();
+  if (epoch !== sessionEpoch || !authorized.value) return;
+  const isCurrent = () => epoch === sessionEpoch && authorized.value;
+  await panelStore.loadPages(panelFetch, isCurrent);
+  if ((isOwner.value || isPanel.value) && isCurrent()) {
+    await panelStore.loadDoc(panelFetch, isCurrent);
+  } else if (isCurrent()) {
+    panelStore.doc = null;
+  }
+}
+
+function panelIsCurrent(): boolean {
+  return authorized.value && !lifetime.signal.aborted;
 }
 
 /** Re-read access; when it is gone, drop stale UI data and stop the socket. */
@@ -393,6 +408,7 @@ async function refreshAccessAndData(): Promise<void> {
   }
   if (!allowed) {
     clearPrivateData();
+    panelStore.clearAll();
     configSeq += 1;
     configStatus.value = null;
     configError.value = null;
@@ -426,7 +442,23 @@ function connectSocket(): void {
   socket.on(SOCKET_EVENTS.accessChanged, () => {
     void refreshAccessAndData();
   });
+  socket.on(SOCKET_EVENTS.pageChanged, (payload) => {
+    if (panelStore.saving) {
+      panelStore.markStale();
+      return;
+    }
+    panelStore.applyPageChanged(payload);
+  });
+  socket.on(SOCKET_EVENTS.configurationChanged, (payload) => {
+    const doc = panelStore.doc;
+    if (doc && (doc.generationId !== payload.generationId || doc.revision !== payload.revision)) {
+      panelStore.markStale();
+    } else if (!doc && (isOwner.value || isPanel.value)) {
+      void panelStore.loadDoc(panelFetch, panelIsCurrent);
+    }
+  });
   function invalidatePanel(): void {
+    panelStore.clearAll();
     cancelAccessRetry();
     accessSeq += 1;
     access.value = null;
@@ -829,11 +861,87 @@ const notices = computed(() => {
 const recoveryStatus = computed(() =>
   configStatus.value?.status === "recovery" ? configStatus.value : null,
 );
+provide(panelContextKey, {
+  panelFetch,
+  isCurrentSession: panelIsCurrent,
+  authorized,
+  isOwner,
+  isPanel,
+  isGuest,
+  canManageDevices,
+  currentRole,
+  commandsEnabled,
+  connectionState,
+  accessCheckPending,
+  statusText,
+  nowTick,
+  access,
+  accessLoadState,
+  storageClosed,
+  showLoginForm,
+  pin,
+  deviceNameInput,
+  redeeming,
+  redeemError,
+  inviteClosedNotice,
+  lockoutRemaining,
+  onPinInput,
+  submitRedeem,
+  retryAccessNow,
+  backgroundRefresh,
+  actionError,
+  busyAction,
+  devices,
+  draftFor,
+  renameChanged,
+  onRenameInput,
+  submitRename,
+  pendingRevokeId,
+  confirmRevoke,
+  showRevokeOthersConfirm,
+  confirmRevokeOthers,
+  confirmLogout,
+  submitLogout,
+  inviteRole,
+  invite,
+  inviteRemaining,
+  inviteNotice,
+  submitInvite,
+  submitCancelInvite,
+  confirmProtectionOff,
+  submitProtection,
+  transfer,
+  transferRemaining,
+  panelDevices,
+  transferTargetId,
+  confirmTransfer,
+  submitProposeTransfer,
+  submitCancelTransfer,
+  submitAcceptTransfer,
+  transferFromName,
+  transferToName,
+  focusTestId,
+  health,
+  healthError,
+  configStatus,
+  configError,
+  retryNotice,
+  retrying,
+  refreshAll: () => void refreshAll(),
+  retryConfig: () => void retryConfig(),
+  lastSentAt,
+  sendTest,
+  readyStatus,
+  recoveryStatus,
+  notices,
+  recoveryMessage,
+  warningMessage,
+});
 </script>
 
 <template>
   <main class="panel">
-    <h1>Miroli</h1>
+    <h1 v-if="!authorized">Miroli</h1>
 
     <section v-if="accessLoadState === 'loading'" class="card" aria-live="polite">
       <p class="message">Проверяем доступ…</p>
@@ -948,454 +1056,9 @@ const recoveryStatus = computed(() =>
           действия недоступны.
         </p>
       </section>
-
       <p v-if="actionError" class="error card-message" role="alert">{{ actionError }}</p>
-
-      <section class="card">
-        <p class="row">
-          <span>Соединение с backend:</span>
-          <span class="status" :data-state="connectionState">{{ statusText() }}</span>
-        </p>
-        <p class="row">
-          <span>Backend:</span>
-          <span v-if="health">ok · v{{ health.version }}</span>
-          <span v-else-if="healthError" class="error">недоступен ({{ healthError }})</span>
-          <span v-else>…</span>
-        </p>
-        <button
-          type="button"
-          class="secondary"
-          :disabled="retrying || accessCheckPending"
-          @click="refreshAll"
-        >
-          Обновить состояние
-        </button>
-      </section>
-
-      <section class="card">
-        <h2>Конфигурация зеркала</h2>
-        <template v-if="readyStatus">
-          <p v-if="readyStatus.source === 'recovery'" class="message">
-            Настройки восстановлены из резервной копии.
-          </p>
-          <p v-else class="message">Настройки загружены.</p>
-          <p class="row">
-            <span>Ревизия:</span>
-            <span>{{ readyStatus.revision }}</span>
-          </p>
-          <p v-for="code in notices" :key="`w-${code}`" class="hint">
-            {{ warningMessage(code) }}
-          </p>
-          <p v-if="readyStatus.writeObstacles.length > 0" class="error">
-            Настройки загружены, сохранение заблокировано.
-          </p>
-        </template>
-        <p v-else-if="recoveryStatus" class="error">
-          {{ recoveryMessage(recoveryStatus.code) }}
-        </p>
-        <p v-else-if="!configError" class="hint">Получаем состояние конфигурации…</p>
-        <p v-if="configError" class="error">{{ configError }}</p>
-        <p v-if="retryNotice" class="hint">{{ retryNotice }}</p>
-        <button
-          v-if="configStatus?.canRetry"
-          type="button"
-          class="primary"
-          :disabled="retrying || !commandsEnabled"
-          @click="retryConfig"
-        >
-          {{ retrying ? "Загружаем настройки…" : "Повторить загрузку" }}
-        </button>
-      </section>
-
-      <section class="card">
-        <button
-          type="button"
-          class="primary"
-          data-testid="screen-test"
-          :disabled="!commandsEnabled"
-          @click="sendTest"
-        >
-          Проверить экран
-        </button>
-        <p v-if="lastSentAt" class="hint">Запрос отправлен, проверьте Display.</p>
-      </section>
-
-      <template v-if="canManageDevices">
-        <section class="card" data-testid="devices-section">
-          <h2>Устройства</h2>
-          <p v-if="devices === null" class="hint">Загружаем список устройств…</p>
-          <article v-for="device in devices ?? []" :key="device.id" class="device-card">
-            <p class="device-title">
-              <strong>{{ device.name }}</strong>
-              <span v-if="device.isCurrent" class="badge">Это устройство</span>
-            </p>
-            <p class="row">
-              <span>Роль:</span>
-              <span>{{ roleLabel(device.role) }}</span>
-            </p>
-            <p class="row">
-              <span>Подключено:</span>
-              <span>{{ formatDateTimeRu(device.createdAt) }}</span>
-            </p>
-            <p class="row">
-              <span>Последняя активность:</span>
-              <span>{{ formatDateTimeRu(device.lastActivityAt) }}</span>
-            </p>
-            <p class="row">
-              <span>Связь:</span>
-              <span>{{ device.connected ? "Сейчас подключено" : "Не подключено" }}</span>
-            </p>
-            <template v-if="canRenameDevice(currentRole!, device.isCurrent)">
-              <label :for="`rename-${device.id}`">Название устройства</label>
-              <input
-                :id="`rename-${device.id}`"
-                :data-testid="`rename-input-${device.id}`"
-                type="text"
-                maxlength="64"
-                autocomplete="off"
-                :value="draftFor(device)"
-                :disabled="busyAction !== null"
-                @input="onRenameInput(device.id, $event)"
-              />
-              <button
-                type="button"
-                class="secondary"
-                :data-testid="`rename-save-${device.id}`"
-                :disabled="!renameChanged(device) || busyAction !== null"
-                @click="submitRename(device)"
-              >
-                Сохранить название
-              </button>
-            </template>
-            <template v-if="canRevokeDevice(currentRole!, device.role, device.isCurrent)">
-              <button
-                type="button"
-                class="secondary danger"
-                :data-testid="`revoke-${device.id}`"
-                :disabled="busyAction !== null"
-                @click="pendingRevokeId = device.id"
-              >
-                Отозвать устройство
-              </button>
-              <div v-if="pendingRevokeId === device.id" class="confirm-block" role="alertdialog">
-                <p>
-                  Отозвать устройство «{{ device.name }}»? Оно потеряет доступ и для подключения
-                  потребуется новое приглашение.
-                </p>
-                <div class="button-row">
-                  <button
-                    type="button"
-                    class="danger"
-                    :data-testid="`revoke-confirm-${device.id}`"
-                    :disabled="busyAction !== null"
-                    @click="confirmRevoke(device)"
-                  >
-                    Да, отозвать
-                  </button>
-                  <button
-                    type="button"
-                    class="secondary"
-                    @click="
-                      pendingRevokeId = null;
-                      focusTestId(`revoke-${device.id}`);
-                    "
-                  >
-                    Отмена
-                  </button>
-                </div>
-              </div>
-            </template>
-          </article>
-
-          <template v-if="isOwner">
-            <h3>Добавить устройство</h3>
-            <div v-if="invite" class="confirm-block" data-testid="invite-waiting">
-              <p>
-                Ожидаем подключение: {{ roleLabel(invite.role) }}. Код и адрес показаны на экране
-                зеркала.
-              </p>
-              <p class="row">
-                <span>Осталось времени:</span>
-                <span>{{ formatCountdown(inviteRemaining) }}</span>
-              </p>
-              <p class="row">
-                <span>Осталось попыток ввода:</span>
-                <span>{{ invite.attemptsRemaining }}</span>
-              </p>
-              <button
-                type="button"
-                class="secondary"
-                data-testid="invite-cancel"
-                :disabled="busyAction !== null"
-                @click="submitCancelInvite"
-              >
-                Отменить приглашение
-              </button>
-            </div>
-            <form v-else class="form" @submit.prevent="submitInvite">
-              <label>
-                <input v-model="inviteRole" type="radio" value="panel" />
-                Панель управления — обычное управление, список устройств и переименование себя
-              </label>
-              <label>
-                <input v-model="inviteRole" type="radio" value="display" />
-                Дополнительный экран — только просмотр экрана зеркала
-              </label>
-              <button
-                type="submit"
-                class="primary"
-                data-testid="invite-create"
-                :disabled="busyAction !== null"
-              >
-                Открыть приглашение
-              </button>
-            </form>
-            <p v-if="inviteNotice" class="hint" role="status">{{ inviteNotice }}</p>
-
-            <h3>Завершить доступ остальных</h3>
-            <p class="hint">
-              Все устройства, кроме этого, потеряют доступ; для подключения потребуется новое
-              приглашение.
-            </p>
-            <button
-              v-if="!showRevokeOthersConfirm"
-              type="button"
-              class="secondary danger"
-              data-testid="revoke-others"
-              :disabled="busyAction !== null"
-              @click="showRevokeOthersConfirm = true"
-            >
-              Завершить все остальные сессии
-            </button>
-            <div v-else class="confirm-block" role="alertdialog">
-              <p>Завершить доступ всех остальных устройств?</p>
-              <div class="button-row">
-                <button
-                  type="button"
-                  class="danger"
-                  data-testid="revoke-others-confirm"
-                  :disabled="busyAction !== null"
-                  @click="confirmRevokeOthers"
-                >
-                  Да, завершить остальные
-                </button>
-                <button
-                  type="button"
-                  class="secondary"
-                  @click="
-                    showRevokeOthersConfirm = false;
-                    focusTestId('revoke-others');
-                  "
-                >
-                  Отмена
-                </button>
-              </div>
-            </div>
-          </template>
-
-          <template v-if="isPanel">
-            <button
-              v-if="!confirmLogout"
-              type="button"
-              class="secondary danger"
-              data-testid="logout"
-              :disabled="busyAction !== null"
-              @click="confirmLogout = true"
-            >
-              Выйти с этого устройства
-            </button>
-            <div v-else class="confirm-block" role="alertdialog">
-              <p>
-                Выйти и удалить доступ этого устройства? Для повторного входа понадобится новое
-                приглашение владельца.
-              </p>
-              <div class="button-row">
-                <button
-                  type="button"
-                  class="danger"
-                  data-testid="logout-confirm"
-                  :disabled="busyAction !== null"
-                  @click="submitLogout"
-                >
-                  Да, выйти
-                </button>
-                <button
-                  type="button"
-                  class="secondary"
-                  @click="
-                    confirmLogout = false;
-                    focusTestId('logout');
-                  "
-                >
-                  Отмена
-                </button>
-              </div>
-            </div>
-          </template>
-        </section>
-
-        <section v-if="isOwner" class="card" data-testid="security-section">
-          <h2>Безопасность</h2>
-          <p class="row">
-            <span>Защита доверенными устройствами:</span>
-            <span>{{ access?.protectionEnabled ? "Включена" : "Выключена" }}</span>
-          </p>
-          <template v-if="access?.protectionEnabled">
-            <p class="hint">
-              Если выключить защиту, любое устройство в локальной сети получит обычное управление
-              зеркалом без доверенного входа. Список устройств и административные действия останутся
-              только у доверенных устройств.
-            </p>
-            <button
-              v-if="!confirmProtectionOff"
-              type="button"
-              class="secondary danger"
-              data-testid="protection-off"
-              :disabled="busyAction !== null"
-              @click="confirmProtectionOff = true"
-            >
-              Выключить защиту
-            </button>
-            <div v-else class="confirm-block" role="alertdialog">
-              <p>
-                Выключить защиту для всех клиентов локальной сети? Гости сразу получат обычное
-                управление.
-              </p>
-              <div class="button-row">
-                <button
-                  type="button"
-                  class="danger"
-                  data-testid="protection-off-confirm"
-                  :disabled="busyAction !== null"
-                  @click="submitProtection(false)"
-                >
-                  Да, выключить защиту
-                </button>
-                <button
-                  type="button"
-                  class="secondary"
-                  @click="
-                    confirmProtectionOff = false;
-                    focusTestId('protection-off');
-                  "
-                >
-                  Отмена
-                </button>
-              </div>
-            </div>
-          </template>
-          <button
-            v-else
-            type="button"
-            class="primary"
-            data-testid="protection-on"
-            :disabled="busyAction !== null"
-            @click="submitProtection(true)"
-          >
-            Включить защиту
-          </button>
-        </section>
-
-        <section v-if="isOwner || isPanel" class="card" data-testid="transfer-section">
-          <h2>Передача владения</h2>
-          <template v-if="transfer && isOwner && transfer.fromDeviceId === access?.device?.id">
-            <p>
-              Предложение действует до {{ formatDateTimeRu(transfer.expiresAt) }} (осталось
-              {{ formatCountdown(transferRemaining) }}). Адресат: {{ transferToName }}.
-            </p>
-            <button
-              type="button"
-              class="secondary"
-              data-testid="transfer-cancel-owner"
-              :disabled="busyAction !== null"
-              @click="submitCancelTransfer(transfer.proposalId)"
-            >
-              Отменить предложение
-            </button>
-          </template>
-          <template v-else-if="isOwner">
-            <p class="hint">
-              Выберите доверенную панель. После её принятия вы потеряете административные права и
-              станете обычной панелью.
-            </p>
-            <label for="transfer-target">Панель для передачи владения</label>
-            <select
-              id="transfer-target"
-              v-model="transferTargetId"
-              data-testid="transfer-target"
-              :disabled="busyAction !== null || panelDevices.length === 0"
-            >
-              <option v-for="device in panelDevices" :key="device.id" :value="device.id">
-                {{ device.name }}
-              </option>
-            </select>
-            <button
-              v-if="!confirmTransfer"
-              type="button"
-              class="secondary"
-              data-testid="transfer-propose"
-              :disabled="busyAction !== null || transferTargetId === ''"
-              @click="confirmTransfer = true"
-            >
-              Предложить передачу владения
-            </button>
-            <div v-else class="confirm-block" role="alertdialog">
-              <p>
-                Передать владение выбранной панели? Вы потеряете административные права после её
-                принятия.
-              </p>
-              <div class="button-row">
-                <button
-                  type="button"
-                  class="danger"
-                  data-testid="transfer-propose-confirm"
-                  :disabled="busyAction !== null"
-                  @click="submitProposeTransfer"
-                >
-                  Да, предложить передачу
-                </button>
-                <button
-                  type="button"
-                  class="secondary"
-                  @click="
-                    confirmTransfer = false;
-                    focusTestId('transfer-propose');
-                  "
-                >
-                  Отмена
-                </button>
-              </div>
-            </div>
-          </template>
-          <template v-if="transfer && isPanel && transfer.toDeviceId === access?.device?.id">
-            <p role="alert">
-              Владелец «{{ transferFromName }}» предлагает вам владение зеркалом. После принятия вы
-              получите административное управление, а прежний владелец станет панелью. Осталось
-              времени: {{ formatCountdown(transferRemaining) }}.
-            </p>
-            <div class="button-row">
-              <button
-                type="button"
-                class="danger"
-                data-testid="transfer-accept"
-                :disabled="busyAction !== null"
-                @click="submitAcceptTransfer(transfer.proposalId)"
-              >
-                Принять владение
-              </button>
-              <button
-                type="button"
-                class="secondary"
-                data-testid="transfer-cancel-panel"
-                :disabled="busyAction !== null"
-                @click="submitCancelTransfer(transfer.proposalId)"
-              >
-                Отклонить предложение
-              </button>
-            </div>
-          </template>
-        </section>
-      </template>
+      <router-view />
+      <BottomNav />
     </template>
   </main>
 </template>
