@@ -1,4 +1,5 @@
 import { createI18n } from "vue-i18n";
+import { accessEn, accessRu, diagEn, diagRu } from "./access/messages.js";
 
 export const PANEL_LOCALE_KEY = "miroli-panel-locale";
 
@@ -86,6 +87,9 @@ const ru = {
     copySuffix: " (копия)",
     dragHint: "Долгое нажатие и перетаскивание меняет порядок. Действие также доступно в меню «…».",
     nameLabel: "Название страницы",
+    targetGone: "Страница больше не существует. Закройте форму и перечитайте список.",
+    reread: "Перечитать и повторить",
+    discardConfirm: "Есть несохранённые правки. Выйти без сохранения?",
   },
   settings: {
     title: "Настройки",
@@ -122,6 +126,8 @@ const ru = {
     network: "Нет связи с зеркалом. Проверьте сеть и повторите.",
     pageNotFound: "Страница не найдена. Список будет обновлён.",
     revisionOverflow: "Достигнут предел ревизий. Обновите данные.",
+    notCommitted:
+      "Изменение не сохранено. Проверьте актуальное состояние и повторите действие осознанно.",
     generic: "Не удалось выполнить действие. Попробуйте ещё раз.",
     unsupportedDuplicate:
       "Невозможно продублировать: страница содержит виджет неподдерживаемого типа или будущей версии. Исходник не изменён.",
@@ -189,6 +195,9 @@ const en: typeof ru = {
     copySuffix: " (copy)",
     dragHint: "Long-press and drag to reorder. The same actions are available in the “…” menu.",
     nameLabel: "Page name",
+    targetGone: "This page no longer exists. Close the form and reload the list.",
+    reread: "Reload and retry",
+    discardConfirm: "You have unsaved edits. Leave without saving?",
   },
   settings: {
     title: "Settings",
@@ -225,6 +234,7 @@ const en: typeof ru = {
     network: "No connection to the mirror. Check the network and try again.",
     pageNotFound: "Page not found. The list will be refreshed.",
     revisionOverflow: "Revision limit reached. Refresh the data.",
+    notCommitted: "The change was not saved. Check the current state and repeat deliberately.",
     generic: "Could not complete the action. Try again.",
     unsupportedDuplicate:
       "Cannot duplicate: the page contains an unsupported or future-version widget. The source is unchanged.",
@@ -232,6 +242,14 @@ const en: typeof ru = {
 };
 
 export function createPanelI18n(initial: string) {
-  return createI18n({ legacy: false, locale: initial, fallbackLocale: "ru", messages: { ru, en } });
+  return createI18n({
+    legacy: false,
+    locale: initial,
+    fallbackLocale: "ru",
+    messages: {
+      ru: { ...ru, access: accessRu, diag: diagRu },
+      en: { ...en, access: accessEn, diag: diagEn },
+    },
+  });
 }
 export type PanelMessages = typeof ru;

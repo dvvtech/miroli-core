@@ -14,6 +14,16 @@ export function outcomeMessageKey(outcome: SaveOutcome): string | null {
       return "errors.uncertain";
     case "busy":
       return "errors.busy";
+    case "not-ready":
+      return "errors.notReady";
+    case "write-blocked":
+      return "errors.writeBlocked";
+    case "revision-overflow":
+      return "errors.revisionOverflow";
+    case "not-committed":
+      return "errors.notCommitted";
+    case "page-not-found":
+      return "errors.pageNotFound";
     default:
       return "errors.generic";
   }

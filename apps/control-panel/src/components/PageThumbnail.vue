@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import type { MiroliConfiguration, PageConfiguration, WidgetInstance } from "@miroli/shared";
-import { asRecord, clockFontStack, clockPreviewText, num, str } from "../lib/clockPreview.js";
+import {
+  asRecord,
+  clockFontStack,
+  clockPreviewText,
+  num,
+  str,
+  type ClockPreviewText,
+} from "../lib/clockPreview.js";
 import { orientationFor, referenceViewport } from "../lib/pageOps.js";
 
 const props = defineProps<{
@@ -10,9 +18,13 @@ const props = defineProps<{
   nowMs: number;
 }>();
 
+const { t } = useI18n();
 const rootEl = ref<HTMLElement | null>(null);
 const containerW = ref(0);
+const intersecting = ref(false);
+const localNow = ref(props.nowMs);
 let observer: InstanceType<typeof globalThis.ResizeObserver> | undefined;
+let intersection: InstanceType<typeof globalThis.IntersectionObserver> | undefined;
 
 const viewport = computed(() => referenceViewport(props.config.display.rotation));
 const orientation = computed(() => orientationFor(props.config.display.rotation));
@@ -27,11 +39,29 @@ onMounted(() => {
     });
     observer.observe(rootEl.value);
   }
+  const IO = globalThis.IntersectionObserver;
+  if (rootEl.value && typeof IO === "function") {
+    intersection = new IO(
+      (entries) => {
+        intersecting.value = entries[0]?.isIntersecting ?? false;
+        if (intersecting.value) localNow.value = props.nowMs;
+      },
+      { threshold: 0.01 },
+    );
+    intersection.observe(rootEl.value);
+  } else {
+    intersecting.value = true;
+  }
 });
-onBeforeUnmount(() => observer?.disconnect());
+onBeforeUnmount(() => {
+  observer?.disconnect();
+  intersection?.disconnect();
+});
 watch(
-  () => props.page.background.color,
-  () => undefined,
+  () => props.nowMs,
+  (v) => {
+    if (intersecting.value) localNow.value = v;
+  },
 );
 
 interface Placed {
@@ -43,12 +73,19 @@ interface Placed {
   z: number;
 }
 
+const CLOCK_TYPE = "miroli.clock";
+const SUPPORTED_CLOCK_VERSION = 1;
+
+function isSupportedClock(widget: WidgetInstance): boolean {
+  return widget.type === CLOCK_TYPE && widget.settingsVersion === SUPPORTED_CLOCK_VERSION;
+}
+
 const placed = computed<Placed[]>(() => {
   const list: Placed[] = [];
   for (const widget of props.page.widgets) {
     if (!widget.visible) continue;
-    const layout =
-      widget.layouts[orientation.value] ?? widget.layouts.landscape ?? widget.layouts.portrait;
+    // No fallback to the other orientation: Display skips such instances.
+    const layout = widget.layouts[orientation.value];
     if (!layout) continue;
     list.push({
       widget,
@@ -62,18 +99,35 @@ const placed = computed<Placed[]>(() => {
   return list.sort((a, b) => a.z - b.z);
 });
 
-function clockView(widget: WidgetInstance) {
-  return clockPreviewText(
-    props.nowMs,
-    widget.settings as Record<string, unknown>,
-    props.config.device.language,
-    props.config.device.timeZone,
-  );
-}
-const hasClockError = computed(() =>
-  placed.value.some((p) => p.widget.type === "miroli.clock" && clockView(p.widget).error),
-);
-defineExpose({ hasClockError });
+/** One formatting pass per supported clock per (visible) tick. */
+const clockTexts = computed<Record<string, ClockPreviewText>>(() => {
+  const out: Record<string, ClockPreviewText> = {};
+  for (const item of placed.value) {
+    if (!isSupportedClock(item.widget)) continue;
+    out[item.widget.id] = clockPreviewText(
+      localNow.value,
+      item.widget.settings as Record<string, unknown>,
+      props.config.device.language,
+      props.config.device.timeZone,
+    );
+  }
+  return out;
+});
+
+const hasIssues = computed(() => {
+  for (const widget of props.page.widgets) {
+    if (!widget.visible) continue;
+    if (!widget.layouts[orientation.value]) return true;
+    if (widget.type === CLOCK_TYPE) {
+      if (!isSupportedClock(widget)) return true;
+      if (clockTexts.value[widget.id]?.error) return true;
+    } else {
+      return true;
+    }
+  }
+  return false;
+});
+defineExpose({ hasIssues });
 
 function styleOf(widget: WidgetInstance): Record<string, string> {
   const s = widget.style;
@@ -109,112 +163,117 @@ function vertFor(widget: WidgetInstance): "top" | "center" | "bottom" {
 </script>
 
 <template>
-  <div
-    ref="rootEl"
-    class="thumb-root"
-    :style="{
-      background: page.background.color,
-      aspectRatio: `${viewport.width} / ${viewport.height}`,
-    }"
-    data-testid="page-thumbnail"
-  >
+  <div>
     <div
-      v-if="scale > 0"
-      class="thumb-stage"
+      ref="rootEl"
+      class="thumb-root"
       :style="{
-        width: `${viewport.width}px`,
-        height: `${viewport.height}px`,
-        transform: `scale(${scale})`,
+        background: page.background.color,
+        aspectRatio: `${viewport.width} / ${viewport.height}`,
       }"
+      data-testid="page-thumbnail"
     >
       <div
-        v-for="item in placed"
-        :key="item.widget.id"
-        class="thumb-widget"
+        v-if="scale > 0"
+        class="thumb-stage"
         :style="{
-          left: `${item.x}px`,
-          top: `${item.y}px`,
-          width: `${item.w}px`,
-          height: `${item.h}px`,
-          zIndex: item.z,
-          ...styleOf(item.widget),
+          width: `${viewport.width}px`,
+          height: `${viewport.height}px`,
+          transform: `scale(${scale})`,
         }"
       >
-        <template v-if="item.widget.type === 'miroli.clock'">
-          <div
-            class="clock-body"
-            :style="{
-              alignItems:
-                alignFor(item.widget, 'horizontalAlignment') === 'left'
-                  ? 'flex-start'
-                  : alignFor(item.widget, 'horizontalAlignment') === 'right'
-                    ? 'flex-end'
-                    : 'center',
-              justifyContent:
-                vertFor(item.widget) === 'top'
-                  ? 'flex-start'
-                  : vertFor(item.widget) === 'bottom'
-                    ? 'flex-end'
-                    : 'center',
-            }"
-          >
+        <div
+          v-for="item in placed"
+          :key="item.widget.id"
+          class="thumb-widget"
+          :style="{
+            left: `${item.x}px`,
+            top: `${item.y}px`,
+            width: `${item.w}px`,
+            height: `${item.h}px`,
+            zIndex: item.z,
+            ...styleOf(item.widget),
+          }"
+        >
+          <template v-if="isSupportedClock(item.widget)">
             <div
-              class="clock-time"
+              class="clock-body"
               :style="{
-                fontFamily: fontFor(item.widget, 'time'),
-                fontWeight: str(asRecord(item.widget.settings).timeFontWeight, '300'),
-                color: colorFor(item.widget, 'timeColor', '#FFFFFF'),
-                fontSize: `${timeSize(item.widget, item.h)}px`,
-                textAlign: alignFor(item.widget, 'horizontalAlignment'),
+                alignItems:
+                  alignFor(item.widget, 'horizontalAlignment') === 'left'
+                    ? 'flex-start'
+                    : alignFor(item.widget, 'horizontalAlignment') === 'right'
+                      ? 'flex-end'
+                      : 'center',
+                justifyContent:
+                  vertFor(item.widget) === 'top'
+                    ? 'flex-start'
+                    : vertFor(item.widget) === 'bottom'
+                      ? 'flex-end'
+                      : 'center',
               }"
             >
-              <template v-if="clockView(item.widget).error">--:--</template>
-              <template v-else>
-                {{ clockView(item.widget).time
-                }}<span
-                  v-if="clockView(item.widget).seconds"
-                  class="clock-seconds"
-                  :style="{
-                    color: colorFor(item.widget, 'secondsColor', '#BDBDBD'),
-                    fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).secondsFontSize, 40) / 100)}px`,
-                  }"
-                  >:{{ clockView(item.widget).seconds }}</span
-                >
-              </template>
+              <div
+                class="clock-time"
+                :style="{
+                  fontFamily: fontFor(item.widget, 'time'),
+                  fontWeight: str(asRecord(item.widget.settings).timeFontWeight, '300'),
+                  color: colorFor(item.widget, 'timeColor', '#FFFFFF'),
+                  fontSize: `${timeSize(item.widget, item.h)}px`,
+                  textAlign: alignFor(item.widget, 'horizontalAlignment'),
+                }"
+              >
+                <template v-if="clockTexts[item.widget.id]?.error">--:--</template>
+                <template v-else>
+                  {{ clockTexts[item.widget.id]?.time
+                  }}<span
+                    v-if="clockTexts[item.widget.id]?.seconds"
+                    class="clock-seconds"
+                    :style="{
+                      color: colorFor(item.widget, 'secondsColor', '#BDBDBD'),
+                      fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).secondsFontSize, 40) / 100)}px`,
+                    }"
+                    >:{{ clockTexts[item.widget.id]?.seconds }}</span
+                  >
+                </template>
+              </div>
+              <div
+                v-if="clockTexts[item.widget.id]?.dateLine"
+                class="clock-date"
+                :style="{
+                  fontFamily: fontFor(item.widget, 'date'),
+                  fontWeight: str(asRecord(item.widget.settings).dateFontWeight, '400'),
+                  color: colorFor(item.widget, 'dateColor', '#D0D0D0'),
+                  fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).dateFontSize, 25) / 100)}px`,
+                  textAlign: alignFor(item.widget, 'horizontalAlignment'),
+                }"
+              >
+                {{ clockTexts[item.widget.id]?.dateLine }}
+              </div>
+              <div
+                v-if="clockTexts[item.widget.id]?.city"
+                class="clock-city"
+                :style="{
+                  fontFamily: fontFor(item.widget, 'city'),
+                  fontWeight: str(asRecord(item.widget.settings).cityFontWeight, '400'),
+                  color: colorFor(item.widget, 'cityColor', '#A0A0A0'),
+                  fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).cityFontSize, 20) / 100)}px`,
+                  textAlign: alignFor(item.widget, 'horizontalAlignment'),
+                }"
+              >
+                {{ clockTexts[item.widget.id]?.city }}
+              </div>
             </div>
-            <div
-              v-if="clockView(item.widget).dateLine"
-              class="clock-date"
-              :style="{
-                fontFamily: fontFor(item.widget, 'date'),
-                fontWeight: str(asRecord(item.widget.settings).dateFontWeight, '400'),
-                color: colorFor(item.widget, 'dateColor', '#D0D0D0'),
-                fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).dateFontSize, 25) / 100)}px`,
-                textAlign: alignFor(item.widget, 'horizontalAlignment'),
-              }"
-            >
-              {{ clockView(item.widget).dateLine }}
-            </div>
-            <div
-              v-if="clockView(item.widget).city"
-              class="clock-city"
-              :style="{
-                fontFamily: fontFor(item.widget, 'city'),
-                fontWeight: str(asRecord(item.widget.settings).cityFontWeight, '400'),
-                color: colorFor(item.widget, 'cityColor', '#A0A0A0'),
-                fontSize: `${timeSize(item.widget, item.h) * (num(asRecord(item.widget.settings).cityFontSize, 20) / 100)}px`,
-                textAlign: alignFor(item.widget, 'horizontalAlignment'),
-              }"
-            >
-              {{ clockView(item.widget).city }}
-            </div>
+          </template>
+          <div v-else class="thumb-unknown">
+            <span>{{ item.widget.name || item.widget.type }}</span>
           </div>
-        </template>
-        <div v-else class="thumb-unknown">
-          <span>{{ item.widget.name || item.widget.type }}</span>
         </div>
       </div>
     </div>
+    <span v-if="hasIssues" class="thumb-warning" data-testid="thumbnail-incomplete" role="status">
+      {{ t("common.previewIncomplete") }}
+    </span>
   </div>
 </template>
 
@@ -264,5 +323,11 @@ function vertFor(widget: WidgetInstance): "top" | "center" | "bottom" {
   font-size: 28px;
   text-align: center;
   padding: 12px;
+}
+.thumb-warning {
+  display: block;
+  margin: 6px 2px 0;
+  font-size: 0.78rem;
+  color: var(--muted, #9ca3af);
 }
 </style>

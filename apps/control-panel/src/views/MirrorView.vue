@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { ChevronLeft, ChevronRight, Maximize2, Pencil, X } from "lucide-vue-next";
 import { panelContextKey } from "../context.js";
-import { usePanelStore } from "../stores/panel.js";
+import { usePanelStore, type ExpectedVersion } from "../stores/panel.js";
 import PageThumbnail from "../components/PageThumbnail.vue";
 import { duplicatePage } from "../lib/pageOps.js";
 import { isDuplicateSupported, outcomeMessageKey } from "../lib/saveErrors.js";
+import type { MiroliConfiguration } from "@miroli/shared";
 
 const ctx = inject(panelContextKey)!;
 const store = usePanelStore();
@@ -14,6 +15,7 @@ const { t } = useI18n();
 
 const pages = computed(() => store.config?.pages ?? []);
 const pageViewPages = computed(() => store.pageView?.pages ?? []);
+const pageCount = computed(() => (pages.value.length || pageViewPages.value.length) as number);
 const currentId = computed(() => store.currentPageId);
 const currentPage = computed(() => pages.value.find((p) => p.id === currentId.value) ?? null);
 const currentName = computed(
@@ -28,7 +30,7 @@ const position = computed(() => {
   const idx = list.findIndex((p) => p.id === currentId.value);
   return idx >= 0 ? t("mirror.position", { current: idx + 1, total: list.length }) : "";
 });
-const several = computed(() => (pages.value.length || pageViewPages.value.length) > 1);
+const several = computed(() => pageCount.value > 1);
 const canEdit = computed(() => (ctx.isOwner.value || ctx.isPanel.value) && store.config !== null);
 
 const statusLabel = computed(() => {
@@ -38,111 +40,170 @@ const statusLabel = computed(() => {
   return t("common.connecting");
 });
 
-async function step(kind: "next" | "previous" | "select", pageId?: string) {
-  if (!ctx.commandsEnabled.value || store.switching) return;
-  const outcome = await store.switchPage(ctx.panelFetch, kind, pageId, ctx.isCurrentSession);
-  if (outcome === "forbidden") localError.value = t("errors.forbidden");
-  else if (outcome === "uncertain") localError.value = t("errors.uncertain");
+async function step(kind: "next" | "previous") {
+  if (!several.value || !ctx.commandsEnabled.value || store.switching) return;
+  const outcome = await store.switchPage(ctx.panelFetch, kind, undefined, ctx.isCurrentSession);
+  const key = outcomeMessageKey(outcome);
+  if (key) localError.value = t(key);
 }
 
-// Swipe: one gesture = one command; vertical scroll wins.
+// Swipe: one gesture = one command; tap (click) opens preview; vertical scroll wins.
 let startX = 0;
 let startY = 0;
-let swiped = false;
+let suppressClick = false;
 function onPointerDown(e: { clientX: number; clientY: number }) {
   startX = e.clientX;
   startY = e.clientY;
-  swiped = false;
+  suppressClick = false;
 }
 function onPointerUp(e: { clientX: number; clientY: number }) {
-  if (swiped) return;
   const dx = e.clientX - startX;
   const dy = e.clientY - startY;
   if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-    swiped = true;
+    suppressClick = true;
     void step(dx < 0 ? "next" : "previous");
   }
+}
+function onPointerCancel() {
+  suppressClick = true;
+  startX = 0;
+  startY = 0;
 }
 
 // Fullscreen preview inside the panel
 const previewOpen = ref(false);
-const previewReturn = ref<HTMLElement | null>(null);
-function openPreview(e: Event) {
-  previewReturn.value = e.currentTarget as HTMLElement;
+const thumbButtonEl = ref<HTMLElement | null>(null);
+const previewCloseEl = ref<HTMLElement | null>(null);
+function onThumbClick() {
+  if (suppressClick) {
+    suppressClick = false;
+    return;
+  }
+  if (!currentPage.value || !store.config) return;
   previewOpen.value = true;
+  void nextTick(() => previewCloseEl.value?.focus({ preventScroll: true }));
+}
+function openPreview() {
+  previewOpen.value = true;
+  void nextTick(() => previewCloseEl.value?.focus({ preventScroll: true }));
 }
 function closePreview() {
   previewOpen.value = false;
-  previewReturn.value?.focus();
+  void nextTick(() => thumbButtonEl.value?.focus({ preventScroll: true }));
 }
 function onKey(e: { key: string }) {
-  if (e.key === "Escape" && previewOpen.value) closePreview();
+  if (e.key === "Escape") {
+    if (previewOpen.value) closePreview();
+    else if (sheetOpen.value) closeSheet();
+  }
 }
 onMounted(() => window.addEventListener("keydown", onKey));
-onBeforeUnmount(() => window.removeEventListener("keydown", onKey));
+onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onKey);
+  onPointerCancel();
+});
 
-// Edit sheet for the current page (B: management menu, not the C editor)
+// Edit sheet: target page id, display name and base version are pinned at
+// open time (F1). A later current-page switch never retargets actions.
 const sheetOpen = ref(false);
+const sheetTargetId = ref<string | null>(null);
+const sheetTargetName = ref("");
+const sheetBase = ref<ExpectedVersion | null>(null);
 const renameDraft = ref("");
 const sheetError = ref<string | null>(null);
+const sheetConflict = ref(false);
 const localError = ref<string | null>(null);
-watch(sheetOpen, (open) => {
-  if (open) {
-    renameDraft.value = currentPage.value?.name ?? "";
-    sheetError.value = null;
-  }
-});
-async function saveRename() {
+const editButtonEl = ref<HTMLElement | null>(null);
+const renameInputEl = ref<HTMLElement | null>(null);
+
+const targetPage = computed(() => pages.value.find((p) => p.id === sheetTargetId.value) ?? null);
+const targetGone = computed(
+  () =>
+    sheetOpen.value &&
+    sheetTargetId.value !== null &&
+    targetPage.value === null &&
+    store.config !== null,
+);
+
+function openSheet() {
   const page = currentPage.value;
+  if (!page || !store.doc) return;
+  sheetTargetId.value = page.id;
+  sheetTargetName.value = page.name;
+  sheetBase.value = { generationId: store.doc.generationId, revision: store.doc.revision };
+  renameDraft.value = page.name;
+  sheetError.value = null;
+  sheetConflict.value = false;
+  sheetOpen.value = true;
+  void nextTick(() => renameInputEl.value?.focus({ preventScroll: true }));
+}
+function closeSheet() {
+  sheetOpen.value = false;
+  void nextTick(() => editButtonEl.value?.focus({ preventScroll: true }));
+}
+function rereadSheet() {
+  const page = targetPage.value;
+  if (!page || !store.doc) {
+    sheetError.value = t("pages.targetGone");
+    sheetConflict.value = true;
+    return;
+  }
+  sheetTargetName.value = page.name;
+  sheetBase.value = { generationId: store.doc.generationId, revision: store.doc.revision };
+  renameDraft.value = page.name;
+  sheetError.value = null;
+  sheetConflict.value = false;
+}
+async function sheetSave(mutate: (draft: MiroliConfiguration) => void): Promise<boolean> {
+  sheetError.value = null;
+  sheetConflict.value = false;
+  if (targetGone.value || !targetPage.value) {
+    sheetError.value = t("pages.targetGone");
+    return false;
+  }
+  const outcome = await store.save(ctx.panelFetch, mutate, ctx.isCurrentSession, sheetBase.value);
+  if (outcome === "saved") return true;
+  sheetConflict.value = outcome === "conflict";
+  sheetError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  return false;
+}
+async function saveRename() {
+  const page = targetPage.value;
   if (!page) return;
   const name = renameDraft.value.trim();
   if (!name || name === page.name) return;
-  sheetError.value = null;
-  const outcome = await store.save(
-    ctx.panelFetch,
-    (draft) => {
-      const p = draft.pages.find((x) => x.id === page.id);
-      if (p) p.name = name;
-    },
-    ctx.isCurrentSession,
-  );
-  const key = outcomeMessageKey(outcome);
-  if (key) sheetError.value = t(key);
-  else sheetOpen.value = false;
+  const id = page.id;
+  const ok = await sheetSave((draft) => {
+    const p = draft.pages.find((x) => x.id === id);
+    if (p) p.name = name;
+  });
+  if (ok) closeSheet();
 }
 async function duplicateCurrent() {
-  const page = currentPage.value;
+  const page = targetPage.value;
   if (!page) return;
   if (!isDuplicateSupported(page)) {
     sheetError.value = t("errors.unsupportedDuplicate");
     return;
   }
   const copy = duplicatePage(page, page.name + t("pages.copySuffix"));
-  const outcome = await store.save(
-    ctx.panelFetch,
-    (draft) => draft.pages.push(copy),
-    ctx.isCurrentSession,
-  );
-  const key = outcomeMessageKey(outcome);
-  if (key) sheetError.value = t(key);
-  else sheetOpen.value = false;
+  if (await sheetSave((draft) => void draft.pages.push(copy))) closeSheet();
 }
 async function setStartCurrent() {
-  const page = currentPage.value;
-  if (!page) return;
-  const outcome = await store.save(
-    ctx.panelFetch,
-    (draft) => {
-      draft.activePageId = page.id;
-    },
-    ctx.isCurrentSession,
-  );
-  const key = outcomeMessageKey(outcome);
-  if (key) sheetError.value = t(key);
-  else sheetOpen.value = false;
+  const id = sheetTargetId.value;
+  if (!id) return;
+  if (
+    await sheetSave((draft) => {
+      draft.activePageId = id;
+    })
+  )
+    closeSheet();
 }
 const isStart = computed(
-  () => !!currentPage.value && store.config?.activePageId === currentPage.value.id,
+  () => !!sheetTargetId.value && store.config?.activePageId === sheetTargetId.value,
+);
+const renameUnchanged = computed(
+  () => !targetPage.value || renameDraft.value.trim() === targetPage.value.name,
 );
 </script>
 
@@ -178,13 +239,19 @@ const isStart = computed(
         data-testid="mirror-thumb"
         @pointerdown="onPointerDown"
         @pointerup="onPointerUp"
+        @pointercancel="onPointerCancel"
       >
-        <PageThumbnail
+        <button
           v-if="currentPage && store.config"
-          :page="currentPage"
-          :config="store.config"
-          :now-ms="ctx.nowTick.value"
-        />
+          ref="thumbButtonEl"
+          type="button"
+          class="thumb-main"
+          data-testid="mirror-thumb-button"
+          :aria-label="t('mirror.expand')"
+          @click="onThumbClick"
+        >
+          <PageThumbnail :page="currentPage" :config="store.config" :now-ms="ctx.nowTick.value" />
+        </button>
         <div v-else class="mirror-no-thumb">
           <span class="mirror-no-thumb-name">{{ currentName }}</span>
         </div>
@@ -194,7 +261,7 @@ const isStart = computed(
           class="expand-btn"
           :aria-label="t('mirror.expand')"
           data-testid="preview-open"
-          @click="openPreview"
+          @click.stop="openPreview"
         >
           <Maximize2 :size="20" aria-hidden="true" />
         </button>
@@ -217,15 +284,15 @@ const isStart = computed(
 
     <button
       v-if="canEdit"
+      ref="editButtonEl"
       type="button"
       class="primary wide"
       data-testid="edit-current-page"
-      @click="sheetOpen = true"
+      @click="openSheet"
     >
       <Pencil :size="20" aria-hidden="true" /> {{ t("common.edit") }}
     </button>
 
-    <!-- Fullscreen preview -->
     <div
       v-if="previewOpen && currentPage && store.config"
       class="preview-overlay"
@@ -234,6 +301,7 @@ const isStart = computed(
       :aria-label="currentName"
     >
       <button
+        ref="previewCloseEl"
         type="button"
         class="preview-close"
         data-testid="preview-close"
@@ -248,19 +316,30 @@ const isStart = computed(
       </div>
     </div>
 
-    <!-- Edit current page sheet -->
-    <div v-if="sheetOpen && canEdit" class="sheet-backdrop" @click.self="sheetOpen = false">
+    <div v-if="sheetOpen && canEdit" class="sheet-backdrop" @click.self="closeSheet">
       <section class="sheet" role="dialog" aria-modal="true" :aria-label="t('mirror.editPage')">
-        <h2>{{ t("mirror.editPage") }}</h2>
+        <h2>{{ t("mirror.editPage") }}: {{ sheetTargetName }}</h2>
         <p v-if="sheetError" class="error" role="alert">{{ sheetError }}</p>
+        <p v-if="targetGone" class="error" role="alert">{{ t("pages.targetGone") }}</p>
         <label for="current-page-name">{{ t("pages.nameLabel") }}</label>
-        <input id="current-page-name" v-model="renameDraft" type="text" maxlength="128" />
+        <input
+          id="current-page-name"
+          ref="renameInputEl"
+          v-model="renameDraft"
+          type="text"
+          maxlength="128"
+          :disabled="targetGone"
+        />
         <button
           type="button"
           class="primary"
           data-testid="current-page-rename-save"
           :disabled="
-            store.saving || !renameDraft.trim() || renameDraft.trim() === currentPage?.name
+            store.saving ||
+            targetGone ||
+            !renameDraft.trim() ||
+            renameUnchanged ||
+            !ctx.commandsEnabled.value
           "
           @click="saveRename"
         >
@@ -270,7 +349,7 @@ const isStart = computed(
           type="button"
           class="secondary"
           data-testid="current-page-duplicate"
-          :disabled="store.saving"
+          :disabled="store.saving || targetGone || !ctx.commandsEnabled.value"
           @click="duplicateCurrent"
         >
           {{ t("pages.duplicate") }}
@@ -279,12 +358,21 @@ const isStart = computed(
           type="button"
           class="secondary"
           data-testid="current-page-set-start"
-          :disabled="store.saving || isStart"
+          :disabled="store.saving || targetGone || isStart || !ctx.commandsEnabled.value"
           @click="setStartCurrent"
         >
           {{ t("pages.setStart") }}
         </button>
-        <button type="button" class="secondary" @click="sheetOpen = false">
+        <button
+          v-if="sheetConflict"
+          type="button"
+          class="secondary"
+          data-testid="current-page-reread"
+          @click="rereadSheet"
+        >
+          {{ t("pages.reread") }}
+        </button>
+        <button type="button" class="secondary" @click="closeSheet">
           {{ t("common.cancel") }}
         </button>
       </section>

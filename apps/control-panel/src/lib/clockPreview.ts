@@ -2,11 +2,41 @@ import { createDefaultSettings } from "@miroli/shared";
 import { formatClock } from "../../../../widgets/clock/format.js";
 import clockSchema, { type ClockSettings } from "../../../../widgets/clock/settings.js";
 
+const ENUM_FIELDS: Record<string, readonly string[]> = {
+  appearance: ["classic", "horizontal", "extended"],
+  hourFormat: ["12", "24"],
+  weekdayFormat: ["long", "short"],
+  dateFormat: ["long", "short", "dot", "dash", "slash"],
+  textCase: ["normal", "upper", "lower"],
+  timeFont: ["inter", "roboto", "montserrat", "roboto-mono", "digital"],
+  dateFont: ["inter", "roboto", "montserrat", "roboto-mono"],
+  cityFont: ["inter", "roboto", "montserrat", "roboto-mono"],
+  horizontalAlignment: ["left", "center", "right"],
+  verticalAlignment: ["top", "center", "bottom"],
+};
+const SUPPORTED_COLOR = /^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+
 /** In-memory only: defaults overlaid with correctly-typed stored values. */
 export function resolveClockSettings(settings: Record<string, unknown>): ClockSettings {
-  const base = createDefaultSettings(clockSchema) as unknown as Record<string, unknown>;
+  const defaults = createDefaultSettings(clockSchema) as unknown as Record<string, unknown>;
+  const base: Record<string, unknown> = { ...defaults };
   for (const key of Object.keys(base)) {
     if (key in settings && typeof settings[key] === typeof base[key]) base[key] = settings[key];
+  }
+  // Safe path for invalid stored values: enums/colors outside the schema
+  // fall back to defaults instead of reaching the formatter.
+  for (const [key, allowed] of Object.entries(ENUM_FIELDS)) {
+    if (typeof base[key] !== "string" || !allowed.includes(base[key] as string))
+      base[key] = defaults[key];
+  }
+  for (const key of ["timeColor", "secondsColor", "dateColor", "cityColor"]) {
+    const v = base[key];
+    if (v !== "transparent" && !(typeof v === "string" && SUPPORTED_COLOR.test(v)))
+      base[key] = defaults[key];
+  }
+  for (const key of ["timeFontSize", "secondsFontSize", "dateFontSize", "cityFontSize"]) {
+    const v = base[key];
+    if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) base[key] = defaults[key];
   }
   return base as unknown as ClockSettings;
 }

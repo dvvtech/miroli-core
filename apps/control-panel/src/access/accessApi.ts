@@ -148,8 +148,38 @@ export function createAccessApi(
   };
 }
 
-/** Russian message for a server access error code (no raw codes shown). */
-export function accessErrorMessage(code: string): string {
+const ACCESS_ERRORS_EN: Record<string, string> = {
+  "invalid-pin": "Wrong code. Try again.",
+  "pin-rate-limited": "Too many wrong attempts. Wait a bit and try again.",
+  "invite-expired": "The code has expired. Ask the owner to open a new invitation.",
+  "invite-unavailable":
+    "There is no active invitation right now. Ask the owner to open “Devices” → “Add device”.",
+  "invite-already-active": "An invitation is already open. Wait for it to finish or cancel it.",
+  "device-limit": "The maximum number of trusted devices has been reached.",
+  "invalid-name": "The name is unsuitable: use 1 to 64 characters without control signs.",
+  "invalid-body": "Incorrect data. Check the code and name.",
+  forbidden: "This action is not available for your role.",
+  "not-found": "Device not found. The list will be refreshed.",
+  "sole-owner": "The owner cannot be revoked or signed out this way.",
+  "transfer-already-pending": "A transfer offer is already active.",
+  "transfer-unavailable": "The transfer offer is unavailable or has expired.",
+  "invalid-target": "Ownership can be transferred only to a trusted panel.",
+  "too-many-requests": "The mirror is overloaded right now. Try again in a bit.",
+  "storage-not-committed": "The change was not saved. Check the state and repeat the action.",
+  "storage-blocked": "The access store is currently unavailable.",
+  "access-unavailable": "The access store is currently unavailable.",
+  "session-already-active": "A session is already active in this browser.",
+  "unsupported-media-type": "Incorrect request. Reload the page and try again.",
+  network: "No connection to the mirror. Check the network and try again.",
+};
+
+/** Localized message for a server access error code (no raw codes shown). */
+export function accessErrorMessage(code: string, locale: "ru" | "en" = "ru"): string {
+  if (locale === "en") return ACCESS_ERRORS_EN[code] ?? "Could not complete the action. Try again.";
+  return russianAccessErrorMessage(code);
+}
+
+function russianAccessErrorMessage(code: string): string {
   switch (code) {
     case "invalid-pin":
       return "Неверный код. Попробуйте ещё раз.";

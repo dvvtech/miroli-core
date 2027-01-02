@@ -11,6 +11,7 @@ import {
 } from "@miroli/shared";
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref } from "vue";
 import { io, type Socket } from "socket.io-client";
+import { useI18n } from "vue-i18n";
 import { usePanelStore } from "./stores/panel";
 import { panelContextKey } from "./context";
 import BottomNav from "./components/BottomNav.vue";
@@ -50,6 +51,8 @@ const panelFetch: AccessFetch = (url, init) => {
 };
 const api = createAccessApi(panelFetch);
 const panelStore = usePanelStore();
+const { t, locale } = useI18n();
+const loc = (): "ru" | "en" => (locale.value === "en" ? "en" : "ru");
 const connectionState = ref<ConnectionState>("connecting");
 const health = ref<HealthResponse | null>(null);
 const healthError = ref<string | null>(null);
@@ -103,6 +106,7 @@ const deviceNameInput = ref("");
 const redeeming = ref(false);
 const redeemError = ref<string | null>(null);
 const lockoutUntil = ref<string | null>(null);
+const lockoutNoticeActive = ref(false);
 const inviteClosedNotice = ref<string | null>(null);
 
 const busyAction = ref<string | null>(null);
@@ -164,7 +168,7 @@ async function loadHealth(): Promise<void> {
   } catch (error) {
     if (epoch !== sessionEpoch) return;
     health.value = null;
-    healthError.value = error instanceof Error ? error.message : "Неизвестная ошибка";
+    healthError.value = error instanceof Error ? error.message : t("access.unknownError");
   }
 }
 
@@ -185,7 +189,7 @@ async function loadConfigStatus(): Promise<void> {
     retryNotice.value = null;
   } catch {
     if (token !== configSeq) return;
-    configError.value = "Не удалось получить состояние конфигурации.";
+    configError.value = t("access.configStateFailed");
   }
 }
 
@@ -196,6 +200,13 @@ async function refreshAll(): Promise<void> {
     return;
   }
   await Promise.all([loadHealth(), loadConfigStatus()]);
+  if (authorized.value) {
+    const isCurrent = panelIsCurrent;
+    await panelStore.loadPages(panelFetch, isCurrent);
+    if ((isOwner.value || isPanel.value) && isCurrent()) {
+      await panelStore.loadDoc(panelFetch, isCurrent);
+    }
+  }
 }
 
 async function retryConfig(): Promise<void> {
@@ -220,9 +231,7 @@ async function retryConfig(): Promise<void> {
       const inProgress = body?.code === "retry-in-progress";
       await loadConfigStatus();
       if (epoch !== sessionEpoch || !authorized.value) return;
-      retryNotice.value = inProgress
-        ? "Загрузка уже выполняется. Обновите состояние после её завершения."
-        : "Повторная загрузка сейчас недоступна.";
+      retryNotice.value = inProgress ? t("access.loadInProgress") : t("access.loadUnavailable");
       return;
     }
     if (!response.ok) {
@@ -232,10 +241,16 @@ async function retryConfig(): Promise<void> {
     if (token !== configSeq || epoch !== sessionEpoch) return;
     configStatus.value = data;
     configError.value = null;
+    if (authorized.value && data.status === "ready") {
+      const isCurrent = () => epoch === sessionEpoch && authorized.value;
+      await panelStore.loadPages(panelFetch, isCurrent);
+      if ((isOwner.value || isPanel.value) && isCurrent()) {
+        await panelStore.loadDoc(panelFetch, isCurrent);
+      }
+    }
   } catch {
     if (token !== configSeq || epoch !== sessionEpoch) return;
-    retryNotice.value =
-      "Не удалось выполнить повторную загрузку. Обновите состояние, чтобы проверить результат.";
+    retryNotice.value = t("access.loadRetryFailed");
   } finally {
     retrying.value = false;
     if (refreshAfterRetry && authorized.value && !lifetime.signal.aborted) {
@@ -325,7 +340,7 @@ async function loadDevices(): Promise<void> {
     devices.value = data.devices;
     if (inviteBaselineCount !== null && data.devices.length > inviteBaselineCount) {
       inviteBaselineCount = null;
-      inviteNotice.value = "Новое устройство подключено.";
+      inviteNotice.value = t("access.deviceConnected");
     }
     const selected = devices.value.find((d) => d.role === "panel");
     if (transferTargetId.value === "" && selected) transferTargetId.value = selected.id;
@@ -372,12 +387,7 @@ async function enterAuthorized(): Promise<void> {
   await loadDevices();
   if (epoch !== sessionEpoch || !authorized.value) return;
   await refreshAll();
-  if (epoch !== sessionEpoch || !authorized.value) return;
-  const isCurrent = () => epoch === sessionEpoch && authorized.value;
-  await panelStore.loadPages(panelFetch, isCurrent);
-  if ((isOwner.value || isPanel.value) && isCurrent()) {
-    await panelStore.loadDoc(panelFetch, isCurrent);
-  } else if (isCurrent()) {
+  if (epoch === sessionEpoch && authorized.value && !isOwner.value && !isPanel.value) {
     panelStore.doc = null;
   }
 }
@@ -443,17 +453,16 @@ function connectSocket(): void {
     void refreshAccessAndData();
   });
   socket.on(SOCKET_EVENTS.pageChanged, (payload) => {
-    if (panelStore.saving) {
-      panelStore.markStale();
-      return;
-    }
+    // Never dropped, even during a save: the store keeps document and
+    // pages freshness separate and reconciles after the PUT completes.
     panelStore.applyPageChanged(payload);
   });
   socket.on(SOCKET_EVENTS.configurationChanged, (payload) => {
-    const doc = panelStore.doc;
-    if (doc && (doc.generationId !== payload.generationId || doc.revision !== payload.revision)) {
-      panelStore.markStale();
-    } else if (!doc && (isOwner.value || isPanel.value)) {
+    panelStore.noteConfigurationChanged(payload.generationId, payload.revision);
+    if ((isOwner.value || isPanel.value) && panelStore.docStale && !panelStore.saving) {
+      // Refresh the confirmed document; open forms keep their drafts and
+      // pinned base versions, so a later save conflicts instead of
+      // silently overwriting the other device's change.
       void panelStore.loadDoc(panelFetch, panelIsCurrent);
     }
   });
@@ -510,8 +519,7 @@ async function backgroundRefresh(force = false): Promise<void> {
     if (wasInviteAvailable && access.value && !access.value.inviteAvailable) {
       pin.value = "";
       redeemError.value = null;
-      inviteClosedNotice.value =
-        "Приглашение больше не активно. Если вы не подключались, попросите владельца открыть новое.";
+      inviteClosedNotice.value = t("access.inviteInactive");
     }
     if (allowed) await enterAuthorized();
     return;
@@ -531,14 +539,15 @@ function onPinInput(event: Event): void {
 }
 
 function redeemErrorFor(error: unknown): string {
-  if (!(error instanceof AccessApiError)) return "Не удалось выполнить подключение.";
-  let message = accessErrorMessage(error.code);
+  if (!(error instanceof AccessApiError)) return t("access.connectFailed");
+  let message = accessErrorMessage(error.code, loc());
   if (error.code === "invalid-pin" && error.attemptsRemaining !== undefined) {
-    message += ` Осталось попыток: ${error.attemptsRemaining}.`;
+    message += ` ${t("access.attemptsLeft", { n: error.attemptsRemaining })}`;
   }
   if (error.lockoutUntil !== undefined) {
+    lockoutNoticeActive.value = true;
     lockoutUntil.value = error.lockoutUntil;
-    message += ` Повторите после паузы: ${formatDateTimeRu(error.lockoutUntil)}.`;
+    message += ` ${t("access.retryAfter", { when: formatDateTimeRu(error.lockoutUntil, loc()) })}`;
   }
   return message;
 }
@@ -546,12 +555,12 @@ function redeemErrorFor(error: unknown): string {
 async function submitRedeem(): Promise<void> {
   if (redeeming.value) return;
   if (pin.value.length !== 6) {
-    redeemError.value = "Введите шесть цифр кода с экрана зеркала.";
+    redeemError.value = t("access.enterSix");
     return;
   }
   const name = validateDeviceName(deviceNameInput.value);
   if (!name.ok) {
-    redeemError.value = accessErrorMessage("invalid-name");
+    redeemError.value = accessErrorMessage("invalid-name", loc());
     return;
   }
   redeeming.value = true;
@@ -576,8 +585,8 @@ async function submitRedeem(): Promise<void> {
     if (token !== accessSeq || access.value?.device) return;
     redeemError.value =
       uncertain || allowed === undefined
-        ? "Не удалось подтвердить результат подключения. Проверьте связь с зеркалом и обновите страницу."
-        : "Подключение не подтверждено. Обновите страницу и повторите.";
+        ? t("access.connectUncertain")
+        : t("access.connectNotConfirmed");
   } catch (error) {
     if (epoch !== sessionEpoch) return;
     redeemError.value = redeemErrorFor(error);
@@ -611,11 +620,11 @@ async function runMutation(action: string, fn: () => Promise<unknown>): Promise<
     if (error instanceof AccessApiError && error.uncertain) {
       await refreshAccessAndData();
       if (epoch !== sessionEpoch) return "failed";
-      actionError.value = "Не удалось подтвердить результат действия. Проверьте состояние зеркала.";
+      actionError.value = t("access.actionUnconfirmed");
       return "uncertain";
     }
     const code = error instanceof AccessApiError ? error.code : "network";
-    actionError.value = accessErrorMessage(code);
+    actionError.value = accessErrorMessage(code, loc());
     if (code === "forbidden" || code === "not-found" || code === "sole-owner") {
       await refreshAccessAndData();
     }
@@ -628,7 +637,7 @@ async function runMutation(action: string, fn: () => Promise<unknown>): Promise<
 async function submitRename(device: AccessDeviceEntry): Promise<void> {
   const name = validateDeviceName(renameDrafts.value[device.id] ?? "");
   if (!name.ok) {
-    actionError.value = accessErrorMessage("invalid-name");
+    actionError.value = accessErrorMessage("invalid-name", loc());
     return;
   }
   await runMutation(`rename:${device.id}`, () => api.renameDevice(device.id, name.value));
@@ -661,7 +670,7 @@ async function submitInvite(): Promise<void> {
 async function submitCancelInvite(): Promise<void> {
   inviteBaselineCount = null;
   const outcome = await runMutation("invite-cancel", () => api.cancelInvite());
-  if (outcome === "ok") inviteNotice.value = "Приглашение отменено.";
+  if (outcome === "ok") inviteNotice.value = t("access.inviteCancelled");
 }
 
 async function submitProtection(enabled: boolean): Promise<void> {
@@ -714,12 +723,14 @@ const panelDevices = computed(() => (devices.value ?? []).filter((d) => d.role =
 const transferFromName = computed(() => {
   const current = transfer.value;
   if (!current) return "";
-  return devices.value?.find((d) => d.id === current.fromDeviceId)?.name ?? "текущий владелец";
+  return (
+    devices.value?.find((d) => d.id === current.fromDeviceId)?.name ?? t("access.currentOwner")
+  );
 });
 const transferToName = computed(() => {
   const current = transfer.value;
   if (!current) return "";
-  return devices.value?.find((d) => d.id === current.toDeviceId)?.name ?? "выбранная панель";
+  return devices.value?.find((d) => d.id === current.toDeviceId)?.name ?? t("access.selectedPanel");
 });
 
 function draftFor(device: AccessDeviceEntry): string {
@@ -744,7 +755,10 @@ onMounted(() => {
     nowTick.value = Date.now();
     if (lockoutUntil.value && remainingMs(lockoutUntil.value, nowTick.value) === 0) {
       lockoutUntil.value = null;
-      if (redeemError.value?.startsWith("Слишком много")) redeemError.value = null;
+      if (lockoutNoticeActive.value) {
+        lockoutNoticeActive.value = false;
+        redeemError.value = null;
+      }
     }
     const expiryDue =
       (invite.value !== null && inviteRemaining.value === 0) ||
@@ -752,7 +766,7 @@ onMounted(() => {
     if (expiryDue && Date.now() - lastExpiryRefreshAt > 3_000) {
       lastExpiryRefreshAt = Date.now();
       if (invite.value !== null && inviteRemaining.value === 0 && isOwner.value) {
-        inviteNotice.value = "Приглашение истекло и больше не действует.";
+        inviteNotice.value = t("access.inviteExpired");
         inviteBaselineCount = null;
       }
       void refreshAccessAndData();
@@ -784,26 +798,26 @@ onBeforeUnmount(() => {
 function statusText(): string {
   switch (connectionState.value) {
     case "connected":
-      return accessCheckPending.value ? "Проверка доступа…" : "Подключено";
+      return accessCheckPending.value ? t("common.checkingAccess") : t("common.connected");
     case "disconnected":
-      return "Соединение потеряно, переподключение…";
+      return t("access.reconnecting");
     default:
-      return "Подключение…";
+      return t("common.connecting");
   }
 }
 
 function recoveryMessage(code: string): string {
   if (code === "initialization-not-allowed") {
-    return "Конфигурация не найдена. Проверьте наличие данных на устройстве.";
+    return t("diag.recInitNotAllowed");
   }
   if (code.includes("unsupported-version")) {
-    return "Конфигурация сохранена в более новой версии. Проверьте версию Miroli.";
+    return t("diag.recUnsupported");
   }
   if (code === "write-commit-uncertain" || code === "commit-uncertain") {
-    return "Результат записи неопределён. Проверьте состояние данных и повторите загрузку.";
+    return t("diag.recUncertain");
   }
   if (code.includes("damaged") || code.includes("damaged-no-usable-backup")) {
-    return "Настройки повреждены, восстановить из резервной копии не удалось. Проверьте файлы конфигурации и копии.";
+    return t("diag.recDamaged");
   }
   if (
     code.includes("unavailable") ||
@@ -811,13 +825,13 @@ function recoveryMessage(code: string): string {
     code.includes("not-regular-file") ||
     code.includes("validation-unverifiable")
   ) {
-    return "Не удалось прочитать конфигурацию. Проверьте доступ к данным и наличие файлов, затем повторите загрузку.";
+    return t("diag.recUnreadable");
   }
   if (code.startsWith("initialization-")) {
-    return "Не удалось подтвердить первоначальную настройку. Проверьте каталог данных и повторите загрузку.";
+    return t("diag.recInitFailed");
   }
   if (code === "load-failed") {
-    return "Не удалось загрузить конфигурацию. Повторите загрузку после проверки данных.";
+    return t("diag.recLoadFailed");
   }
   if (
     code === "write-busy" ||
@@ -825,29 +839,29 @@ function recoveryMessage(code: string): string {
     code === "configuration-changed-during-load" ||
     code === "migration-failed"
   ) {
-    return "Загрузка не завершена. Устраните причину и повторите загрузку.";
+    return t("diag.recLoadIncomplete");
   }
-  return "Конфигурация недоступна. Проверьте данные и повторите загрузку.";
+  return t("diag.recGeneric");
 }
 
 function warningMessage(code: string): string {
   switch (code) {
     case "backup-damaged":
-      return "Резервная копия повреждена. Основные настройки доступны.";
+      return t("diag.warnBackupDamaged");
     case "backup-unverifiable":
-      return "Резервную копию не удалось проверить. Основные настройки доступны.";
+      return t("diag.warnBackupUnverifiable");
     case "backup-unsupported-version":
-      return "Резервная копия сохранена в более новой версии. Проверьте версию Miroli.";
+      return t("diag.warnBackupUnsupported");
     case "backup-symlink":
-      return "Резервная копия недоступна по ссылке. Основные настройки доступны.";
+      return t("diag.warnBackupSymlink");
     case "backup-not-regular-file":
-      return "Резервная копия не является обычным файлом. Основные настройки доступны.";
+      return t("diag.warnBackupNotFile");
     case "backup-unavailable":
-      return "Резервная копия недоступна. Основные настройки доступны.";
+      return t("diag.warnBackupUnavailable");
     case "interrupted-write-remnants":
-      return "Обнаружены остатки прерванной записи. Основные настройки доступны.";
+      return t("diag.warnRemnants");
     default:
-      return "Есть предупреждение о конфигурации. Основные настройки доступны.";
+      return t("diag.warnGeneric");
   }
 }
 
@@ -944,14 +958,13 @@ provide(panelContextKey, {
     <h1 v-if="!authorized">Miroli</h1>
 
     <section v-if="accessLoadState === 'loading'" class="card" aria-live="polite">
-      <p class="message">Проверяем доступ…</p>
+      <p class="message">{{ t("access.checking") }}</p>
     </section>
 
     <section v-else-if="accessLoadState === 'unavailable'" class="card">
-      <h2>Нет связи с зеркалом</h2>
+      <h2>{{ t("access.noConnection") }}</h2>
       <p class="message">
-        Не удалось проверить доступ. Проверьте, что зеркало включено и вы в той же локальной сети,
-        затем повторите попытку.
+        {{ t("access.noConnectionHint") }}
       </p>
       <button
         type="button"
@@ -960,25 +973,24 @@ provide(panelContextKey, {
         :disabled="accessCheckPending"
         @click="retryAccessNow"
       >
-        Повторить проверку
+        {{ t("access.retryCheck") }}
       </button>
     </section>
 
     <section v-if="storageClosed" class="card">
-      <h2>Доступ закрыт</h2>
+      <h2>{{ t("access.closed") }}</h2>
       <p class="message">
-        Хранилище доступа зеркала недоступно. Управление закрыто до восстановления на самом
-        устройстве.
+        {{ t("access.closedHint") }}
       </p>
     </section>
 
     <section v-else-if="showLoginForm" class="card">
-      <h2>Подключение устройства</h2>
+      <h2>{{ t("access.connectDevice") }}</h2>
       <p class="message hint">
-        Код показан на экране зеркала. Введите шесть цифр и название этого устройства.
+        {{ t("access.connectHint") }}
       </p>
       <form class="form" @submit.prevent="submitRedeem">
-        <label for="access-pin">Код с экрана зеркала</label>
+        <label for="access-pin">{{ t("access.pinLabel") }}</label>
         <input
           id="access-pin"
           v-model="pin"
@@ -988,11 +1000,11 @@ provide(panelContextKey, {
           autocomplete="one-time-code"
           pattern="[0-9]*"
           maxlength="6"
-          placeholder="Например, 012345"
+          :placeholder="t('access.pinPlaceholder')"
           :disabled="redeeming || lockoutRemaining > 0"
           @input="onPinInput"
         />
-        <label for="device-name">Название устройства</label>
+        <label for="device-name">{{ t("access.nameLabel") }}</label>
         <input
           id="device-name"
           v-model="deviceNameInput"
@@ -1008,18 +1020,16 @@ provide(panelContextKey, {
           data-testid="redeem-submit"
           :disabled="redeeming || pin.length !== 6 || lockoutRemaining > 0"
         >
-          {{ redeeming ? "Подключаем…" : "Подключиться" }}
+          {{ redeeming ? t("access.connecting") : t("access.connect") }}
         </button>
       </form>
       <p v-if="lockoutRemaining > 0" class="error" role="alert">
-        Пауза после неверных попыток: ещё {{ formatCountdown(lockoutRemaining) }}.
+        {{ t("access.lockoutPause", { time: formatCountdown(lockoutRemaining, loc()) }) }}
       </p>
       <p v-if="redeemError" class="error" role="alert">{{ redeemError }}</p>
       <p v-if="inviteClosedNotice" class="hint">{{ inviteClosedNotice }}</p>
       <p class="hint">
-        После подключения доступ хранится в этом браузере на этом адресе зеркала. Очистка данных
-        браузера или смена адреса может потребовать нового подключения; физического восстановления в
-        этой версии нет.
+        {{ t("access.storageHint") }}
       </p>
     </section>
 
@@ -1032,10 +1042,9 @@ provide(panelContextKey, {
       "
       class="card"
     >
-      <h2>Защита включена</h2>
+      <h2>{{ t("access.protectionOn") }}</h2>
       <p class="message">
-        Попросите владельца открыть на своём устройстве «Устройства» → «Добавить устройство», затем
-        откройте эту страницу снова или нажмите проверку.
+        {{ t("access.protectionOnHint") }}
       </p>
       <button
         type="button"
@@ -1044,16 +1053,15 @@ provide(panelContextKey, {
         :disabled="accessCheckPending"
         @click="backgroundRefresh(true)"
       >
-        Проверить доступность
+        {{ t("access.checkAvailability") }}
       </button>
     </section>
 
     <template v-if="authorized">
       <section v-if="isGuest" class="card" data-testid="guest-banner">
-        <h2>Гостевой режим</h2>
+        <h2>{{ t("access.guestTitle") }}</h2>
         <p class="message">
-          Защита выключена: вам доступно обычное управление. Список устройств и административные
-          действия недоступны.
+          {{ t("access.guestHint") }}
         </p>
       </section>
       <p v-if="actionError" class="error card-message" role="alert">{{ actionError }}</p>

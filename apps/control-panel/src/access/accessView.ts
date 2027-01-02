@@ -6,7 +6,19 @@ import type { AccessRole } from "@miroli/shared";
  * untrusted display data and are always rendered as text.
  */
 
-export function roleLabel(role: AccessRole): string {
+export type PanelLocale = "ru" | "en";
+
+export function roleLabel(role: AccessRole, locale: PanelLocale = "ru"): string {
+  if (locale === "en") {
+    switch (role) {
+      case "owner":
+        return "Owner";
+      case "panel":
+        return "Control panel";
+      case "display":
+        return "Additional screen";
+    }
+  }
   switch (role) {
     case "owner":
       return "Владелец";
@@ -34,10 +46,10 @@ export function sanitizePinInput(value: string): string {
   return value.replace(/\D/g, "").slice(0, 6);
 }
 
-export function formatDateTimeRu(iso: string): string {
+export function formatDateTimeRu(iso: string, locale: PanelLocale = "ru"): string {
   const time = Date.parse(iso);
   if (!Number.isFinite(time)) return "—";
-  return new Intl.DateTimeFormat("ru-RU", {
+  return new Intl.DateTimeFormat(locale === "en" ? "en-GB" : "ru-RU", {
     day: "numeric",
     month: "long",
     year: "numeric",
@@ -53,11 +65,15 @@ export function remainingMs(expiresAtIso: string, nowMs: number): number {
 }
 
 /** "2 мин 05 с" / "45 с" / "истёк" for non-positive remainders. */
-export function formatCountdown(ms: number): string {
-  if (ms <= 0) return "истёк";
+export function formatCountdown(ms: number, locale: PanelLocale = "ru"): string {
+  if (ms <= 0) return locale === "en" ? "expired" : "истёк";
   const totalSeconds = Math.ceil(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
+  if (locale === "en") {
+    if (minutes === 0) return `${seconds} s`;
+    return `${minutes} min ${String(seconds).padStart(2, "0")} s`;
+  }
   if (minutes === 0) return `${seconds} с`;
   return `${minutes} мин ${String(seconds).padStart(2, "0")} с`;
 }

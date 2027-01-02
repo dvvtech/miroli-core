@@ -2623,94 +2623,305 @@ async function main(): Promise<number> {
     );
 
     /* --------------------------- MC-004B scenarios ------------------------------ */
-    await bScenario("MC004B-01 pages CRUD, preview, persistence, 320px", async (step) => {
-      const world = await startI3World(step);
-      const page = world.ownerPage;
-      try {
-        const initialCount = await page.evaluate(async () => {
-          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
-          const b = (await r.json()) as { configuration: { pages: unknown[] } };
-          return b.configuration.pages.length;
-        });
-        step("arrows shown only with several pages; preview opens and closes");
-        await page.evaluate(() => {
-          window.location.hash = "#/";
-        });
-        await page
-          .locator('[data-testid="mirror-thumb"]')
-          .waitFor({ state: "visible", timeout: 20_000 });
-        const expectedArrows = initialCount > 1 ? 1 : 0;
-        assert(
-          (await page.locator('[data-testid="page-next"]').count()) === expectedArrows,
-          "next arrow presence does not match page count",
-        );
-        assert(
-          (await page.locator('[data-testid="page-prev"]').count()) === expectedArrows,
-          "prev arrow presence does not match page count",
-        );
-        await page.locator('[data-testid="preview-open"]').click();
-        await page
-          .locator('[data-testid="preview-close"]')
-          .waitFor({ state: "visible", timeout: 20_000 });
-        await page.locator('[data-testid="preview-close"]').click();
-        step("create a page through the sheet");
-        await page.evaluate(() => {
-          window.location.hash = "#/pages";
-        });
-        await page.locator('[data-testid="page-add"]').click();
-        await page.locator("#new-page-name").fill("Утро B");
-        await page.locator('[data-testid="page-add-save"]').click();
-        await page
-          .locator('[data-testid^="page-open-"]')
-          .nth(initialCount)
-          .waitFor({ state: "visible", timeout: 20_000 });
-        step("tap the new card selects it on the mirror without a config write");
-        const before = await page.evaluate(async () => {
-          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
-          return ((await r.json()) as { revision: number }).revision;
-        });
-        await page.locator('[data-testid^="page-open-"]').nth(initialCount).click();
-        await page
-          .locator('[data-testid="page-on-mirror"]')
-          .first()
-          .waitFor({ state: "visible", timeout: 20_000 });
-        const after = await page.evaluate(async () => {
-          const r = await fetch("/api/v1/configuration", { cache: "no-store" });
-          return ((await r.json()) as { revision: number }).revision;
-        });
-        assert(before === after, "page switch wrote the configuration");
-        step("duplicate the first page from its menu");
-        await page.locator('[data-testid^="page-menu-"]').first().click();
-        await page.locator('[data-testid="page-duplicate"]').click();
-        await page
-          .locator('[data-testid^="page-open-"]')
-          .nth(initialCount + 1)
-          .waitFor({ state: "visible", timeout: 20_000 });
-        step("reload persists every page");
-        await page.reload({ waitUntil: "domcontentloaded" });
-        await page.evaluate(() => {
-          window.location.hash = "#/pages";
-        });
-        await page.waitForFunction(
-          (expected) =>
-            document.querySelectorAll('[data-testid^="page-open-"]').length === expected,
-          initialCount + 2,
-          { timeout: 20_000 },
-        );
-        step("320px viewport has no horizontal page scroll");
-        await page.setViewportSize({ width: 320, height: 700 });
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth - window.innerWidth,
-        );
-        assert(overflow <= 1, `horizontal overflow at 320px: ${overflow}px`);
-        await page.screenshot({ path: join(shotsDir, "mc004b-pages-320.png") });
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.screenshot({ path: join(shotsDir, "mc004b-pages-390.png") });
-        return "arrow presence matches page count, fullscreen preview in-panel, create+duplicate+tap-select persisted across reload without revision change on switch, 320px no h-scroll";
-      } finally {
-        await world.close();
-      }
-    });
+    await bScenario(
+      "MC004B-01 pages CRUD reorder start delete preview touch persistence",
+      async (step) => {
+        const world = await startI3World(step);
+        const page = world.ownerPage;
+        try {
+          const initialCount = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            const b = (await r.json()) as { configuration: { pages: unknown[] } };
+            return b.configuration.pages.length;
+          });
+          step("arrows shown only with several pages; preview opens and closes");
+          await page.evaluate(() => {
+            window.location.hash = "#/";
+          });
+          await page
+            .locator('[data-testid="mirror-thumb"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const expectedArrows = initialCount > 1 ? 1 : 0;
+          assert(
+            (await page.locator('[data-testid="page-next"]').count()) === expectedArrows,
+            "next arrow presence does not match page count",
+          );
+          assert(
+            (await page.locator('[data-testid="page-prev"]').count()) === expectedArrows,
+            "prev arrow presence does not match page count",
+          );
+          await page.locator('[data-testid="preview-open"]').click();
+          await page
+            .locator('[data-testid="preview-close"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await page.locator('[data-testid="preview-close"]').click();
+          step("create a page through the sheet");
+          await page.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await page.locator('[data-testid="page-add"]').click();
+          await page.locator("#new-page-name").fill("Утро B");
+          await page.locator('[data-testid="page-add-save"]').click();
+          await page
+            .locator('[data-testid^="page-open-"]')
+            .nth(initialCount)
+            .waitFor({ state: "visible", timeout: 20_000 });
+          step("tap the new card selects it on the mirror without a config write");
+          const before = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            return ((await r.json()) as { revision: number }).revision;
+          });
+          await page.locator('[data-testid^="page-open-"]').nth(initialCount).click();
+          await page
+            .locator('[data-testid="page-on-mirror"]')
+            .first()
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const after = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            return ((await r.json()) as { revision: number }).revision;
+          });
+          assert(before === after, "page switch wrote the configuration");
+          step("duplicate the first page from its menu");
+          await page.locator('[data-testid^="page-menu-"]').first().click();
+          await page.locator('[data-testid="page-duplicate"]').click();
+          await page
+            .locator('[data-testid^="page-open-"]')
+            .nth(initialCount + 1)
+            .waitFor({ state: "visible", timeout: 20_000 });
+          step("set the duplicated page as startup and move the new page up");
+          const firstPageId = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            const b = (await r.json()) as { configuration: { pages: Array<{ id: string }> } };
+            return b.configuration.pages[b.configuration.pages.length - 1]!.id;
+          });
+          await page.locator('[data-testid^="page-menu-"]').last().click();
+          await page.locator('[data-testid="page-set-start"]').click();
+          await page.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+          const activeAfter = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+            return ((await r.json()) as { configuration: { activePageId: string } }).configuration
+              .activePageId;
+          });
+          assert(activeAfter === firstPageId, "set-start did not persist");
+          const namesBefore = await page
+            .locator(".page-name")
+            .allInnerTexts()
+            .then((xs) => xs.map((x) => x.trim()));
+          await page.locator('[data-testid^="page-menu-"]').nth(initialCount).click();
+          await page.locator('[data-testid="page-move-up"]').click();
+          await page.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+          const namesAfter = await page
+            .locator(".page-name")
+            .allInnerTexts()
+            .then((xs) => xs.map((x) => x.trim()));
+          assert(
+            namesAfter[initialCount - 1] === "Утро B" && namesBefore[initialCount] === "Утро B",
+            `move-up did not reorder: ${JSON.stringify(namesBefore)} -> ${JSON.stringify(namesAfter)}`,
+          );
+          step("delete the current (duplicated) page; current falls back to startup");
+          await page
+            .locator('[data-testid^="page-open-"]')
+            .nth(initialCount + 1)
+            .click();
+          await page
+            .locator('[data-testid="page-on-mirror"]')
+            .first()
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await page
+            .locator('[data-testid^="page-menu-"]')
+            .nth(initialCount + 1)
+            .click();
+          await page.locator('[data-testid="page-delete"]').click();
+          await page.locator('[data-testid="page-delete-confirm"]').click();
+          {
+            const deadline = Date.now() + 20_000;
+            let count: number | undefined;
+            while (Date.now() <= deadline && count !== initialCount + 1) {
+              count = await page.evaluate(async () => {
+                const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+                const b = (await r.json().catch(() => null)) as {
+                  configuration?: { pages?: unknown[] };
+                } | null;
+                return b?.configuration?.pages?.length;
+              });
+              if (count !== initialCount + 1) await sleep(250);
+            }
+            assert(
+              count === initialCount + 1,
+              `delete did not remove the page (count=${count}, initial=${initialCount})`,
+            );
+          }
+          const afterDelete = await page.evaluate(async () => {
+            const c = (await (
+              await fetch("/api/v1/configuration", { cache: "no-store" })
+            ).json()) as {
+              configuration: { activePageId: string; pages: unknown[] };
+            };
+            const cur = (await (
+              await fetch("/api/v1/pages/current", { cache: "no-store" })
+            ).json()) as {
+              currentPageId: string;
+            };
+            return {
+              pages: c.configuration.pages.length,
+              active: c.configuration.activePageId,
+              current: cur.currentPageId,
+            };
+          });
+          assert(afterDelete.pages === initialCount + 1, "delete did not remove the page");
+          assert(
+            afterDelete.current === afterDelete.active,
+            "deleted current did not fall back to startup",
+          );
+          step("reload persists every remaining page");
+          await page.reload({ waitUntil: "domcontentloaded" });
+          await page.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await page.waitForFunction(
+            (expected) =>
+              document.querySelectorAll('[data-testid^="page-open-"]').length === expected,
+            initialCount + 1,
+            { timeout: 20_000 },
+          );
+          step("touch tap opens preview; one swipe sends exactly one step");
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.evaluate(() => {
+            window.location.hash = "#/";
+          });
+          await page
+            .locator('[data-testid="mirror-thumb-button"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const thumbBox = await page.locator('[data-testid="mirror-thumb-button"]').boundingBox();
+          assert(thumbBox !== null, "thumbnail button has no box");
+          const cdp = await page.context().newCDPSession(page);
+          const tapAt = async (x: number, y: number) => {
+            await cdp.send("Input.dispatchTouchEvent", {
+              type: "touchStart",
+              touchPoints: [{ x, y, id: 1 }],
+            });
+            await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          };
+          await tapAt(thumbBox!.x + thumbBox!.width / 2, thumbBox!.y + thumbBox!.height / 2);
+          await page
+            .locator('[data-testid="preview-close"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const closeBox = await page.locator('[data-testid="preview-close"]').boundingBox();
+          assert(closeBox !== null, "preview close button has no box");
+          await tapAt(closeBox!.x + closeBox!.width / 2, closeBox!.y + closeBox!.height / 2);
+          await cdp.detach().catch(() => undefined);
+          await page
+            .locator('[data-testid="preview-close"]')
+            .waitFor({ state: "hidden", timeout: 20_000 });
+          const swipeIds = await page.evaluate(async () => {
+            const cur = (await (
+              await fetch("/api/v1/pages/current", { cache: "no-store" })
+            ).json()) as {
+              currentPageId: string;
+              pages: Array<{ id: string }>;
+            };
+            return { current: cur.currentPageId, ids: cur.pages.map((p) => p.id) };
+          });
+          await page.evaluate(() => {
+            const el = document.querySelector<HTMLElement>('[data-testid="mirror-thumb"]')!;
+            const opts = (x: number, y: number) => ({
+              bubbles: true,
+              clientX: x,
+              clientY: y,
+              pointerId: 7,
+            });
+            el.dispatchEvent(new PointerEvent("pointerdown", opts(300, 400)));
+            el.dispatchEvent(new PointerEvent("pointerup", opts(170, 405)));
+          });
+          {
+            const expectedNextId =
+              swipeIds.ids[(swipeIds.ids.indexOf(swipeIds.current) + 1) % swipeIds.ids.length];
+            const deadline = Date.now() + 20_000;
+            let seen: string | undefined;
+            while (Date.now() <= deadline && seen !== expectedNextId) {
+              seen = await page.evaluate(async () => {
+                const r = await fetch("/api/v1/pages/current", { cache: "no-store" });
+                return ((await r.json().catch(() => null)) as { currentPageId?: string } | null)
+                  ?.currentPageId;
+              });
+              if (seen !== expectedNextId) await sleep(250);
+            }
+            assert(seen === expectedNextId, "swipe did not step exactly once (poll timeout)");
+          }
+          const swipeAfter = await page.evaluate(async () => {
+            const cur = (await (
+              await fetch("/api/v1/pages/current", { cache: "no-store" })
+            ).json()) as {
+              currentPageId: string;
+            };
+            return cur.currentPageId;
+          });
+          const fromIdx = swipeIds.ids.indexOf(swipeIds.current);
+          const expectedNext = swipeIds.ids[(fromIdx + 1) % swipeIds.ids.length];
+          assert(
+            swipeAfter === expectedNext,
+            `one swipe did not step exactly once: ${swipeIds.current} -> ${swipeAfter}, expected ${expectedNext}`,
+          );
+          step("delete down to the last page; its delete action disappears");
+          await page.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await page
+            .locator('[data-testid^="page-open-"]')
+            .first()
+            .waitFor({ state: "visible", timeout: 20_000 });
+          for (let guard = 0; guard < 10; guard++) {
+            const count = await page.evaluate(
+              () => document.querySelectorAll('[data-testid^="page-open-"]').length,
+            );
+            if (count <= 1) break;
+            await page.locator('[data-testid^="page-menu-"]').first().click();
+            await page.locator('[data-testid="page-delete"]').click();
+            await page.locator('[data-testid="page-delete-confirm"]').click();
+            await page.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+            await page.waitForFunction(
+              (prev) => document.querySelectorAll('[data-testid^="page-open-"]').length < prev,
+              count,
+              { timeout: 20_000 },
+            );
+          }
+          await page.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await page.locator('[data-testid^="page-menu-"]').first().click();
+          assert(
+            (await page.locator('[data-testid="page-delete"]').count()) === 0,
+            "last page still offers deletion",
+          );
+          await page.keyboard.press("Escape");
+          step("landscape phone viewport has no horizontal overflow");
+          await page.setViewportSize({ width: 844, height: 390 });
+          await page.evaluate(() => {
+            window.location.hash = "#/";
+          });
+          await page
+            .locator('[data-testid="mirror-thumb"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const landscapeOverflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - window.innerWidth,
+          );
+          assert(landscapeOverflow <= 1, `horizontal overflow at 844x390: ${landscapeOverflow}px`);
+          await page.screenshot({ path: join(shotsDir, "mc004b-mirror-landscape.png") });
+          step("320px viewport has no horizontal page scroll");
+          await page.setViewportSize({ width: 320, height: 700 });
+          const overflow = await page.evaluate(
+            () => document.documentElement.scrollWidth - window.innerWidth,
+          );
+          assert(overflow <= 1, `horizontal overflow at 320px: ${overflow}px`);
+          await page.screenshot({ path: join(shotsDir, "mc004b-pages-320.png") });
+          await page.setViewportSize({ width: 390, height: 844 });
+          await page.screenshot({ path: join(shotsDir, "mc004b-pages-390.png") });
+          return "create+duplicate+set-start+reorder persisted, tap-select without revision change, deleted current fell back to startup, last page undeletable, touch tap preview + single-step swipe, 320px and landscape no h-scroll";
+        } finally {
+          await world.close();
+        }
+      },
+    );
 
     await bScenario("MC004B-02 two-panel conflict and guest without document", async (step) => {
       const world = await startI3World(step);
@@ -2750,6 +2961,8 @@ async function main(): Promise<number> {
         const kept = await world.ownerPage.locator("#rename-page").inputValue();
         assert(kept === "Правка владельца", "conflict lost the local form");
         step("guest never requests the full document");
+        // Leaving the open conflicted form asks before discarding (F3).
+        world.ownerPage.on("dialog", (dialog) => dialog.accept().catch(() => undefined));
         await goPanelSettings(world.ownerPage);
         await world.ownerPage.locator('[data-testid="protection-off"]').click();
         await world.ownerPage.locator('[data-testid="protection-off-confirm"]').click();
@@ -2824,6 +3037,29 @@ async function main(): Promise<number> {
           undefined,
           { timeout: 20_000 },
         );
+        step("re-include the second page; the backend timer actually switches pages");
+        const currentBefore = await page.evaluate(async () => {
+          const r = await fetch("/api/v1/pages/current", { cache: "no-store" });
+          return ((await r.json()) as { currentPageId: string }).currentPageId;
+        });
+        await page.locator('[data-testid^="page-menu-"]').nth(1).click();
+        await page.locator("#page-auto").check();
+        await page.locator('[data-testid="page-rotation-save"]').click();
+        await page.locator("#rename-page").waitFor({ state: "hidden", timeout: 20_000 });
+        {
+          const deadline = Date.now() + 30_000;
+          let switched = false;
+          while (Date.now() <= deadline && !switched) {
+            const now = await page.evaluate(async () => {
+              const r = await fetch("/api/v1/pages/current", { cache: "no-store" });
+              return ((await r.json().catch(() => null)) as { currentPageId?: string } | null)
+                ?.currentPageId;
+            });
+            switched = now !== undefined && now !== currentBefore;
+            if (!switched) await sleep(300);
+          }
+          assert(switched, "backend rotation timer did not switch the page");
+        }
         step("switch panel language to English without touching device language");
         await goPanelSettings(page);
         await page.locator('[data-testid="panel-locale"]').selectOption("en");
@@ -2831,20 +3067,33 @@ async function main(): Promise<number> {
           .locator('[data-testid="nav-pages"]')
           .getByText("Pages")
           .waitFor({ state: "visible", timeout: 20_000 });
+        await page
+          .getByRole("heading", { name: "Devices" })
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await page
+          .getByRole("heading", { name: "Security" })
+          .waitFor({ state: "visible", timeout: 20_000 });
+        await page
+          .getByRole("heading", { name: "Diagnostics" })
+          .waitFor({ state: "visible", timeout: 20_000 });
         step("owner renames the mirror device; device.language is unchanged");
         await page.locator('[data-testid="device-settings-name"]').fill("Зеркало B");
         await page.locator('[data-testid="device-settings-save"]').click();
-        await page.waitForFunction(
-          async (expected) => {
-            const r = await fetch("/api/v1/configuration", { cache: "no-store" });
-            const b = (await r.json().catch(() => null)) as {
-              configuration?: { device?: { name?: string } };
-            } | null;
-            return b?.configuration?.device?.name === expected;
-          },
-          "Зеркало B",
-          { timeout: 20_000 },
-        );
+        {
+          const deadline = Date.now() + 20_000;
+          let savedName: string | undefined;
+          while (Date.now() <= deadline && savedName !== "Зеркало B") {
+            savedName = await page.evaluate(async () => {
+              const r = await fetch("/api/v1/configuration", { cache: "no-store" });
+              const b = (await r.json().catch(() => null)) as {
+                configuration?: { device?: { name?: string } };
+              } | null;
+              return b?.configuration?.device?.name;
+            });
+            if (savedName !== "Зеркало B") await sleep(300);
+          }
+          assert(savedName === "Зеркало B", `device rename did not persist (last=${savedName})`);
+        }
         const device = await page.evaluate(async () => {
           const r = await fetch("/api/v1/configuration", { cache: "no-store" });
           const b = (await r.json()) as {
@@ -2865,11 +3114,101 @@ async function main(): Promise<number> {
           .waitFor({ state: "visible", timeout: 20_000 });
         await page.setViewportSize({ width: 1280, height: 800 });
         await page.screenshot({ path: join(shotsDir, "mc004b-mirror-wide-en.png") });
-        return "global rotation saved at the 5s bound with <2 participating hint, panel EN independent from device language, device rename persisted";
+        return "rotation at 5s bound explained <2 participants, then actually switched pages on the backend timer, panel EN covered Devices/Security/Diagnostics and stayed independent from device language, device rename persisted";
       } finally {
         await world.close();
       }
     });
+
+    await bScenario(
+      "MC004B-04 pinned mirror edit target and live second-panel update",
+      async (step) => {
+        const world = await startI3World(step);
+        const page = world.ownerPage;
+        let panelCtx: I3World["ownerCtx"] | undefined;
+        try {
+          const pin = await createInviteViaUi(world, "panel");
+          panelCtx = (await redeemViaForm(world.panelOrigin, pin, "Панель F1", false)).ctx;
+          const panelPage = panelCtx.pages()[0]!;
+          step("owner opens the edit sheet for page A and types a new name");
+          await page.evaluate(() => {
+            window.location.hash = "#/";
+          });
+          await page
+            .locator('[data-testid="edit-current-page"]')
+            .waitFor({ state: "visible", timeout: 20_000 });
+          const pageA = await page.evaluate(async () => {
+            const r = await fetch("/api/v1/pages/current", { cache: "no-store" });
+            return (await r.json()) as {
+              currentPageId: string;
+              pages: Array<{ id: string; name: string }>;
+            };
+          });
+          await page.locator('[data-testid="edit-current-page"]').click();
+          await page.locator("#current-page-name").fill("A переименована R1");
+          step("the second panel switches the mirror to another page meanwhile");
+          await panelPage.evaluate(() => {
+            window.location.hash = "#/pages";
+          });
+          await panelPage
+            .locator('[data-testid^="page-open-"]')
+            .nth(1)
+            .waitFor({ state: "visible", timeout: 20_000 });
+          await panelPage.locator('[data-testid^="page-open-"]').nth(1).click();
+          {
+            const deadline = Date.now() + 20_000;
+            let moved = false;
+            while (Date.now() <= deadline && !moved) {
+              const now = await panelPage.evaluate(async () => {
+                const r = await fetch("/api/v1/pages/current", { cache: "no-store" });
+                return ((await r.json().catch(() => null)) as { currentPageId?: string } | null)
+                  ?.currentPageId;
+              });
+              moved = now !== undefined && now !== pageA.currentPageId;
+              if (!moved) await sleep(250);
+            }
+            assert(moved, "second panel switch did not move the mirror");
+          }
+          step("owner save still renames A and does not pull the mirror back");
+          await page.locator('[data-testid="current-page-rename-save"]').click();
+          await page.locator("#current-page-name").waitFor({ state: "hidden", timeout: 20_000 });
+          const renamed = await page.evaluate(async (id) => {
+            const doc = (await (
+              await fetch("/api/v1/configuration", { cache: "no-store" })
+            ).json()) as {
+              configuration: { pages: Array<{ id: string; name: string }> };
+            };
+            const cur = (await (
+              await fetch("/api/v1/pages/current", { cache: "no-store" })
+            ).json()) as {
+              currentPageId: string;
+            };
+            return {
+              name: doc.configuration.pages.find((p) => p.id === id)?.name,
+              current: cur.currentPageId,
+            };
+          }, pageA.currentPageId);
+          assert(renamed.name === "A переименована R1", `pinned rename missed A: ${renamed.name}`);
+          assert(renamed.current !== pageA.currentPageId, "mirror was pulled back to A");
+          step("owner device rename reaches the second panel without reload");
+          await goPanelSettings(page);
+          await page.locator('[data-testid="device-settings-name"]').fill("Зеркало R1live");
+          await page.locator('[data-testid="device-settings-save"]').click();
+          await panelPage.evaluate(() => {
+            window.location.hash = "#/";
+          });
+          await panelPage.waitForFunction(
+            () => document.body.innerText.includes("Зеркало R1live"),
+            undefined,
+            { timeout: 20_000 },
+          );
+          return "edit sheet stayed pinned to A across a current-page switch (rename hit A, mirror stayed on B), device rename propagated to the second panel live";
+        } finally {
+          await panelCtx?.close().catch(() => undefined);
+          await world.close();
+        }
+      },
+    );
 
     /* --------------------------- H5 scenarios ------------------------------ */
     {
@@ -2936,9 +3275,9 @@ async function main(): Promise<number> {
     const failedB004 = b004Scenarios.filter((s) => !s.pass);
     const b004Ids = b004Scenarios.map((s) => s.name.split(" ")[0]);
     const b004Exact =
-      b004Scenarios.length === 3 &&
-      new Set(b004Ids).size === 3 &&
-      ["MC004B-01", "MC004B-02", "MC004B-03"].every((id) => b004Ids.includes(id));
+      b004Scenarios.length === 4 &&
+      new Set(b004Ids).size === 4 &&
+      ["MC004B-01", "MC004B-02", "MC004B-03", "MC004B-04"].every((id) => b004Ids.includes(id));
     const h5Ids = h5Scenarios.map((s) => s.name.split(" ")[0]);
     const h5Exact =
       h5Scenarios.length === 6 &&
@@ -3025,7 +3364,7 @@ async function main(): Promise<number> {
       ...i3rScenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),
-      `MC-004B scenarios: ${report.mc004b.passed}/3 passed (exact set: ${b004Exact})`,
+      `MC-004B scenarios: ${report.mc004b.passed}/4 passed (exact set: ${b004Exact})`,
       ...b004Scenarios.map(
         (s) => `${s.pass ? "PASS" : "FAIL"} ${s.name} (${s.durationMs}ms) ${s.detail}`,
       ),

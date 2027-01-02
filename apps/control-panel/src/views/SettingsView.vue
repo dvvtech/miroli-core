@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, inject, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useRouter } from "vue-router";
-import type { DeviceDateFormat, HourFormat } from "@miroli/shared";
+import { onBeforeRouteLeave, useRouter } from "vue-router";
+import type { DeviceConfiguration, DeviceDateFormat, HourFormat } from "@miroli/shared";
 import { panelContextKey } from "../context.js";
-import { usePanelStore } from "../stores/panel.js";
+import { usePanelStore, type ExpectedVersion } from "../stores/panel.js";
 import { storePanelLocale } from "../i18n.js";
 import {
   canRenameDevice,
@@ -20,53 +20,101 @@ const store = usePanelStore();
 const { t, locale } = useI18n();
 const router = useRouter();
 
+const loc = (): "ru" | "en" => (locale.value === "en" ? "en" : "ru");
 function setLocale(v: string) {
   locale.value = v === "en" ? "en" : "ru";
   storePanelLocale(locale.value);
 }
 
-// Mirror (device) settings — owner only; fields preserved verbatim as text/select.
+// Mirror (device) settings — owner only; fields preserved verbatim as
+// text/select. Base snapshot + pinned version: a background resync never
+// silently re-bases old edits onto a fresh revision (F3).
 const devName = ref("");
 const devLanguage = ref("");
 const devZone = ref("");
 const devHour = ref<HourFormat>("24");
 const devDate = ref<DeviceDateFormat>("inherit");
-const devDirty = ref(false);
+const devBase = ref<DeviceConfiguration | null>(null);
+const devBaseVersion = ref<ExpectedVersion | null>(null);
 const devError = ref<string | null>(null);
+const devConflict = ref(false);
+const writeBlocked = computed(() => (ctx.readyStatus.value?.writeObstacles.length ?? 0) > 0);
+const devDirty = computed(() => {
+  const b = devBase.value;
+  if (!b) return false;
+  return (
+    devName.value !== b.name ||
+    devLanguage.value !== b.language ||
+    devZone.value !== b.timeZone ||
+    devHour.value !== b.hourFormat ||
+    devDate.value !== b.dateFormat
+  );
+});
+function initDevice(force = false) {
+  const d = store.config?.device;
+  if (!d) return;
+  if (!force && devDirty.value) return;
+  devName.value = d.name;
+  devLanguage.value = d.language;
+  devZone.value = d.timeZone;
+  devHour.value = d.hourFormat;
+  devDate.value = d.dateFormat;
+  devBase.value = { ...d };
+  devBaseVersion.value = store.doc
+    ? { generationId: store.doc.generationId, revision: store.doc.revision }
+    : null;
+  devConflict.value = false;
+  devError.value = null;
+}
 watch(
-  () => store.config?.device,
-  (d) => {
-    if (!d || devDirty.value) return;
-    devName.value = d.name;
-    devLanguage.value = d.language;
-    devZone.value = d.timeZone;
-    devHour.value = d.hourFormat;
-    devDate.value = d.dateFormat;
-  },
+  () => store.doc,
+  () => initDevice(),
   { immediate: true },
 );
-for (const r of [devName, devLanguage, devZone, devHour, devDate])
-  watch(r, () => (devDirty.value = true));
 
 async function saveDevice() {
   devError.value = null;
+  devConflict.value = false;
+  const submitted: DeviceConfiguration = {
+    name: devName.value.trim(),
+    language: devLanguage.value.trim(),
+    timeZone: devZone.value.trim(),
+    hourFormat: devHour.value,
+    dateFormat: devDate.value,
+  };
   const outcome = await store.save(
     ctx.panelFetch,
     (draft) => {
-      draft.device = {
-        name: devName.value.trim(),
-        language: devLanguage.value.trim(),
-        timeZone: devZone.value.trim(),
-        hourFormat: devHour.value,
-        dateFormat: devDate.value,
-      };
+      draft.device = { ...submitted };
     },
     ctx.isCurrentSession,
+    devBaseVersion.value,
   );
-  const key = outcomeMessageKey(outcome);
-  if (key) devError.value = t(key);
-  else devDirty.value = false;
+  if (outcome === "saved") {
+    const stillSame =
+      devName.value === submitted.name &&
+      devLanguage.value === submitted.language &&
+      devZone.value === submitted.timeZone &&
+      devHour.value === submitted.hourFormat &&
+      devDate.value === submitted.dateFormat;
+    devBase.value = { ...submitted };
+    devBaseVersion.value = store.doc
+      ? { generationId: store.doc.generationId, revision: store.doc.revision }
+      : null;
+    if (stillSame) initDevice(true);
+  } else {
+    devConflict.value = outcome === "conflict";
+    devError.value = t(outcomeMessageKey(outcome) ?? "errors.generic");
+  }
 }
+function rereadDevice() {
+  initDevice(true);
+}
+onBeforeRouteLeave(() => {
+  if (!ctx.authorized.value) return true;
+  if (devDirty.value && !window.confirm(t("pages.discardConfirm"))) return false;
+  return true;
+});
 const dateFormats: DeviceDateFormat[] = ["inherit", "long", "short", "dot", "dash", "slash"];
 const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null);
 </script>
@@ -121,10 +169,19 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         <p class="hint">{{ t("settings.regionalNote") }}</p>
         <p v-if="devError" class="error" role="alert">{{ devError }}</p>
         <button
+          v-if="devConflict"
+          type="button"
+          class="secondary"
+          data-testid="device-settings-reread"
+          @click="rereadDevice"
+        >
+          {{ t("pages.reread") }}
+        </button>
+        <button
           type="submit"
           class="primary"
           data-testid="device-settings-save"
-          :disabled="store.saving || !devDirty"
+          :disabled="store.saving || !devDirty || !ctx.commandsEnabled.value || writeBlocked"
         >
           {{ t("settings.saveMirror") }}
         </button>
@@ -156,26 +213,26 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
       <p class="row">
         <span>Backend:</span>
         <span v-if="ctx.health.value">ok · v{{ ctx.health.value.version }}</span>
-        <span v-else-if="ctx.healthError.value" class="error"
-          >недоступен ({{ ctx.healthError.value }})</span
-        >
+        <span v-else-if="ctx.healthError.value" class="error">{{
+          t("diag.unavailable", { error: ctx.healthError.value })
+        }}</span>
         <span v-else>…</span>
       </p>
       <template v-if="ctx.readyStatus.value">
         <p class="row">
-          <span>Ревизия:</span><span>{{ ctx.readyStatus.value.revision }}</span>
+          <span>{{ t("diag.revision") }}:</span><span>{{ ctx.readyStatus.value.revision }}</span>
         </p>
         <p v-for="code in ctx.notices.value" :key="`w-${code}`" class="hint">
           {{ ctx.warningMessage(code) }}
         </p>
         <p v-if="ctx.readyStatus.value.writeObstacles.length > 0" class="error">
-          Настройки загружены, сохранение заблокировано.
+          {{ t("diag.writeBlockedLoaded") }}
         </p>
       </template>
       <p v-else-if="ctx.recoveryStatus.value" class="error">
         {{ ctx.recoveryMessage(ctx.recoveryStatus.value.code) }}
       </p>
-      <p v-else-if="!ctx.configError.value" class="hint">Получаем состояние конфигурации…</p>
+      <p v-else-if="!ctx.configError.value" class="hint">{{ t("diag.loadingConfig") }}</p>
       <p v-if="ctx.configError.value" class="error">{{ ctx.configError.value }}</p>
       <p v-if="ctx.retryNotice.value" class="hint">{{ ctx.retryNotice.value }}</p>
       <button
@@ -186,7 +243,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         :disabled="ctx.retrying.value || !ctx.commandsEnabled.value"
         @click="ctx.retryConfig()"
       >
-        {{ ctx.retrying.value ? "Загружаем настройки…" : "Повторить загрузку" }}
+        {{ ctx.retrying.value ? t("diag.retryingLoad") : t("diag.retryLoad") }}
       </button>
       <button
         type="button"
@@ -194,7 +251,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         :disabled="ctx.retrying.value || ctx.accessCheckPending.value"
         @click="ctx.refreshAll()"
       >
-        Обновить состояние
+        {{ t("diag.refreshState") }}
       </button>
       <button
         type="button"
@@ -203,38 +260,41 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         :disabled="!ctx.commandsEnabled.value"
         @click="ctx.sendTest()"
       >
-        Проверить экран
+        {{ t("diag.screenTest") }}
       </button>
-      <p v-if="ctx.lastSentAt.value" class="hint">Запрос отправлен, проверьте Display.</p>
+      <p v-if="ctx.lastSentAt.value" class="hint">{{ t("diag.testSent") }}</p>
     </section>
 
     <template v-if="ctx.canManageDevices.value">
       <section class="card" data-testid="devices-section">
-        <h2>Устройства</h2>
-        <p v-if="ctx.devices.value === null" class="hint">Загружаем список устройств…</p>
+        <h2>{{ t("access.devices") }}</h2>
+        <p v-if="ctx.devices.value === null" class="hint">{{ t("access.loadingDevices") }}</p>
         <article v-for="device in ctx.devices.value ?? []" :key="device.id" class="device-card">
           <p class="device-title">
             <strong>{{ device.name }}</strong>
-            <span v-if="device.isCurrent" class="badge">Это устройство</span>
+            <span v-if="device.isCurrent" class="badge">{{ t("access.thisDevice") }}</span>
           </p>
           <p class="row">
-            <span>Роль:</span><span>{{ roleLabel(device.role) }}</span>
+            <span>{{ t("access.role") }}:</span><span>{{ roleLabel(device.role, loc()) }}</span>
           </p>
           <p class="row">
-            <span>Подключено:</span><span>{{ formatDateTimeRu(device.createdAt) }}</span>
+            <span>{{ t("access.connectedAt") }}:</span
+            ><span>{{ formatDateTimeRu(device.createdAt, loc()) }}</span>
           </p>
           <p class="row">
-            <span>Последняя активность:</span
-            ><span>{{ formatDateTimeRu(device.lastActivityAt) }}</span>
+            <span>{{ t("access.lastActivity") }}:</span
+            ><span>{{ formatDateTimeRu(device.lastActivityAt, loc()) }}</span>
           </p>
           <p class="row">
-            <span>Связь:</span
-            ><span>{{ device.connected ? "Сейчас подключено" : "Не подключено" }}</span>
+            <span>{{ t("access.connection") }}:</span
+            ><span>{{
+              device.connected ? t("access.connectedNow") : t("access.notConnected")
+            }}</span>
           </p>
           <template
             v-if="ctx.currentRole.value && canRenameDevice(ctx.currentRole.value, device.isCurrent)"
           >
-            <label :for="`rename-${device.id}`">Название устройства</label>
+            <label :for="`rename-${device.id}`">{{ t("access.nameLabel") }}</label>
             <input
               :id="`rename-${device.id}`"
               :data-testid="`rename-input-${device.id}`"
@@ -252,7 +312,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               :disabled="!ctx.renameChanged(device) || ctx.busyAction.value !== null"
               @click="ctx.submitRename(device)"
             >
-              Сохранить название
+              {{ t("access.saveName") }}
             </button>
           </template>
           <template
@@ -268,7 +328,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               :disabled="ctx.busyAction.value !== null"
               @click="ctx.pendingRevokeId.value = device.id"
             >
-              Отозвать устройство
+              {{ t("access.revokeDevice") }}
             </button>
             <div
               v-if="ctx.pendingRevokeId.value === device.id"
@@ -276,8 +336,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               role="alertdialog"
             >
               <p>
-                Отозвать устройство «{{ device.name }}»? Оно потеряет доступ и для подключения
-                потребуется новое приглашение.
+                {{ t("access.revokeConfirm", { name: device.name }) }}
               </p>
               <div class="button-row">
                 <button
@@ -287,7 +346,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                   :disabled="ctx.busyAction.value !== null"
                   @click="ctx.confirmRevoke(device)"
                 >
-                  Да, отозвать
+                  {{ t("access.revokeYes") }}
                 </button>
                 <button
                   type="button"
@@ -297,7 +356,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                     ctx.focusTestId(`revoke-${device.id}`);
                   "
                 >
-                  Отмена
+                  {{ t("common.cancel") }}
                 </button>
               </div>
             </div>
@@ -305,18 +364,17 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         </article>
 
         <template v-if="ctx.isOwner.value">
-          <h3>Добавить устройство</h3>
+          <h3>{{ t("access.addDevice") }}</h3>
           <div v-if="ctx.invite.value" class="confirm-block" data-testid="invite-waiting">
             <p>
-              Ожидаем подключение: {{ roleLabel(ctx.invite.value.role) }}. Код и адрес показаны на
-              экране зеркала.
+              {{ t("access.inviteWaiting", { role: roleLabel(ctx.invite.value.role, loc()) }) }}
             </p>
             <p class="row">
-              <span>Осталось времени:</span
-              ><span>{{ formatCountdown(ctx.inviteRemaining.value) }}</span>
+              <span>{{ t("access.timeLeft") }}:</span
+              ><span>{{ formatCountdown(ctx.inviteRemaining.value, loc()) }}</span>
             </p>
             <p class="row">
-              <span>Осталось попыток ввода:</span
+              <span>{{ t("access.attemptsInput") }}:</span
               ><span>{{ ctx.invite.value.attemptsRemaining }}</span>
             </p>
             <button
@@ -326,17 +384,17 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               :disabled="ctx.busyAction.value !== null"
               @click="ctx.submitCancelInvite()"
             >
-              Отменить приглашение
+              {{ t("access.cancelInvite") }}
             </button>
           </div>
           <form v-else class="form" @submit.prevent="ctx.submitInvite()">
             <label
-              ><input v-model="ctx.inviteRole.value" type="radio" value="panel" /> Панель управления
-              — обычное управление, список устройств и переименование себя</label
+              ><input v-model="ctx.inviteRole.value" type="radio" value="panel" />
+              {{ t("access.invitePanelRole") }}</label
             >
             <label
-              ><input v-model="ctx.inviteRole.value" type="radio" value="display" /> Дополнительный
-              экран — только просмотр экрана зеркала</label
+              ><input v-model="ctx.inviteRole.value" type="radio" value="display" />
+              {{ t("access.inviteDisplayRole") }}</label
             >
             <button
               type="submit"
@@ -344,17 +402,16 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               data-testid="invite-create"
               :disabled="ctx.busyAction.value !== null"
             >
-              Открыть приглашение
+              {{ t("access.openInvite") }}
             </button>
           </form>
           <p v-if="ctx.inviteNotice.value" class="hint" role="status">
             {{ ctx.inviteNotice.value }}
           </p>
 
-          <h3>Завершить доступ остальных</h3>
+          <h3>{{ t("access.revokeOthersTitle") }}</h3>
           <p class="hint">
-            Все устройства, кроме этого, потеряют доступ; для подключения потребуется новое
-            приглашение.
+            {{ t("access.revokeOthersHint") }}
           </p>
           <button
             v-if="!ctx.showRevokeOthersConfirm.value"
@@ -364,10 +421,10 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             :disabled="ctx.busyAction.value !== null"
             @click="ctx.showRevokeOthersConfirm.value = true"
           >
-            Завершить все остальные сессии
+            {{ t("access.revokeOthers") }}
           </button>
           <div v-else class="confirm-block" role="alertdialog">
-            <p>Завершить доступ всех остальных устройств?</p>
+            <p>{{ t("access.revokeOthersConfirmQ") }}</p>
             <div class="button-row">
               <button
                 type="button"
@@ -376,7 +433,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                 :disabled="ctx.busyAction.value !== null"
                 @click="ctx.confirmRevokeOthers()"
               >
-                Да, завершить остальные
+                {{ t("access.revokeOthersYes") }}
               </button>
               <button
                 type="button"
@@ -386,7 +443,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                   ctx.focusTestId('revoke-others');
                 "
               >
-                Отмена
+                {{ t("common.cancel") }}
               </button>
             </div>
           </div>
@@ -401,12 +458,11 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             :disabled="ctx.busyAction.value !== null"
             @click="ctx.confirmLogout.value = true"
           >
-            Выйти с этого устройства
+            {{ t("access.logout") }}
           </button>
           <div v-else class="confirm-block" role="alertdialog">
             <p>
-              Выйти и удалить доступ этого устройства? Для повторного входа понадобится новое
-              приглашение владельца.
+              {{ t("access.logoutConfirmQ") }}
             </p>
             <div class="button-row">
               <button
@@ -416,7 +472,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                 :disabled="ctx.busyAction.value !== null"
                 @click="ctx.submitLogout()"
               >
-                Да, выйти
+                {{ t("access.logoutYes") }}
               </button>
               <button
                 type="button"
@@ -426,7 +482,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                   ctx.focusTestId('logout');
                 "
               >
-                Отмена
+                {{ t("common.cancel") }}
               </button>
             </div>
           </div>
@@ -434,16 +490,14 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
       </section>
 
       <section v-if="ctx.isOwner.value" class="card" data-testid="security-section">
-        <h2>Безопасность</h2>
+        <h2>{{ t("access.security") }}</h2>
         <p class="row">
-          <span>Защита доверенными устройствами:</span
-          ><span>{{ ctx.access.value?.protectionEnabled ? "Включена" : "Выключена" }}</span>
+          <span>{{ t("access.protectionLabel") }}:</span
+          ><span>{{ ctx.access.value?.protectionEnabled ? t("access.on") : t("access.off") }}</span>
         </p>
         <template v-if="ctx.access.value?.protectionEnabled">
           <p class="hint">
-            Если выключить защиту, любое устройство в локальной сети получит обычное управление
-            зеркалом без доверенного входа. Список устройств и административные действия останутся
-            только у доверенных устройств.
+            {{ t("access.protectionOffHint") }}
           </p>
           <button
             v-if="!ctx.confirmProtectionOff.value"
@@ -453,12 +507,11 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             :disabled="ctx.busyAction.value !== null"
             @click="ctx.confirmProtectionOff.value = true"
           >
-            Выключить защиту
+            {{ t("access.protectionOff") }}
           </button>
           <div v-else class="confirm-block" role="alertdialog">
             <p>
-              Выключить защиту для всех клиентов локальной сети? Гости сразу получат обычное
-              управление.
+              {{ t("access.protectionOffConfirmQ") }}
             </p>
             <div class="button-row">
               <button
@@ -468,7 +521,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                 :disabled="ctx.busyAction.value !== null"
                 @click="ctx.submitProtection(false)"
               >
-                Да, выключить защиту
+                {{ t("access.protectionOffYes") }}
               </button>
               <button
                 type="button"
@@ -478,7 +531,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                   ctx.focusTestId('protection-off');
                 "
               >
-                Отмена
+                {{ t("common.cancel") }}
               </button>
             </div>
           </div>
@@ -491,7 +544,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           :disabled="ctx.busyAction.value !== null"
           @click="ctx.submitProtection(true)"
         >
-          Включить защиту
+          {{ t("access.protectionOnBtn") }}
         </button>
       </section>
 
@@ -500,7 +553,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
         class="card"
         data-testid="transfer-section"
       >
-        <h2>Передача владения</h2>
+        <h2>{{ t("access.transfer") }}</h2>
         <template
           v-if="
             ctx.transfer.value &&
@@ -509,9 +562,13 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           "
         >
           <p>
-            Предложение действует до {{ formatDateTimeRu(ctx.transfer.value.expiresAt) }} (осталось
-            {{ formatCountdown(ctx.transferRemaining.value) }}). Адресат:
-            {{ ctx.transferToName.value }}.
+            {{
+              t("access.transferOffer", {
+                when: formatDateTimeRu(ctx.transfer.value.expiresAt, loc()),
+                time: formatCountdown(ctx.transferRemaining.value, loc()),
+                name: ctx.transferToName.value,
+              })
+            }}
           </p>
           <button
             type="button"
@@ -520,15 +577,14 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             :disabled="ctx.busyAction.value !== null"
             @click="ctx.submitCancelTransfer(ctx.transfer.value.proposalId)"
           >
-            Отменить предложение
+            {{ t("access.cancelOffer") }}
           </button>
         </template>
         <template v-else-if="ctx.isOwner.value">
           <p class="hint">
-            Выберите доверенную панель. После её принятия вы потеряете административные права и
-            станете обычной панелью.
+            {{ t("access.transferHint") }}
           </p>
-          <label for="transfer-target">Панель для передачи владения</label>
+          <label for="transfer-target">{{ t("access.transferTargetLabel") }}</label>
           <select
             id="transfer-target"
             v-model="ctx.transferTargetId.value"
@@ -547,12 +603,11 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
             :disabled="ctx.busyAction.value !== null || ctx.transferTargetId.value === ''"
             @click="ctx.confirmTransfer.value = true"
           >
-            Предложить передачу владения
+            {{ t("access.proposeTransfer") }}
           </button>
           <div v-else class="confirm-block" role="alertdialog">
             <p>
-              Передать владение выбранной панели? Вы потеряете административные права после её
-              принятия.
+              {{ t("access.transferConfirmQ") }}
             </p>
             <div class="button-row">
               <button
@@ -562,7 +617,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                 :disabled="ctx.busyAction.value !== null"
                 @click="ctx.submitProposeTransfer()"
               >
-                Да, предложить передачу
+                {{ t("access.transferYes") }}
               </button>
               <button
                 type="button"
@@ -572,7 +627,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
                   ctx.focusTestId('transfer-propose');
                 "
               >
-                Отмена
+                {{ t("common.cancel") }}
               </button>
             </div>
           </div>
@@ -585,9 +640,12 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
           "
         >
           <p role="alert">
-            Владелец «{{ ctx.transferFromName.value }}» предлагает вам владение зеркалом. После
-            принятия вы получите административное управление, а прежний владелец станет панелью.
-            Осталось времени: {{ formatCountdown(ctx.transferRemaining.value) }}.
+            {{
+              t("access.ownerOffers", {
+                from: ctx.transferFromName.value,
+                time: formatCountdown(ctx.transferRemaining.value, loc()),
+              })
+            }}
           </p>
           <div class="button-row">
             <button
@@ -597,7 +655,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               :disabled="ctx.busyAction.value !== null"
               @click="ctx.submitAcceptTransfer(ctx.transfer.value.proposalId)"
             >
-              Принять владение
+              {{ t("access.acceptOwnership") }}
             </button>
             <button
               type="button"
@@ -606,7 +664,7 @@ const canEditDevice = computed(() => ctx.isOwner.value && store.config !== null)
               :disabled="ctx.busyAction.value !== null"
               @click="ctx.submitCancelTransfer(ctx.transfer.value.proposalId)"
             >
-              Отклонить предложение
+              {{ t("access.rejectOffer") }}
             </button>
           </div>
         </template>

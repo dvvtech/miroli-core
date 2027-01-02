@@ -11,10 +11,13 @@ import {
   validInterval,
 } from "../src/lib/pageOps";
 import { randomUuid } from "../src/lib/uuid";
-import { clockPreviewText } from "../src/lib/clockPreview";
+import { clockPreviewText, resolveClockSettings } from "../src/lib/clockPreview";
+import { createApp } from "vue";
+import PageThumbnail from "../src/components/PageThumbnail.vue";
+import { createPanelI18n } from "../src/i18n";
 import { loadPanelLocale, storePanelLocale } from "../src/i18n";
 import { usePanelStore, type ConfirmedDoc } from "../src/stores/panel";
-import type { MiroliConfiguration } from "@miroli/shared";
+import type { MiroliConfiguration, PageConfiguration } from "@miroli/shared";
 
 function uuidSeq() {
   let n = 0;
@@ -180,6 +183,79 @@ describe("clock preview formatting", () => {
     );
     expect(bad.error).toBe(true);
   });
+
+  it("invalid stored enum/color values fall back to defaults safely", () => {
+    const resolved = resolveClockSettings({
+      hourFormat: "banana",
+      appearance: "weird",
+      timeColor: "url(evil)",
+      dateFormat: 42,
+    });
+    expect(resolved.hourFormat).toBe("24");
+    expect(resolved.appearance).toBe("classic");
+    expect(resolved.timeColor).toBe("#FFFFFF");
+    expect(resolved.dateFormat).toBe("long");
+  });
+});
+
+describe("PageThumbnail fidelity (F6)", () => {
+  async function mountThumb(page: PageConfiguration, config = sampleConfig()) {
+    const root = document.createElement("div");
+    document.body.append(root);
+    const app = createApp(PageThumbnail, { page, config, nowMs: Date.UTC(2027, 0, 2, 6, 41) });
+    app.use(createPanelI18n("ru"));
+    app.mount(root);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    return { app, root };
+  }
+  beforeEach(() => {
+    class FakeRO {
+      constructor(private cb: (e: Array<{ contentRect: { width: number } }>) => void) {}
+      observe() {
+        this.cb([{ contentRect: { width: 800 } }]);
+      }
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeRO);
+  });
+
+  it("missing required-orientation layout is skipped with a warning outside the mirror", async () => {
+    const cfg = sampleConfig();
+    const page = cfg.pages[0]!;
+    // Only portrait layout exists; device rotation 0 needs landscape.
+    const layout = page.widgets[0]!.layouts.landscape!;
+    page.widgets[0]!.layouts = { portrait: layout };
+    const { app, root } = await mountThumb(page, cfg);
+    expect(root.querySelector('[data-testid="thumbnail-incomplete"]')).not.toBeNull();
+    expect(root.textContent).not.toContain("09:41");
+    app.unmount();
+    root.remove();
+  });
+
+  it("future clock settingsVersion renders as unsupported, neighbours still render", async () => {
+    const cfg = sampleConfig();
+    const page = cfg.pages[0]!;
+    const good = page.widgets[0]!;
+    const future = JSON.parse(JSON.stringify(good)) as typeof good;
+    future.id = "w2";
+    future.settingsVersion = 99;
+    future.layouts.landscape = { ...good.layouts.landscape!, x: 900 };
+    page.widgets = [good, future];
+    const { app, root } = await mountThumb(page, cfg);
+    expect(root.textContent).toContain("09:41");
+    expect(root.querySelector('[data-testid="thumbnail-incomplete"]')).not.toBeNull();
+    app.unmount();
+    root.remove();
+  });
+
+  it("healthy clock page has no incomplete warning", async () => {
+    const cfg = sampleConfig();
+    const { app, root } = await mountThumb(cfg.pages[0]!, cfg);
+    expect(root.textContent).toContain("09:41");
+    expect(root.querySelector('[data-testid="thumbnail-incomplete"]')).toBeNull();
+    app.unmount();
+    root.remove();
+  });
 });
 
 describe("panel locale storage", () => {
@@ -212,6 +288,96 @@ describe("panel store save/switch semantics", () => {
   }
   const json = (body: unknown, status = 200): Response =>
     ({ ok: status >= 200 && status < 300, status, json: async () => body }) as Response;
+
+  it("a pages GET must not invalidate an independent document GET", async () => {
+    const store = usePanelStore();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = store.loadDoc(
+      async () => {
+        await gate;
+        return json(doc());
+      },
+      () => true,
+    );
+    await store.loadPages(
+      async () => json(view("p1")),
+      () => true,
+    );
+    release();
+    await pending;
+    expect(store.doc?.revision).toBe(1);
+    expect(store.currentPageId).toBe("p1");
+  });
+
+  function view(id: string) {
+    return {
+      currentPageId: id,
+      startPageId: "p1",
+      pages: ["p1", "p2", "p3"].map((key) => ({ id: key, name: key })),
+      pageRotation: { enabled: false, intervalSeconds: 30 },
+    };
+  }
+
+  it("a delayed POST cannot roll back a later page event", async () => {
+    const store = usePanelStore();
+    store.pageView = view("p1");
+    let posts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = store.switchPage(
+      async (url) => {
+        if (url.endsWith("/pages/current")) return json(view("p3"));
+        posts += 1;
+        await gate;
+        return json({ changed: true, currentPageId: "p2" });
+      },
+      "next",
+      undefined,
+      () => true,
+    );
+    store.applyPageChanged(view("p2"));
+    store.applyPageChanged(view("p3"));
+    release();
+    await pending;
+    expect(store.currentPageId).toBe("p3");
+    expect(posts).toBe(1);
+  });
+
+  it("a pre-save document GET cannot roll back the committed revision", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = store.loadDoc(
+      async () => {
+        await gate;
+        return json(doc());
+      },
+      () => true,
+    );
+    const committed = doc();
+    committed.revision = 2;
+    committed.configuration.revision = 2;
+    committed.configuration.pages[0]!.name = "Updated";
+    await store.save(
+      async () => json({ ...committed, status: "saved" }),
+      (draft) => {
+        draft.pages[0]!.name = "Updated";
+      },
+      () => true,
+    );
+    release();
+    await pending;
+    expect(store.doc?.revision).toBe(2);
+    expect(store.doc?.configuration.pages[0]!.name).toBe("Updated");
+  });
 
   it("saves with the loaded generation/revision pair and adopts the server reply", async () => {
     const store = usePanelStore();
@@ -335,5 +501,122 @@ describe("panel store save/switch semantics", () => {
     release!();
     expect(await pending).toBe(false);
     expect(store.doc).toBeNull();
+  });
+
+  it("pinned form version mismatch returns conflict without any PUT", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    let calls = 0;
+    const fetchFn = (async () => {
+      calls += 1;
+      return json({});
+    }) as never;
+    const outcome = await store.save(
+      fetchFn,
+      (d) => {
+        d.device.name = "Старая форма";
+      },
+      () => true,
+      { generationId: "g1", revision: 99 },
+    );
+    expect(outcome).toBe("conflict");
+    expect(calls).toBe(0);
+    expect(store.docStale).toBe(true);
+    expect(store.pagesStale).toBe(false);
+  });
+
+  it("distinguishes not-committed and write-blocked without repeating PUT", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    let calls = 0;
+    const nc = (async () => {
+      calls += 1;
+      return json({ code: "not-committed" }, 503);
+    }) as never;
+    expect(
+      await store.save(
+        nc,
+        () => undefined,
+        () => true,
+      ),
+    ).toBe("not-committed");
+    expect(calls).toBe(1);
+    const wb = (async () => json({ code: "write-blocked" }, 409)) as never;
+    expect(
+      await store.save(
+        wb,
+        () => undefined,
+        () => true,
+      ),
+    ).toBe("write-blocked");
+    const ro = (async () => json({ code: "revision-overflow" }, 409)) as never;
+    expect(
+      await store.save(
+        ro,
+        () => undefined,
+        () => true,
+      ),
+    ).toBe("revision-overflow");
+  });
+
+  it("page event during a save is kept and doc/pages staleness stay separate", async () => {
+    const store = usePanelStore();
+    store.doc = doc();
+    store.pageView = view("p1");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetchFn = (async (url: string) => {
+      if (url.endsWith("/api/v1/configuration")) {
+        await gate;
+        const committed = doc();
+        committed.revision = 2;
+        committed.configuration.revision = 2;
+        return json({ ...committed, status: "saved" });
+      }
+      return json(view("p2"));
+    }) as never;
+    const pending = store.save(
+      fetchFn,
+      (d) => {
+        d.pages = d.pages.filter((p) => p.id !== "p1");
+      },
+      () => true,
+    );
+    store.applyPageChanged(view("p2"));
+    store.noteConfigurationChanged("g1", 5);
+    expect(store.pagesStale).toBe(false);
+    expect(store.docStale).toBe(true);
+    release();
+    await pending;
+    expect(store.currentPageId).toBe("p2");
+    expect(store.doc?.revision).toBe(2);
+  });
+
+  it("new generation is adopted and never compared by old revision scale", async () => {
+    const store = usePanelStore();
+    store.doc = { ...doc(), revision: 42 };
+    store.noteConfigurationChanged("g2", 1);
+    expect(store.docStale).toBe(true);
+    const incoming = doc();
+    incoming.generationId = "g2";
+    incoming.revision = 1;
+    const ok = await store.loadDoc((async () => json(incoming)) as never, () => true);
+    expect(ok).toBe(true);
+    expect(store.doc?.generationId).toBe("g2");
+    expect(store.doc?.revision).toBe(1);
+    expect(store.docStale).toBe(false);
+  });
+
+  it("reverse order: POST result applied, then a later page event wins", async () => {
+    const store = usePanelStore();
+    store.pageView = view("p1");
+    const fetchFn = (async (url: string) => {
+      if (url.endsWith("/pages/next")) return json({ changed: true, currentPageId: "p2" });
+      return json(view("p2"));
+    }) as never;
+    expect(await store.switchPage(fetchFn, "next", undefined, () => true)).toBe("saved");
+    expect(store.currentPageId).toBe("p2");
+    store.applyPageChanged(view("p3"));
+    expect(store.currentPageId).toBe("p3");
   });
 });

@@ -368,6 +368,18 @@ input.switch:checked::after {
 .mirror-thumb-wrap .thumb-root {
   border-radius: 0;
 }
+.thumb-main {
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: none;
+  border-radius: 0;
+  min-height: 0;
+  text-align: left;
+}
+.thumb-main .thumb-root {
+  display: block;
+}
 .expand-btn {
   position: absolute;
   top: 8px;
