@@ -165,7 +165,7 @@ describe("startup on a new/missing data directory", () => {
       revision: number;
       pages: Array<{ widgets: Array<{ type: string }> }>;
     };
-    expect(created).toMatchObject({ schemaVersion: 1, revision: 1 });
+    expect(created).toMatchObject({ schemaVersion: 2, revision: 1 });
     // The access:init → config:init sequence yields the initial clock page.
     expect(created.pages).toHaveLength(1);
     expect(created.pages[0]?.widgets.map((w) => w.type)).toEqual(["miroli.clock"]);
@@ -191,7 +191,7 @@ describe("config:init protection", () => {
     ],
     [
       "a future primary",
-      async (dir) => void (await writeFile(paths(dir).primary, '{"schemaVersion":2}', "utf8")),
+      async (dir) => void (await writeFile(paths(dir).primary, '{"schemaVersion":99}', "utf8")),
     ],
     [
       "a foreign file",
@@ -369,7 +369,7 @@ describe("recovery failures stay available", () => {
 
   it("a future primary is not downgraded", async () => {
     const dir = await makeRoot();
-    const future = '{"schemaVersion":2,"revision":9}';
+    const future = '{"schemaVersion":99,"revision":9}';
     await writeFile(paths(dir).primary, future, "utf8");
     const { manager } = makeManager(dir);
     const app = await appWithManager(manager);
@@ -494,7 +494,7 @@ describe("warnings versus write obstacles", () => {
   it("a future backup blocks writes until fixed, then retry returns plain ready", async () => {
     const dir = await makeRoot();
     await initializedManager(dir);
-    await writeFile(paths(dir).backup, '{"schemaVersion":2,"revision":1}', "utf8");
+    await writeFile(paths(dir).backup, '{"schemaVersion":99,"revision":1}', "utf8");
     const { manager } = makeManager(dir);
     const app = await appWithManager(manager);
     expect((await getStatus(app)).json()).toMatchObject({

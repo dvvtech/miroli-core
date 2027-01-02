@@ -19,6 +19,12 @@ export interface DisplayStateService {
   getSnapshot(): DisplayState;
   subscribe(listener: (state: DisplayState) => void): () => void;
   selectPage(pageId: string): SelectPageResult;
+  /** Cyclically selects the next page in configuration order (MC-004A). */
+  nextPage(): SelectPageResult;
+  /** Cyclically selects the previous page in configuration order (MC-004A). */
+  previousPage(): SelectPageResult;
+  /** The retained current page UUID, if the service has resolved one. */
+  getCurrentPageId(): string | undefined;
   destroy(): void;
 }
 
@@ -81,6 +87,37 @@ class DisplayStateServiceImpl implements DisplayStateService {
     if (page === undefined) return "not-found";
     if (page.id === this.#currentPageId) return "unchanged";
     this.#reconcile(snapshot, page.id);
+    return "changed";
+  }
+
+  nextPage(): SelectPageResult {
+    return this.#stepPage(1);
+  }
+
+  previousPage(): SelectPageResult {
+    return this.#stepPage(-1);
+  }
+
+  getCurrentPageId(): string | undefined {
+    return this.#currentPageId;
+  }
+
+  #stepPage(direction: 1 | -1): SelectPageResult {
+    if (this.#destroyed) return "not-ready";
+    const snapshot = this.#manager.getSnapshot();
+    if (snapshot.status !== "ready") return "not-ready";
+    const pages = snapshot.configuration.pages;
+    const index = pages.findIndex((page) => page.id === this.#currentPageId);
+    if (index < 0) {
+      // Retained UUID is gone (recovery gap): the projection normally
+      // already resolved the start page; without one there is no step.
+      return "not-found";
+    }
+    const target = pages[
+      (index + direction + pages.length) % pages.length
+    ] as (typeof pages)[number];
+    if (target.id === this.#currentPageId) return "unchanged";
+    this.#reconcile(snapshot, target.id);
     return "changed";
   }
 

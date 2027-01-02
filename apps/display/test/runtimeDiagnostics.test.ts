@@ -1206,7 +1206,16 @@ describe("placement-level diagnostics (MC-003H2, D1)", () => {
   };
 
   function layout(overrides: Partial<WidgetLayout> = {}): WidgetLayout {
-    return { x: 10, y: 20, width: 440, height: 240, zIndex: 0, locked: false, ...overrides };
+    return {
+      x: 10,
+      y: 20,
+      width: 440,
+      height: 240,
+      zIndex: 0,
+      locked: false,
+      source: "user",
+      ...overrides,
+    };
   }
 
   function widget(id: string, overrides: Partial<WidgetInstance> = {}): WidgetInstance {
@@ -1227,7 +1236,13 @@ describe("placement-level diagnostics (MC-003H2, D1)", () => {
   }
 
   function page(id: string, widgets: WidgetInstance[]): PageConfiguration {
-    return { id, name: "Page", background: { color: "#112233" }, widgets };
+    return {
+      id,
+      name: "Page",
+      background: { color: "#112233" },
+      autoRotation: { enabled: true, intervalSeconds: null },
+      widgets,
+    };
   }
 
   it("excludes hidden, removed, other-page and layout-less instances; keeps the neighbour", async () => {

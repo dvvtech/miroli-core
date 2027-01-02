@@ -24,8 +24,8 @@ function widget(overrides: Partial<WidgetInstance> = {}): WidgetInstance {
     name: "SECRET_WIDGET_NAME",
     visible: true,
     layouts: {
-      landscape: { x: 10, y: 20, width: 400, height: 150, zIndex: 2, locked: true },
-      portrait: { x: 1, y: 2, width: 300, height: 100, zIndex: 0, locked: false },
+      landscape: { x: 10, y: 20, width: 400, height: 150, zIndex: 2, locked: true, source: "user" },
+      portrait: { x: 1, y: 2, width: 300, height: 100, zIndex: 0, locked: false, source: "user" },
     },
     style: {
       opacity: 0.5,
@@ -43,23 +43,50 @@ function widget(overrides: Partial<WidgetInstance> = {}): WidgetInstance {
 
 function configuration(): MiroliConfiguration {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     revision: 8,
-    device: { name: "SECRET_DEVICE", language: "ru-RU", timeZone: "Europe/Moscow" },
+    device: {
+      name: "SECRET_DEVICE",
+      language: "ru-RU",
+      timeZone: "Europe/Moscow",
+      hourFormat: "24",
+      dateFormat: "inherit",
+    },
     display: { rotation: 90 },
-    editor: { showGrid: true, snapToGrid: false, gridSize: 424242 },
+    editor: {
+      showGrid: true,
+      snapToGrid: false,
+      gridSize: 424242,
+      snapToCenter: true,
+      snapToWidgets: true,
+      showGuides: true,
+    },
+    pageRotation: { enabled: false, intervalSeconds: 30 },
     activePageId: PAGE_A,
     pages: [
       {
         id: PAGE_A,
         name: "SECRET_PAGE_A",
         background: { color: "#000000" },
+
+        autoRotation: { enabled: true, intervalSeconds: null },
+
         widgets: [
           widget(),
           widget({ id: W2, visible: false, name: "SECRET_HIDDEN" }),
           widget({
             id: W3,
-            layouts: { portrait: { x: 5, y: 6, width: 7, height: 8, zIndex: 1, locked: true } },
+            layouts: {
+              portrait: {
+                x: 5,
+                y: 6,
+                width: 7,
+                height: 8,
+                zIndex: 1,
+                locked: true,
+                source: "user",
+              },
+            },
           }),
         ],
       },
@@ -67,6 +94,9 @@ function configuration(): MiroliConfiguration {
         id: PAGE_B,
         name: "SECRET_PAGE_B",
         background: { color: "#AABBCCDD" },
+
+        autoRotation: { enabled: true, intervalSeconds: null },
+
         widgets: [widget({ id: W4, name: "SECRET_OTHER_PAGE_WIDGET" })],
       },
     ],
@@ -81,7 +111,7 @@ function readySnapshot(config: MiroliConfiguration): ReadySnapshot {
     lastLoad: {
       source: "primary",
       migrated: false,
-      schemaVersion: 1,
+      schemaVersion: 2,
       warnings: [],
       writeObstacles: [],
     },

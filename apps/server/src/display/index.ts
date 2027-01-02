@@ -9,6 +9,11 @@ export {
   type SelectPageResult,
 } from "./service.js";
 export {
+  createPageController,
+  type PageController,
+  type PageControllerOptions,
+} from "./pageController.js";
+export {
   evaluateSocketTransport,
   isLoopbackIp,
   normalizeIpAddress,

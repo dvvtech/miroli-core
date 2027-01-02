@@ -9,6 +9,7 @@ import type {
   AccessSessionResponse,
   ConfigurationActionErrorResponse,
   HealthResponse,
+  MiroliConfiguration,
 } from "@miroli/shared";
 import {
   SOCKET_EVENTS,
@@ -48,7 +49,10 @@ import packageJson from "../package.json" with { type: "json" };
 import {
   ConfigurationManager,
   ConfigurationStorage,
+  panelChangesAdminSections,
+  parseConfiguration,
   resolveDataDir,
+  validateCandidateWidgets,
 } from "./configuration/index.js";
 import { parseDevDisplayIps, parsePanelExcludedAddresses, parsePanelHostname } from "./config.js";
 import { toConfigurationStatusResponse } from "./configurationStatus.js";
@@ -59,11 +63,13 @@ import {
   createDisplayCommands,
   createDisplayDiagnosticsStore,
   createDisplayStateService,
+  createPageController,
   evaluateSocketTransport,
   resolveClientKind,
   type DisplayCommands,
   type DisplayDiagnosticsStore,
   type DisplayStateService,
+  type PageController,
 } from "./display/index.js";
 
 export interface StaticDirs {
@@ -105,6 +111,8 @@ export interface BuiltApp {
   configurationManager: ConfigurationManager;
   /** In-memory display state source for delivery (tests/internal commands). */
   displayStateService: DisplayStateService;
+  /** Single current-page / auto-rotation controller (MC-004A, internal). */
+  pageController: PageController;
   /** In-memory per-connection Display diagnostics (MC-003H3, internal only). */
   displayDiagnostics: DisplayDiagnosticsStore;
   /** Internal targeted widget restarts (MC-003H4); no network entry point. */
@@ -189,6 +197,8 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
 
   let retryInProgress = false;
   let activeRetry: Promise<void> | undefined;
+  // `pageController` is created below, after the startup load; route
+  // handlers above only run once requests are served, by then it exists.
 
   // ---------------------------------------------------------- access (I2)
   const redeemThrottle = new RedeemThrottle();
@@ -694,6 +704,209 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     },
   );
 
+  // ------------------------------------------- configuration API (MC-004A)
+  const sendApiError = (
+    reply: FastifyReply,
+    code: string,
+    status: number,
+    extra: Record<string, unknown> = {},
+  ): FastifyReply => {
+    reply.header("Cache-Control", "no-store");
+    return reply.status(status).send({ code, ...extra });
+  };
+
+  app.get(
+    "/api/v1/configuration",
+    { errorHandler: configurationError, onRequest: readGate },
+    async (request, reply) => {
+      if (!hasNoQuery(request)) return sendApiError(reply, "invalid-body", 400);
+      if (!hasAccess(request, "configuration.read")) return sendApiError(reply, "forbidden", 403);
+      const snapshot = configurationManager.getSnapshot();
+      if (snapshot.status !== "ready") return sendApiError(reply, "not-ready", 503);
+      reply.header("Cache-Control", "no-store");
+      return {
+        generationId: snapshot.version.generationId,
+        revision: snapshot.configuration.revision,
+        configuration: snapshot.configuration,
+      };
+    },
+  );
+
+  app.put(
+    "/api/v1/configuration",
+    {
+      bodyLimit: 1_048_576,
+      errorHandler: configurationError,
+      onRequest: mutationGate("configuration-save"),
+    },
+    async (request, reply) => {
+      if (
+        !hasNoQuery(request) ||
+        !isExactBody(request.body, ["generationId", "revision", "configuration"]) ||
+        typeof request.body.generationId !== "string" ||
+        request.body.generationId.trim() === "" ||
+        typeof request.body.revision !== "number" ||
+        !Number.isSafeInteger(request.body.revision) ||
+        request.body.revision < 1 ||
+        typeof request.body.configuration !== "object" ||
+        request.body.configuration === null ||
+        Array.isArray(request.body.configuration)
+      ) {
+        return sendApiError(reply, "invalid-body", 400);
+      }
+      const secret = sessionSecretOf(request);
+      if (!hasAccess(request, "configuration.write")) return sendApiError(reply, "forbidden", 403);
+      const { generationId, revision, configuration } = request.body as {
+        generationId: string;
+        revision: number;
+        configuration: unknown;
+      };
+      // Pre-validate widgets against the registry (fast, precise codes);
+      // the manager guard below re-runs every check inside its queue so
+      // a concurrent revocation or role change cannot slip a write past.
+      const parsed = parseConfiguration(configuration);
+      if (parsed.success) {
+        const now = configurationManager.getSnapshot();
+        if (now.status === "ready") {
+          const widgetIssues = validateCandidateWidgets(now.configuration, parsed.value);
+          if (widgetIssues.length > 0) {
+            return sendApiError(reply, "invalid", 422, { issues: widgetIssues });
+          }
+          const principal = accessService.authenticate(secret);
+          if (
+            principal.kind === "device" &&
+            principal.role === "panel" &&
+            panelChangesAdminSections(now.configuration, parsed.value)
+          ) {
+            return sendApiError(reply, "forbidden", 403);
+          }
+        }
+      }
+      const authorize = (current: MiroliConfiguration): boolean => {
+        const fresh = accessService.authenticate(secret);
+        if (!accessService.hasPermission(fresh, "configuration.write")) return false;
+        if (fresh.kind !== "device") return false;
+        if (
+          fresh.role === "panel" &&
+          panelChangesAdminSections(current, parsed.success ? parsed.value : ({} as never))
+        ) {
+          return false;
+        }
+        if (parsed.success && validateCandidateWidgets(current, parsed.value).length > 0) {
+          return false;
+        }
+        return true;
+      };
+      const result = await configurationManager.save({
+        expected: { generationId, revision },
+        candidate: configuration,
+        authorize,
+      });
+      reply.header("Cache-Control", "no-store");
+      switch (result.status) {
+        case "saved":
+        case "unchanged":
+          return {
+            status: result.status,
+            generationId: result.snapshot.version.generationId,
+            revision: result.snapshot.configuration.revision,
+            configuration: result.snapshot.configuration,
+          };
+        case "conflict":
+          return reply.status(409).send({
+            code: "conflict",
+            generationId: result.current.generationId,
+            revision: result.current.revision,
+          });
+        case "invalid":
+          return reply.status(422).send({ code: "invalid", issues: result.issues });
+        case "forbidden":
+          return reply.status(403).send({ code: "forbidden" });
+        case "not-ready":
+          return reply.status(503).send({ code: "not-ready" });
+        case "write-blocked":
+          return reply.status(409).send({ code: "write-blocked" });
+        case "revision-overflow":
+          return reply.status(409).send({ code: "revision-overflow" });
+        case "busy":
+          return reply.status(409).send({ code: "busy" });
+        case "not-committed":
+          return reply.status(503).send({ code: "not-committed" });
+        case "commit-uncertain":
+          return reply.status(503).send({ code: "commit-uncertain" });
+      }
+    },
+  );
+
+  // ------------------------------------------------- pages API (MC-004A)
+  const sendSwitchResult = (
+    reply: FastifyReply,
+    outcome: "changed" | "unchanged" | "not-found" | "not-ready",
+    notFoundAs404: boolean,
+  ): FastifyReply => {
+    reply.header("Cache-Control", "no-store");
+    if (outcome === "not-ready") return reply.status(503).send({ code: "not-ready" });
+    if (outcome === "not-found") {
+      return notFoundAs404
+        ? reply.status(404).send({ code: "page-not-found" })
+        : reply.status(503).send({ code: "not-ready" });
+    }
+    const view = pageController?.getView();
+    if (view === undefined) return reply.status(503).send({ code: "not-ready" });
+    return reply
+      .status(200)
+      .send({ changed: outcome === "changed", currentPageId: view.currentPageId });
+  };
+
+  app.get(
+    "/api/v1/pages/current",
+    { errorHandler: configurationError, onRequest: readGate },
+    async (request, reply) => {
+      if (!hasNoQuery(request)) return sendApiError(reply, "invalid-body", 400);
+      // Owner, trusted panel, or open-mode guest — never a display.
+      if (!hasAccess(request, "pages.switch")) return sendApiError(reply, "forbidden", 403);
+      const view = pageController?.getView();
+      if (view === undefined) return sendApiError(reply, "not-ready", 503);
+      reply.header("Cache-Control", "no-store");
+      return view;
+    },
+  );
+
+  const pageSwitchOptions = (action: string) => ({
+    errorHandler: configurationError,
+    onRequest: mutationGate(action),
+  });
+
+  app.post("/api/v1/pages/next", pageSwitchOptions("page-switch"), async (request, reply) => {
+    if (!hasNoQuery(request) || !isExactBody(request.body, []))
+      return sendApiError(reply, "invalid-body", 400);
+    if (!hasAccess(request, "pages.switch")) return sendApiError(reply, "forbidden", 403);
+    if (pageController === undefined) return sendApiError(reply, "not-ready", 503);
+    return sendSwitchResult(reply, pageController.next(), false);
+  });
+
+  app.post("/api/v1/pages/previous", pageSwitchOptions("page-switch"), async (request, reply) => {
+    if (!hasNoQuery(request) || !isExactBody(request.body, []))
+      return sendApiError(reply, "invalid-body", 400);
+    if (!hasAccess(request, "pages.switch")) return sendApiError(reply, "forbidden", 403);
+    if (pageController === undefined) return sendApiError(reply, "not-ready", 503);
+    return sendSwitchResult(reply, pageController.previous(), false);
+  });
+
+  app.post("/api/v1/pages/select", pageSwitchOptions("page-switch"), async (request, reply) => {
+    if (
+      !hasNoQuery(request) ||
+      !isExactBody(request.body, ["pageId"]) ||
+      typeof request.body.pageId !== "string" ||
+      (request.body.pageId as string).trim() === ""
+    ) {
+      return sendApiError(reply, "invalid-body", 400);
+    }
+    if (!hasAccess(request, "pages.switch")) return sendApiError(reply, "forbidden", 403);
+    if (pageController === undefined) return sendApiError(reply, "not-ready", 503);
+    return sendSwitchResult(reply, pageController.select(request.body.pageId as string), true);
+  });
+
   const retryOptions = {
     errorHandler: configurationError,
     // Check access and media type before the default Fastify JSON parser runs.
@@ -790,6 +1003,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
   // can connect. If wiring the transport below fails, its subscription
   // on the manager is released again.
   const displayStateService = createDisplayStateService(configurationManager);
+  const pageController = createPageController(configurationManager, displayStateService);
   const displayDiagnostics = createDisplayDiagnosticsStore({
     onLog: (reason) => app.log.warn({ diagnosticsReason: reason }, "display diagnostics rejected"),
   });
@@ -1055,6 +1269,57 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       );
     };
 
+    // Panel sync fan-out (MC-004A): configuration version facts go only
+    // to owner/trusted-panel sockets; the minimal page view goes to
+    // control-panel sockets including open-mode guests. Displays are
+    // never panel-event recipients. Eligibility is re-authenticated
+    // from the handshake-bound secret at every emission.
+    const canReceiveConfigurationEvents = (
+      client: Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
+    ): boolean => {
+      if (client.data.clientKind !== "control-panel") return false;
+      const engineId = sessionIds.get(client.request);
+      const principal = accessService.authenticate(
+        engineId ? sessions.get(engineId)?.secret : undefined,
+      );
+      return (
+        principal.kind === "device" &&
+        principal.deviceId === client.data.deviceId &&
+        accessService.hasPermission(principal, "configuration.read")
+      );
+    };
+    const canReceivePageEvents = (
+      client: Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>,
+    ): boolean => {
+      if (client.data.clientKind !== "control-panel") return false;
+      const engineId = sessionIds.get(client.request);
+      const principal = accessService.authenticate(
+        engineId ? sessions.get(engineId)?.secret : undefined,
+      );
+      if (principal.kind === "device") {
+        return (
+          principal.deviceId === client.data.deviceId &&
+          (principal.role === "owner" || principal.role === "panel") &&
+          accessService.hasPermission(principal, "pages.switch")
+        );
+      }
+      return accessService.getStatus().protectionEnabled === false;
+    };
+    configurationManager.subscribe((version) => {
+      for (const client of io.sockets.sockets.values()) {
+        if (canReceiveConfigurationEvents(client)) {
+          client.emit(SOCKET_EVENTS.configurationChanged, { ...version });
+        }
+      }
+    });
+    pageController?.subscribe((view) => {
+      for (const client of io.sockets.sockets.values()) {
+        if (canReceivePageEvents(client)) {
+          client.emit(SOCKET_EVENTS.pageChanged, view);
+        }
+      }
+    });
+
     // Access-change fan-out (MC-003I2): revoked devices lose their
     // sockets immediately, guest panels lose theirs when protection is
     // enabled or storage blocks, and surviving panels re-read state.
@@ -1262,6 +1527,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     accessService.destroy();
     displayCommands.destroy();
     displayDiagnostics.destroy();
+    pageController?.destroy();
     displayStateService.destroy();
     throw error;
   }
@@ -1295,6 +1561,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
       sessions.clear();
       displayCommands.destroy();
       displayDiagnostics.destroy();
+      pageController?.destroy();
       displayStateService.destroy();
       io.removeAllListeners("connection");
       // A user-triggered retry in flight is awaited, never abandoned.
@@ -1313,6 +1580,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<BuiltApp>
     version,
     configurationManager,
     displayStateService,
+    pageController: pageController as PageController,
     displayDiagnostics,
     displayCommands,
     accessService,

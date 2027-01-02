@@ -524,7 +524,16 @@ const BASE_STYLE: WidgetStyle = {
 };
 
 function layout(overrides: Partial<WidgetLayout> = {}): WidgetLayout {
-  return { x: 10, y: 20, width: 400, height: 150, zIndex: 0, locked: false, ...overrides };
+  return {
+    x: 10,
+    y: 20,
+    width: 400,
+    height: 150,
+    zIndex: 0,
+    locked: false,
+    source: "user",
+    ...overrides,
+  };
 }
 
 function clockWidget(id: string, settings: Record<string, string | boolean>): WidgetInstance {
@@ -544,7 +553,13 @@ function clockWidget(id: string, settings: Record<string, string | boolean>): Wi
 }
 
 function pageOf(widgets: WidgetInstance[]): PageConfiguration {
-  return { id: "page-1", name: "Main", background: { color: "#000000" }, widgets };
+  return {
+    id: "page-1",
+    name: "Main",
+    background: { color: "#000000" },
+    autoRotation: { enabled: true, intervalSeconds: null },
+    widgets,
+  };
 }
 
 async function flushLoaders(): Promise<void> {

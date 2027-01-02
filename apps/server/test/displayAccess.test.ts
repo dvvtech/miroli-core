@@ -420,6 +420,9 @@ describe("attachDisplayDelivery", () => {
         };
       },
       selectPage: () => "not-ready",
+      nextPage: () => "not-ready",
+      previousPage: () => "not-ready",
+      getCurrentPageId: () => undefined,
       destroy: () => undefined,
     };
     return {

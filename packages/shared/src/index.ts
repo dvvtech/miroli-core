@@ -12,6 +12,7 @@ import type {
   DisplayRestartResultMessage,
 } from "./displayRestart.js";
 import type { AccessChangedPayload, AccessRevokedPayload, AccessSetupPayload } from "./access.js";
+import type { ConfigurationChangedPayload, PageChangedPayload } from "./pages.js";
 
 export interface HealthResponse {
   status: "ok";
@@ -96,6 +97,8 @@ export const SOCKET_EVENTS = {
   accessChanged: "access:changed",
   accessRevoked: "access:revoked",
   accessSetup: "access:setup",
+  configurationChanged: "configuration:changed",
+  pageChanged: "page:changed",
 } as const;
 
 export interface ScreenTestRequestPayload {
@@ -126,6 +129,8 @@ export interface ServerToClientEvents {
   [SOCKET_EVENTS.accessChanged]: (payload: AccessChangedPayload) => void;
   [SOCKET_EVENTS.accessRevoked]: (payload: AccessRevokedPayload) => void;
   [SOCKET_EVENTS.accessSetup]: (payload: AccessSetupPayload) => void;
+  [SOCKET_EVENTS.configurationChanged]: (payload: ConfigurationChangedPayload) => void;
+  [SOCKET_EVENTS.pageChanged]: (payload: PageChangedPayload) => void;
 }
 
 export interface SocketData {
@@ -136,6 +141,7 @@ export interface SocketData {
 
 export * from "./access.js";
 export * from "./configuration.js";
+export * from "./pages.js";
 export * from "./displayDiagnostics.js";
 export * from "./displayRestart.js";
 export * from "./displayState.js";

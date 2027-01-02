@@ -120,7 +120,7 @@ it("invalidates old snapshots on failed reload and permits explicit repair", asy
 
 it("keeps future backups intact and obstacles latched until reload", async () => {
   await start();
-  await writeFile(backup, '{"schemaVersion":2}');
+  await writeFile(backup, '{"schemaVersion":99}');
   const before = await pair();
   const loaded = ready(await manager.load());
   loaded.lastLoad.writeObstacles.length = 0;
@@ -155,7 +155,15 @@ it("serializes edits, captures input before waiting and isolates all outputs", a
   const unsubscribe = manager.subscribe(events);
   const request = edit(initial);
   const page = request.candidate.pages[0]!;
-  const layout = { x: 1, y: 2, width: 100, height: 90, zIndex: 0, locked: false };
+  const layout = {
+    x: 1,
+    y: 2,
+    width: 100,
+    height: 90,
+    zIndex: 0,
+    locked: false,
+    source: "user" as const,
+  };
   const settings = { ["__proto__"]: { list: [1, 2] }, extra: true };
   page.widgets.push({
     id: randomUUID(),
@@ -234,7 +242,7 @@ it("validates before writing, compares normalized documents and rejects stale no
   const expected = s.version,
     c = s.configuration;
   for (const candidate of [
-    { ...c, schemaVersion: 2 },
+    { ...c, schemaVersion: 99 },
     { ...c, revision: 2 },
     { ...c, revision: JSON.parse("1e400") },
     {
@@ -432,7 +440,9 @@ it("matches the published candidate when JSON writes a negative zero as zero", a
     name: "W",
     visible: true,
     style: { ...DEFAULT_WIDGET_STYLE, rotation: -0 },
-    layouts: { portrait: { x: -0, y: 1, width: 100, height: 100, zIndex: -0, locked: false } },
+    layouts: {
+      portrait: { x: -0, y: 1, width: 100, height: 100, zIndex: -0, locked: false, source: "user" },
+    },
     settings: { samples: [-0] },
   });
   const replace = storage.replace.bind(storage);

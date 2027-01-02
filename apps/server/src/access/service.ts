@@ -39,6 +39,9 @@ export type AccessInviteRole = "owner" | "panel" | "display";
 
 export type AccessPermission =
   | "ordinary.manage"
+  | "configuration.read"
+  | "configuration.write"
+  | "pages.switch"
   | "devices.list"
   | "devices.rename"
   | "devices.revoke"
@@ -353,7 +356,12 @@ export class AccessService {
   hasPermission(principal: AccessPrincipal, permission: AccessPermission): boolean {
     if (this.#destroyed || this.#blocked || this.#document === null) return false;
     if (principal.kind === "unknown") {
-      return this.#document.protectionEnabled === false && permission === "ordinary.manage";
+      // Open-mode guest (MC-004A, T5): ordinary management and page
+      // switching only — never the configuration document itself.
+      return (
+        this.#document.protectionEnabled === false &&
+        (permission === "ordinary.manage" || permission === "pages.switch")
+      );
     }
     if (!this.#issued.has(principal)) return false;
     const current = this.#document.devices.find((d) => d.id === principal.deviceId);
@@ -368,6 +376,9 @@ export class AccessService {
       case "panel":
         return (
           permission === "ordinary.manage" ||
+          permission === "configuration.read" ||
+          permission === "configuration.write" ||
+          permission === "pages.switch" ||
           permission === "devices.list" ||
           permission === "devices.rename" ||
           permission === "device.logoutOwn" ||

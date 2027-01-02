@@ -1,12 +1,19 @@
 import {
   CONFIGURATION_SCHEMA_VERSION,
+  type DeviceDateFormat,
   type DisplayRotation,
+  type HourFormat,
   type JsonValue,
   type LayoutOrientation,
   type MiroliConfiguration,
+  type MiroliConfigurationV1,
+  type PageAutoRotationConfiguration,
   type PageConfiguration,
+  type PageRotationConfiguration,
   type WidgetInstance,
+  type WidgetInstanceV1,
   type WidgetLayout,
+  type WidgetLayoutV1,
   type WidgetStyle,
 } from "@miroli/shared";
 import type { ConfigurationValidationIssue } from "./errors.js";
@@ -14,6 +21,27 @@ import type { ConfigurationValidationIssue } from "./errors.js";
 export type ParseConfigurationResult =
   | { success: true; value: MiroliConfiguration }
   | { success: false; issues: ConfigurationValidationIssue[] };
+
+export type ParseConfigurationV1Result =
+  | { success: true; value: MiroliConfigurationV1 }
+  | { success: false; issues: ConfigurationValidationIssue[] };
+
+type ParseVersionResult =
+  | { success: true; value: MiroliConfiguration | MiroliConfigurationV1 }
+  | { success: false; issues: ConfigurationValidationIssue[] };
+
+export const MIN_ROTATION_INTERVAL_SECONDS = 5;
+export const MAX_ROTATION_INTERVAL_SECONDS = 86_400;
+
+const HOUR_FORMATS: readonly HourFormat[] = ["12", "24"];
+const DATE_FORMATS: readonly DeviceDateFormat[] = [
+  "inherit",
+  "long",
+  "short",
+  "dot",
+  "dash",
+  "slash",
+];
 
 /** Style defaults from the canonical v1 example; applied only to omitted style fields. */
 export const DEFAULT_WIDGET_STYLE: WidgetStyle = {
@@ -140,6 +168,65 @@ function asPositiveSafeInt(value: unknown, path: string, issues: Issues): number
     return undefined;
   }
   return value;
+}
+
+function asRotationInterval(value: unknown, path: string, issues: Issues): number | undefined {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    issue(issues, "invalid_value", path, "Expected a whole number of seconds");
+    return undefined;
+  }
+  if (value < MIN_ROTATION_INTERVAL_SECONDS || value > MAX_ROTATION_INTERVAL_SECONDS) {
+    issue(
+      issues,
+      "invalid_value",
+      path,
+      `Interval must be between ${MIN_ROTATION_INTERVAL_SECONDS} and ${MAX_ROTATION_INTERVAL_SECONDS} seconds`,
+    );
+    return undefined;
+  }
+  return value;
+}
+
+function parsePageRotation(
+  value: unknown,
+  path: string,
+  issues: Issues,
+): PageRotationConfiguration | undefined {
+  const obj = asRecord(value, path, issues);
+  if (!obj) return undefined;
+  const fields = ["enabled", "intervalSeconds"];
+  checkKeys(obj, fields, fields, path, issues);
+  const enabled = hasOwn(obj, "enabled")
+    ? asBoolean(obj.enabled, childPath(path, "enabled"), issues)
+    : undefined;
+  const intervalSeconds = hasOwn(obj, "intervalSeconds")
+    ? asRotationInterval(obj.intervalSeconds, childPath(path, "intervalSeconds"), issues)
+    : undefined;
+  if (enabled === undefined || intervalSeconds === undefined) return undefined;
+  return { enabled, intervalSeconds };
+}
+
+function parsePageAutoRotation(
+  value: unknown,
+  path: string,
+  issues: Issues,
+): PageAutoRotationConfiguration | undefined {
+  const obj = asRecord(value, path, issues);
+  if (!obj) return undefined;
+  const fields = ["enabled", "intervalSeconds"];
+  checkKeys(obj, fields, fields, path, issues);
+  const enabled = hasOwn(obj, "enabled")
+    ? asBoolean(obj.enabled, childPath(path, "enabled"), issues)
+    : undefined;
+  let intervalSeconds: number | null | undefined;
+  if (hasOwn(obj, "intervalSeconds")) {
+    intervalSeconds =
+      obj.intervalSeconds === null
+        ? null
+        : asRotationInterval(obj.intervalSeconds, childPath(path, "intervalSeconds"), issues);
+  }
+  if (enabled === undefined || intervalSeconds === undefined) return undefined;
+  return { enabled, intervalSeconds };
 }
 
 function isValidColor(value: string): boolean {
@@ -307,10 +394,18 @@ function parseStyle(value: unknown, path: string, issues: Issues): WidgetStyle |
   return style;
 }
 
-function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout | undefined {
+function parseLayout(
+  value: unknown,
+  path: string,
+  issues: Issues,
+  version: 1 | 2,
+): (WidgetLayout | WidgetLayoutV1) | undefined {
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
-  const fields = ["x", "y", "width", "height", "zIndex", "locked"];
+  const fields =
+    version === 2
+      ? ["x", "y", "width", "height", "zIndex", "locked", "source"]
+      : ["x", "y", "width", "height", "zIndex", "locked"];
   checkKeys(obj, fields, fields, path, issues);
 
   const x = hasOwn(obj, "x") ? asFiniteNumber(obj.x, childPath(path, "x"), issues) : undefined;
@@ -348,24 +443,38 @@ function parseLayout(value: unknown, path: string, issues: Issues): WidgetLayout
     ? asBoolean(obj.locked, childPath(path, "locked"), issues)
     : undefined;
 
+  let source: WidgetLayout["source"] | undefined;
+  if (version === 2 && hasOwn(obj, "source")) {
+    const raw = obj.source;
+    if (raw === "user" || raw === "auto") source = raw;
+    else issue(issues, "invalid_value", childPath(path, "source"), 'Expected "user" or "auto"');
+  }
+
   if (
     x === undefined ||
     y === undefined ||
     width === undefined ||
     height === undefined ||
     zIndex === undefined ||
-    locked === undefined
+    locked === undefined ||
+    (version === 2 && source === undefined)
   ) {
     return undefined;
   }
-  return { x, y, width, height, zIndex, locked };
+  return version === 2
+    ? { x, y, width, height, zIndex, locked, source: source as WidgetLayout["source"] }
+    : { x, y, width, height, zIndex, locked };
 }
 
 function parseLayouts(
   value: unknown,
   path: string,
   issues: Issues,
-): MiroliConfiguration["pages"][number]["widgets"][number]["layouts"] | undefined {
+  version: 1 | 2,
+):
+  | MiroliConfiguration["pages"][number]["widgets"][number]["layouts"]
+  | WidgetInstanceV1["layouts"]
+  | undefined {
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
   checkKeys(obj, ORIENTATIONS, [], path, issues);
@@ -374,14 +483,14 @@ function parseLayouts(
     issue(issues, "invalid_value", path, "Layouts must contain portrait, landscape, or both");
     return undefined;
   }
-  const layouts: WidgetInstance["layouts"] = {};
+  const layouts: Record<string, WidgetLayout | WidgetLayoutV1> = {};
   let ok = true;
   for (const orientation of present) {
-    const layout = parseLayout(obj[orientation], childPath(path, orientation), issues);
+    const layout = parseLayout(obj[orientation], childPath(path, orientation), issues, version);
     if (layout === undefined) ok = false;
     else layouts[orientation] = layout;
   }
-  return ok ? layouts : undefined;
+  return ok ? (layouts as WidgetInstance["layouts"]) : undefined;
 }
 
 interface WidgetParseContext {
@@ -393,7 +502,8 @@ function parseWidget(
   path: string,
   issues: Issues,
   ctx: WidgetParseContext,
-): WidgetInstance | undefined {
+  version: 1 | 2,
+): WidgetInstance | WidgetInstanceV1 | undefined {
   const obj = asRecord(value, path, issues);
   if (!obj) return undefined;
   const fields = [
@@ -441,7 +551,7 @@ function parseWidget(
     ? asBoolean(obj.visible, childPath(path, "visible"), issues)
     : undefined;
   const layouts = hasOwn(obj, "layouts")
-    ? parseLayouts(obj.layouts, childPath(path, "layouts"), issues)
+    ? parseLayouts(obj.layouts, childPath(path, "layouts"), issues, version)
     : undefined;
   const style = hasOwn(obj, "style")
     ? parseStyle(obj.style, childPath(path, "style"), issues)
@@ -468,17 +578,18 @@ function parseWidget(
   ) {
     return undefined;
   }
-  return { id, type, settingsVersion, name, visible, layouts, style, settings };
+  return { id, type, settingsVersion, name, visible, layouts, style, settings } as
+    WidgetInstance | WidgetInstanceV1;
 }
 
 /**
- * Validates an unknown value as configuration schema v1: strict Core fields
- * (unknown rejected, no coercion), defaults only for omitted widget style
- * fields, arbitrary JSON settings preserved opaquely (deep-copied). The
- * input is never mutated. A future integer schemaVersion yields a single
- * `unsupported_schema_version` issue before any v1 structural checks.
+ * Validates an unknown value as configuration schema v1 or v2: strict Core
+ * fields (unknown rejected, no coercion), defaults only for omitted widget
+ * style fields, arbitrary JSON settings preserved opaquely (deep-copied).
+ * The input is never mutated. A future integer schemaVersion yields a
+ * single `unsupported_schema_version` issue before structural checks.
  */
-export function parseConfiguration(input: unknown): ParseConfigurationResult {
+function parseConfigurationVersion(input: unknown, version: 1 | 2): ParseVersionResult {
   const issues: Issues = [];
   if (!isPlainObject(input)) {
     return {
@@ -502,7 +613,11 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
     };
   }
   const schemaVersion = input.schemaVersion;
-  if (typeof schemaVersion === "number" && Number.isInteger(schemaVersion) && schemaVersion > 1) {
+  if (
+    typeof schemaVersion === "number" &&
+    Number.isInteger(schemaVersion) &&
+    schemaVersion > CONFIGURATION_SCHEMA_VERSION
+  ) {
     return {
       success: false,
       issues: [
@@ -514,45 +629,47 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
       ],
     };
   }
-  if (schemaVersion !== CONFIGURATION_SCHEMA_VERSION) {
+  if (schemaVersion !== version) {
     return {
       success: false,
       issues: [
         {
           code: "invalid_value",
           path: "schemaVersion",
-          message: `Expected integer schemaVersion ${CONFIGURATION_SCHEMA_VERSION}`,
+          message: `Expected integer schemaVersion ${version}`,
         },
       ],
     };
   }
 
-  const topFields = [
-    "schemaVersion",
-    "revision",
-    "device",
-    "display",
-    "editor",
-    "activePageId",
-    "pages",
-  ];
+  const topFields =
+    version === 2
+      ? [
+          "schemaVersion",
+          "revision",
+          "device",
+          "display",
+          "editor",
+          "pageRotation",
+          "activePageId",
+          "pages",
+        ]
+      : ["schemaVersion", "revision", "device", "display", "editor", "activePageId", "pages"];
   checkKeys(input, topFields, topFields, "$", issues);
 
   const revision = hasOwn(input, "revision")
     ? asPositiveSafeInt(input.revision, "revision", issues)
     : undefined;
 
-  let device: MiroliConfiguration["device"] | undefined;
+  let device: MiroliConfiguration["device"] | MiroliConfigurationV1["device"] | undefined;
   if (hasOwn(input, "device")) {
     const obj = asRecord(input.device, "device", issues);
     if (obj) {
-      checkKeys(
-        obj,
-        ["name", "language", "timeZone"],
-        ["name", "language", "timeZone"],
-        "device",
-        issues,
-      );
+      const deviceFields =
+        version === 2
+          ? ["name", "language", "timeZone", "hourFormat", "dateFormat"]
+          : ["name", "language", "timeZone"];
+      checkKeys(obj, deviceFields, deviceFields, "device", issues);
       const name = hasOwn(obj, "name")
         ? asNonBlankString(obj.name, "device.name", issues)
         : undefined;
@@ -578,8 +695,38 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
             );
         }
       }
+      let hourFormat: HourFormat | undefined;
+      let dateFormat: DeviceDateFormat | undefined;
+      if (version === 2) {
+        if (hasOwn(obj, "hourFormat")) {
+          const raw = obj.hourFormat;
+          if (typeof raw === "string" && (HOUR_FORMATS as readonly string[]).includes(raw)) {
+            hourFormat = raw as HourFormat;
+          } else {
+            issue(issues, "invalid_value", "device.hourFormat", 'Expected "12" or "24"');
+          }
+        }
+        if (hasOwn(obj, "dateFormat")) {
+          const raw = obj.dateFormat;
+          if (typeof raw === "string" && (DATE_FORMATS as readonly string[]).includes(raw)) {
+            dateFormat = raw as DeviceDateFormat;
+          } else {
+            issue(
+              issues,
+              "invalid_value",
+              "device.dateFormat",
+              'Expected "inherit", "long", "short", "dot", "dash" or "slash"',
+            );
+          }
+        }
+      }
       if (name !== undefined && language !== undefined && timeZone !== undefined) {
-        device = { name, language, timeZone };
+        device =
+          version === 2
+            ? hourFormat !== undefined && dateFormat !== undefined
+              ? { name, language, timeZone, hourFormat, dateFormat }
+              : undefined
+            : { name, language, timeZone };
       }
     }
   }
@@ -600,17 +747,15 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
     }
   }
 
-  let editor: MiroliConfiguration["editor"] | undefined;
+  let editor: MiroliConfiguration["editor"] | MiroliConfigurationV1["editor"] | undefined;
   if (hasOwn(input, "editor")) {
     const obj = asRecord(input.editor, "editor", issues);
     if (obj) {
-      checkKeys(
-        obj,
-        ["showGrid", "snapToGrid", "gridSize"],
-        ["showGrid", "snapToGrid", "gridSize"],
-        "editor",
-        issues,
-      );
+      const editorFields =
+        version === 2
+          ? ["showGrid", "snapToGrid", "gridSize", "snapToCenter", "snapToWidgets", "showGuides"]
+          : ["showGrid", "snapToGrid", "gridSize"];
+      checkKeys(obj, editorFields, editorFields, "editor", issues);
       const showGrid = hasOwn(obj, "showGrid")
         ? asBoolean(obj.showGrid, "editor.showGrid", issues)
         : undefined;
@@ -625,17 +770,39 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
           else gridSize = raw;
         }
       }
+      const snapToCenter =
+        version === 2 && hasOwn(obj, "snapToCenter")
+          ? asBoolean(obj.snapToCenter, "editor.snapToCenter", issues)
+          : undefined;
+      const snapToWidgets =
+        version === 2 && hasOwn(obj, "snapToWidgets")
+          ? asBoolean(obj.snapToWidgets, "editor.snapToWidgets", issues)
+          : undefined;
+      const showGuides =
+        version === 2 && hasOwn(obj, "showGuides")
+          ? asBoolean(obj.showGuides, "editor.showGuides", issues)
+          : undefined;
       if (showGrid !== undefined && snapToGrid !== undefined && gridSize !== undefined) {
-        editor = { showGrid, snapToGrid, gridSize };
+        editor =
+          version === 2
+            ? snapToCenter !== undefined && snapToWidgets !== undefined && showGuides !== undefined
+              ? { showGrid, snapToGrid, gridSize, snapToCenter, snapToWidgets, showGuides }
+              : undefined
+            : { showGrid, snapToGrid, gridSize };
       }
     }
+  }
+
+  let pageRotation: PageRotationConfiguration | undefined;
+  if (version === 2 && hasOwn(input, "pageRotation")) {
+    pageRotation = parsePageRotation(input.pageRotation, "pageRotation", issues);
   }
 
   const activePageId = hasOwn(input, "activePageId")
     ? normalizeUuid(asString(input.activePageId, "activePageId", issues))
     : undefined;
 
-  let pages: PageConfiguration[] | undefined;
+  let pages: Array<PageConfiguration | MiroliConfigurationV1["pages"][number]> | undefined;
   const pageIds = new Set<string>();
   if (hasOwn(input, "pages")) {
     if (!Array.isArray(input.pages)) {
@@ -645,7 +812,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
       pages = [];
     } else {
       const widgetCtx: WidgetParseContext = { seenWidgetIds: new Set() };
-      const parsedPages: PageConfiguration[] = [];
+      const parsedPages: Array<PageConfiguration | MiroliConfigurationV1["pages"][number]> = [];
       let ok = true;
       for (let pageIndex = 0; pageIndex < input.pages.length; pageIndex++) {
         const pagePath = `pages[${pageIndex}]`;
@@ -660,8 +827,20 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
           ok = false;
           continue;
         }
-        const fields = ["id", "name", "background", "widgets"];
+        const fields =
+          version === 2
+            ? ["id", "name", "background", "autoRotation", "widgets"]
+            : ["id", "name", "background", "widgets"];
         checkKeys(obj, fields, fields, pagePath, issues);
+
+        let autoRotation: PageAutoRotationConfiguration | undefined;
+        if (version === 2 && hasOwn(obj, "autoRotation")) {
+          autoRotation = parsePageAutoRotation(
+            obj.autoRotation,
+            `${pagePath}.autoRotation`,
+            issues,
+          );
+        }
 
         let id: string | undefined;
         if (hasOwn(obj, "id")) {
@@ -693,7 +872,7 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
           }
         }
 
-        let widgets: WidgetInstance[] | undefined;
+        let widgets: Array<WidgetInstance | WidgetInstanceV1> | undefined;
         if (hasOwn(obj, "widgets")) {
           if (!Array.isArray(obj.widgets)) {
             issue(issues, "invalid_type", `${pagePath}.widgets`, "Expected an array");
@@ -711,18 +890,40 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
                 ok = false;
                 continue;
               }
-              const widget = parseWidget(obj.widgets[widgetIndex], widgetPath, issues, widgetCtx);
+              const widget = parseWidget(
+                obj.widgets[widgetIndex],
+                widgetPath,
+                issues,
+                widgetCtx,
+                version,
+              );
               if (widget === undefined) ok = false;
               else widgets.push(widget);
             }
           }
         }
 
-        if (id === undefined || name === undefined || !background || !widgets) {
+        if (
+          id === undefined ||
+          name === undefined ||
+          !background ||
+          !widgets ||
+          (version === 2 && autoRotation === undefined)
+        ) {
           ok = false;
           continue;
         }
-        parsedPages.push({ id, name, background, widgets });
+        parsedPages.push(
+          version === 2
+            ? {
+                id,
+                name,
+                background,
+                autoRotation: autoRotation as PageAutoRotationConfiguration,
+                widgets: widgets as WidgetInstance[],
+              }
+            : { id, name, background, widgets: widgets as WidgetInstanceV1[] },
+        );
       }
       pages = parsedPages;
       if (!ok) pages = undefined;
@@ -749,7 +950,8 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
     rotation === undefined ||
     !editor ||
     activePageId === undefined ||
-    !pages
+    !pages ||
+    (version === 2 && pageRotation === undefined)
   ) {
     if (issues.length === 0) {
       issue(issues, "invalid_value", "$", "Configuration is invalid");
@@ -759,14 +961,38 @@ export function parseConfiguration(input: unknown): ParseConfigurationResult {
 
   return {
     success: true,
-    value: {
-      schemaVersion: CONFIGURATION_SCHEMA_VERSION,
-      revision,
-      device,
-      display: { rotation },
-      editor,
-      activePageId,
-      pages,
-    },
+    value:
+      version === 2
+        ? {
+            schemaVersion: CONFIGURATION_SCHEMA_VERSION,
+            revision,
+            device: device as MiroliConfiguration["device"],
+            display: { rotation },
+            editor: editor as MiroliConfiguration["editor"],
+            pageRotation: pageRotation as PageRotationConfiguration,
+            activePageId,
+            pages: pages as PageConfiguration[],
+          }
+        : {
+            schemaVersion: 1,
+            revision,
+            device: device as MiroliConfigurationV1["device"],
+            display: { rotation },
+            editor: editor as MiroliConfigurationV1["editor"],
+            activePageId,
+            pages: pages as MiroliConfigurationV1["pages"],
+          },
   };
+}
+
+/** Validates a document against the current (v2) production schema. */
+export function parseConfiguration(input: unknown): ParseConfigurationResult {
+  const result = parseConfigurationVersion(input, 2);
+  return result.success ? { success: true, value: result.value as MiroliConfiguration } : result;
+}
+
+/** Validates a legacy v1 document; used only by the v1→v2 migration. */
+export function parseConfigurationV1(input: unknown): ParseConfigurationV1Result {
+  const result = parseConfigurationVersion(input, 1);
+  return result.success ? { success: true, value: result.value as MiroliConfigurationV1 } : result;
 }

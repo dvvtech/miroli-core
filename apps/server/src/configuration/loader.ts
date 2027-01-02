@@ -1,7 +1,8 @@
 import { CONFIGURATION_SCHEMA_VERSION, type MiroliConfiguration } from "@miroli/shared";
 import { createDefaultConfiguration as createDefaultConfigurationImpl } from "./createDefault.js";
 import type { ConfigurationValidationIssue } from "./errors.js";
-import { parseConfiguration } from "./parse.js";
+import { migrateConfigurationV1toV2 } from "./migrate.js";
+import { parseConfiguration, parseConfigurationV1 } from "./parse.js";
 import type {
   ConfigurationFileRole,
   ConfigurationPublishResult,
@@ -22,9 +23,9 @@ import type {
  * `loadConfiguration` on the same storage instance after the cause is
  * fixed; every call re-reads the disk state from scratch.
  *
- * Production supports schema v1 only. Older schemas are reached solely
- * through injected validators/steps (used by tests with synthetic
- * schemas); there is no v0/v2 format in production code.
+ * Production supports schema v2 and migrates v1 → v2 automatically
+ * (MC-004A); other older schemas are reached solely through injected
+ * validators/steps (used by tests with synthetic schemas).
  */
 
 export type ConfigurationLoadSource = "primary" | "initialization" | "recovery";
@@ -129,14 +130,14 @@ export interface LoadConfigurationOptions {
    * startup passes this is MC-002E's job.
    */
   allowInitialization?: boolean | undefined;
-  /** Factory for the initial configuration; defaults to the v1 factory. */
+  /** Factory for the initial configuration; defaults to the v2 factory. */
   createDefaultConfiguration?: (() => unknown) | undefined;
-  /** Target schema version; defaults to the production v1. */
+  /** Target schema version; defaults to the production v2. */
   targetSchemaVersion?: number | undefined;
   /**
    * Per-version validators, used unchanged for every schema check
-   * (source, intermediate and final). Defaults to the v1 validator at
-   * version 1 only.
+   * (source, intermediate and final). Defaults to the v1 and v2
+   * production validators.
    */
   validators?: Readonly<Record<number, ConfigurationSchemaValidator>> | undefined;
   /** Sequential steps: step N turns a validated vN document into vN+1. */
@@ -442,9 +443,10 @@ export async function loadConfiguration<T = MiroliConfiguration>(
 ): Promise<ConfigurationLoadResult<T>> {
   const targetSchemaVersion = options.targetSchemaVersion ?? CONFIGURATION_SCHEMA_VERSION;
   const validators: Readonly<Record<number, ConfigurationSchemaValidator>> = options.validators ?? {
+    1: parseConfigurationV1,
     [CONFIGURATION_SCHEMA_VERSION]: parseConfiguration,
   };
-  const steps = options.migrations;
+  const steps = options.migrations ?? { 1: migrateConfigurationV1toV2 };
 
   const inspection = await storage.inspectDataDirectory();
   const entries = inspection.status === "ok" ? inspection.entries : [];

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIGURATION_SCHEMA_VERSION, type MiroliConfiguration } from "@miroli/shared";
 import type { ConfigurationValidationIssue } from "./errors.js";
-import { parseConfiguration } from "./parse.js";
+import { parseConfiguration, parseConfigurationV1 } from "./parse.js";
 
 export const PRIMARY_FILE_NAME = "miroli.json";
 export const BACKUP_FILE_NAME = "miroli.json.bak";
@@ -960,8 +960,18 @@ export class ConfigurationStorage {
    * the restore before the primary is touched.
    */
   async #archiveCorruptedPrimary(bytes: Uint8Array): Promise<void> {
+    return this.#archiveBytes(bytes, "miroli.corrupted");
+  }
+
+  /**
+   * Durably archives exact bytes under a fresh exclusive name before a
+   * publication that would otherwise destroy the only copy (MC-004A:
+   * the pre-migration v1 document, kept for a release rollback long
+   * after `.bak` has been overwritten by later saves).
+   */
+  async #archiveBytes(bytes: Uint8Array, prefix: string): Promise<void> {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const archivePath = join(this.#directory, `miroli.corrupted.${stamp}.${randomUUID()}.json`);
+    const archivePath = join(this.#directory, `${prefix}.${stamp}.${randomUUID()}.json`);
     let handle: StorageFileHandle;
     try {
       handle = await this.#fs.open(archivePath, "wx", 0o600);
@@ -1073,6 +1083,14 @@ export class ConfigurationStorage {
           validators,
         );
       }
+      if (
+        migratedCandidateBytes !== undefined &&
+        backupState.kind === "older" &&
+        backupState.version === 1 &&
+        targetSchemaVersion === 2
+      ) {
+        await this.#archiveBytes(backupBytes, "miroli.pre-v2-migration");
+      }
       if (expectedPrimaryBytes !== null) {
         await this.#archiveCorruptedPrimary(expectedPrimaryBytes);
       }
@@ -1159,6 +1177,14 @@ export class ConfigurationStorage {
       const backup = await this.#readRaw("backup");
       const blocked = blockedBackupFailure(backup, targetSchemaVersion);
       if (blocked) throw blocked;
+
+      // MC-004A release-rollback safety: before the first v1 → v2
+      // publication, durably archive the exact v1 bytes under a name
+      // later saves never overwrite. A failure here aborts the
+      // migration before anything else is touched.
+      if (primaryState.version === 1 && targetSchemaVersion === 2) {
+        await this.#archiveBytes(expectedPrimaryBytes, "miroli.pre-v2-migration");
+      }
 
       const newTemp = await this.#writeTemp("primary", candidateBytes);
       const backupTemp = await this.#writeTemp("backup", expectedPrimaryBytes);
@@ -1306,7 +1332,15 @@ const defaultCandidateValidator: ConfigurationCandidateValidator = (input) => {
     : { success: false, issues: result.issues };
 };
 
+const defaultCandidateValidatorV1: ConfigurationCandidateValidator = (input) => {
+  const result = parseConfigurationV1(input);
+  return result.success
+    ? { success: true, value: result.value }
+    : { success: false, issues: result.issues };
+};
+
 const defaultValidatorSet: Readonly<Record<number, ConfigurationCandidateValidator>> = {
+  1: defaultCandidateValidatorV1,
   [CONFIGURATION_SCHEMA_VERSION]: defaultCandidateValidator,
 };
 

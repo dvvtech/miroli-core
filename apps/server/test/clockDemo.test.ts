@@ -60,16 +60,22 @@ function effective(config: MiroliConfiguration, widgetId: string) {
 }
 
 describe("clock demo configuration (MC-003G7)", () => {
-  it("is a valid v1 document with three pages, 1/3/4 real clock instances and stable UUIDs", async () => {
+  it("is a valid v2 document with three pages, 1/3/4 real clock instances and stable UUIDs", async () => {
     const { text, config } = await readDemo();
     // JSON round-trip stays valid and structurally identical.
     const roundTrip = parseConfiguration(JSON.parse(JSON.stringify(config)) as unknown);
     expect(roundTrip.success).toBe(true);
     expect(roundTrip.success && roundTrip.value).toEqual(config);
 
-    expect(config.schemaVersion).toBe(1);
+    expect(config.schemaVersion).toBe(2);
     expect(config.revision).toBe(1);
-    expect(config.device).toEqual({ name: "Miroli", language: "ru-RU", timeZone: "Europe/Moscow" });
+    expect(config.device).toEqual({
+      name: "Miroli",
+      language: "ru-RU",
+      timeZone: "Europe/Moscow",
+      hourFormat: "24",
+      dateFormat: "inherit",
+    });
     expect(config.display.rotation).toBe(0);
     expect(config.pages.map((p) => p.name)).toEqual([
       "Основная",

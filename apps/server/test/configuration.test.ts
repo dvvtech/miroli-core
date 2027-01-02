@@ -18,17 +18,34 @@ const SECOND_WIDGET_ID = "550e8400-e29b-41d4-a716-446655440001";
 const SECOND_PAGE_ID = "b294288c-e4fc-4473-96aa-38086abd2245";
 
 const canonical: MiroliConfiguration = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   revision: 1,
-  device: { name: "Miroli", language: "ru", timeZone: "Europe/Moscow" },
+  device: {
+    name: "Miroli",
+    language: "ru",
+    timeZone: "Europe/Moscow",
+    hourFormat: "24",
+    dateFormat: "inherit",
+  },
   display: { rotation: 90 },
-  editor: { showGrid: true, snapToGrid: true, gridSize: 30 },
+  editor: {
+    showGrid: true,
+    snapToGrid: true,
+    gridSize: 30,
+    snapToCenter: true,
+    snapToWidgets: true,
+    showGuides: true,
+  },
+  pageRotation: { enabled: false, intervalSeconds: 30 },
   activePageId: PAGE_ID,
   pages: [
     {
       id: PAGE_ID,
       name: "Главная",
       background: { color: "#000000" },
+
+      autoRotation: { enabled: true, intervalSeconds: null },
+
       widgets: [
         {
           id: WIDGET_ID,
@@ -37,7 +54,15 @@ const canonical: MiroliConfiguration = {
           name: "Московское время",
           visible: true,
           layouts: {
-            portrait: { x: 60, y: 90, width: 480, height: 180, zIndex: 0, locked: false },
+            portrait: {
+              x: 60,
+              y: 90,
+              width: 480,
+              height: 180,
+              zIndex: 0,
+              locked: false,
+              source: "user",
+            },
           },
           style: {
             opacity: 1,
@@ -103,11 +128,25 @@ describe("createDefaultConfiguration", () => {
     expect(a.activePageId).toBe(a.pages[0]?.id);
     expect(b.activePageId).toBe(b.pages[0]?.id);
     expect(a).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: 2,
       revision: 1,
-      device: { name: "Miroli", language: "ru", timeZone: "UTC" },
+      device: {
+        name: "Miroli",
+        language: "ru",
+        timeZone: "UTC",
+        hourFormat: "24",
+        dateFormat: "inherit",
+      },
       display: { rotation: 0 },
-      editor: { showGrid: true, snapToGrid: true, gridSize: 30 },
+      editor: {
+        showGrid: true,
+        snapToGrid: true,
+        gridSize: 30,
+        snapToCenter: true,
+        snapToWidgets: true,
+        showGuides: true,
+      },
+      pageRotation: { enabled: false, intervalSeconds: 30 },
       pages: [{ name: "Главная", background: { color: "#000000" } }],
     });
     // The generator is consumed page first, then the initial clock widget.
@@ -145,8 +184,24 @@ describe("createDefaultConfiguration", () => {
     });
     expect(widget.id).not.toBe(page.id);
     expect(widget.layouts).toEqual({
-      landscape: { x: 600, y: 405, width: 720, height: 270, zIndex: 0, locked: false },
-      portrait: { x: 180, y: 825, width: 720, height: 270, zIndex: 0, locked: false },
+      landscape: {
+        x: 600,
+        y: 405,
+        width: 720,
+        height: 270,
+        zIndex: 0,
+        locked: false,
+        source: "user",
+      },
+      portrait: {
+        x: 180,
+        y: 825,
+        width: 720,
+        height: 270,
+        zIndex: 0,
+        locked: false,
+        source: "user",
+      },
     });
     // Centred on the 1920×1080 landscape and 1080×1920 portrait canvases, fully inside them.
     const land = widget.layouts.landscape!;
@@ -181,7 +236,7 @@ describe("createDefaultConfiguration", () => {
       showDate: true,
       showWeekday: true,
       showSeconds: false,
-      blinkSeparator: false,
+      blinkSeparator: true,
     });
     const resolved = resolveSettings(record!.settings, widget.settings);
     expect(resolved.success).toBe(true);
@@ -244,7 +299,7 @@ describe("canonical example", () => {
 
 describe("schema version gate", () => {
   it("future version yields a single unsupported-version issue before structure checks", () => {
-    const issues = issuesOf({ schemaVersion: 2, garbage: true, pages: "nope" });
+    const issues = issuesOf({ schemaVersion: 99, garbage: true, pages: "nope" });
     expect(issues).toHaveLength(1);
     expect(issues[0]).toMatchObject({ code: "unsupported_schema_version", path: "schemaVersion" });
   });
@@ -307,6 +362,9 @@ describe("pages and references", () => {
           id: SECOND_PAGE_ID,
           name: "Вторая",
           background: { color: "#000000" },
+
+          autoRotation: { enabled: true, intervalSeconds: null },
+
           widgets: [structuredClone(firstWidget(doc))],
         });
       }),
@@ -323,6 +381,9 @@ describe("pages and references", () => {
           id: SECOND_PAGE_ID,
           name: "Вторая",
           background: { color: "#000000" },
+
+          autoRotation: { enabled: true, intervalSeconds: null },
+
           widgets: [second],
         });
       }),
@@ -340,6 +401,7 @@ describe("layouts", () => {
       height: 50,
       zIndex: 3,
       locked: true,
+      source: "user",
     };
     expect(
       valueOf(
@@ -378,6 +440,7 @@ describe("layouts", () => {
           height: 180,
           zIndex: 0,
           locked: false,
+          source: "user",
         };
         const overlapping = structuredClone(widget);
         overlapping.id = SECOND_WIDGET_ID;
@@ -590,7 +653,13 @@ describe("strictness: unknown fields, coercion, names, timezone", () => {
         doc.device.timeZone = "UTC";
       }),
     );
-    expect(value.device).toEqual({ name: "Miroli", language: "en-US", timeZone: "UTC" });
+    expect(value.device).toEqual({
+      name: "Miroli",
+      language: "en-US",
+      timeZone: "UTC",
+      hourFormat: "24",
+      dateFormat: "inherit",
+    });
   });
 
   it("rejects non-positive revision/settingsVersion and non-positive gridSize", () => {

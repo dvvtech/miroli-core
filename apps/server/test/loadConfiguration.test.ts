@@ -78,7 +78,9 @@ function specialConfig(): { value: MiroliConfiguration; bytes: Uint8Array } {
     settingsVersion: 42,
     name: "Виджет",
     visible: false,
-    layouts: { landscape: { x: 1.5, y: 2, width: 300, height: 100, zIndex: 1, locked: true } },
+    layouts: {
+      landscape: { x: 1.5, y: 2, width: 300, height: 100, zIndex: 1, locked: true, source: "user" },
+    },
     style: {
       opacity: 0.5,
       backgroundColor: "#11223344",
@@ -241,7 +243,7 @@ describe("ready from a valid primary, without any writes", () => {
       status: "ready",
       source: "primary",
       migrated: false,
-      schemaVersion: 1,
+      schemaVersion: 2,
       warnings: [],
       writeObstacles: [],
     });
@@ -373,7 +375,7 @@ describe("recovery from a valid backup", () => {
         status: "ready",
         source: "recovery",
         migrated: false,
-        schemaVersion: 1,
+        schemaVersion: 2,
       });
       if (result.status === "ready") expect(result.configuration.revision).toBe(5);
 
@@ -450,7 +452,7 @@ describe("recovery from a valid backup", () => {
 
   it("future primary + valid backup: Recovery Mode, no fallback, nothing written", async () => {
     const dir = await makeDir();
-    const future = Buffer.from(JSON.stringify({ schemaVersion: 2, any: "future" }), "utf8");
+    const future = Buffer.from(JSON.stringify({ schemaVersion: 99, any: "future" }), "utf8");
     const backupBytes = Buffer.from(`${JSON.stringify(config(1), null, 2)}\n`, "utf8");
     await writeFile(join(dir, PRIMARY_FILE_NAME), future);
     await writeFile(join(dir, BACKUP_FILE_NAME), backupBytes);
@@ -1400,7 +1402,7 @@ function v1ValidatorThrowingForRevision(
   badRevision: number,
 ): Record<number, ConfigurationSchemaValidator> {
   return {
-    1: (input: unknown) => {
+    2: (input: unknown) => {
       const revision = (input as { revision?: unknown }).revision;
       if (revision === badRevision) throw new Error("validator-secret-boom");
       const parsed = parseConfiguration(input);
@@ -1496,7 +1498,7 @@ describe("MC-002C-R1 F1: validator exceptions are not damage", () => {
     const primaryBefore = await bytes(join(dir, PRIMARY_FILE_NAME));
     const backupBefore = await bytes(join(dir, BACKUP_FILE_NAME));
     const validators: Record<number, ConfigurationSchemaValidator> = {
-      1: (input: unknown) => {
+      2: (input: unknown) => {
         if ((input as { revision?: unknown }).revision === 2) return { success: false };
         const parsed = parseConfiguration(input);
         return parsed.success
@@ -1523,7 +1525,9 @@ function docWithOverflowScore(revision: number): Uint8Array {
     settingsVersion: 1,
     name: "Часы",
     visible: true,
-    layouts: { portrait: { x: 0, y: 0, width: 100, height: 50, zIndex: 0, locked: false } },
+    layouts: {
+      portrait: { x: 0, y: 0, width: 100, height: 50, zIndex: 0, locked: false, source: "user" },
+    },
     style: {
       opacity: 1,
       backgroundColor: "transparent",

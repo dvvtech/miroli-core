@@ -31,7 +31,16 @@ const STYLE: WidgetStyle = {
 };
 
 function layout(overrides: Partial<WidgetLayout> = {}): WidgetLayout {
-  return { x: 10, y: 20, width: 440, height: 240, zIndex: 0, locked: false, ...overrides };
+  return {
+    x: 10,
+    y: 20,
+    width: 440,
+    height: 240,
+    zIndex: 0,
+    locked: false,
+    source: "user",
+    ...overrides,
+  };
 }
 
 let seq = 0;
@@ -51,7 +60,13 @@ function widget(overrides: Partial<WidgetInstance> = {}): WidgetInstance {
 }
 
 function page(id: string, widgets: WidgetInstance[]): PageConfiguration {
-  return { id, name: id, background: { color: "#000000" }, widgets };
+  return {
+    id,
+    name: id,
+    background: { color: "#000000" },
+    autoRotation: { enabled: true, intervalSeconds: null },
+    widgets,
+  };
 }
 
 async function flush(): Promise<void> {

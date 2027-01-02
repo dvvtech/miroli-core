@@ -50,8 +50,20 @@ async function startBackend(): Promise<{ address: string; port: number }> {
   config.revision = 8;
   config.activePageId = PAGE_A;
   config.pages = [
-    { id: PAGE_A, name: "A", background: { color: "#000000" }, widgets: [] },
-    { id: PAGE_B, name: "B", background: { color: "#111111" }, widgets: [] },
+    {
+      id: PAGE_A,
+      name: "A",
+      background: { color: "#000000" },
+      autoRotation: { enabled: true, intervalSeconds: null },
+      widgets: [],
+    },
+    {
+      id: PAGE_B,
+      name: "B",
+      background: { color: "#111111" },
+      autoRotation: { enabled: true, intervalSeconds: null },
+      widgets: [],
+    },
   ];
   await writeFile(join(dir, PRIMARY_FILE_NAME), JSON.stringify(config));
   ownerSecret = await prepareOwnerAccess(dir);

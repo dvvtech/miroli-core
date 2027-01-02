@@ -21,12 +21,14 @@ function systemTimeZone(): string {
 }
 
 /**
- * Builds a fresh initial configuration (schema/revision 1, one active
+ * Builds a fresh initial configuration (schema v2 / revision 1, one active
  * "Главная" page holding a single visible `miroli.clock` widget centred on
  * the 1920×1080 / 1080×1920 reference canvases, using the device language
  * and time zone). The clock is created only here, at first initialization
  * of a new mirror; existing configurations — including empty pages and
- * pages whose clock was deleted — are never touched by this factory.
+ * pages whose clock was deleted — are never touched by this factory. New
+ * clocks blink the separator by default (`blinkSeparator: true`); migrated
+ * existing clocks keep their previously stored behaviour.
  * The clock settings below pin the fields that define the initial
  * appearance; the remaining schema fields are resolved to their defaults
  * by the widget at runtime.
@@ -50,15 +52,26 @@ export function createDefaultConfiguration(
       name: "Miroli",
       language: "ru",
       timeZone: options.timeZone ?? systemTimeZone(),
+      hourFormat: "24",
+      dateFormat: "inherit",
     },
     display: { rotation: 0 },
-    editor: { showGrid: true, snapToGrid: true, gridSize: 30 },
+    editor: {
+      showGrid: true,
+      snapToGrid: true,
+      gridSize: 30,
+      snapToCenter: true,
+      snapToWidgets: true,
+      showGuides: true,
+    },
+    pageRotation: { enabled: false, intervalSeconds: 30 },
     activePageId: pageId,
     pages: [
       {
         id: pageId,
         name: "Главная",
         background: { color: "#000000" },
+        autoRotation: { enabled: true, intervalSeconds: null },
         widgets: [
           {
             id: widgetId,
@@ -67,8 +80,24 @@ export function createDefaultConfiguration(
             name: "Часы",
             visible: true,
             layouts: {
-              landscape: { x: 600, y: 405, width: 720, height: 270, zIndex: 0, locked: false },
-              portrait: { x: 180, y: 825, width: 720, height: 270, zIndex: 0, locked: false },
+              landscape: {
+                x: 600,
+                y: 405,
+                width: 720,
+                height: 270,
+                zIndex: 0,
+                locked: false,
+                source: "user",
+              },
+              portrait: {
+                x: 180,
+                y: 825,
+                width: 720,
+                height: 270,
+                zIndex: 0,
+                locked: false,
+                source: "user",
+              },
             },
             style: { ...DEFAULT_WIDGET_STYLE },
             settings: {
@@ -82,7 +111,7 @@ export function createDefaultConfiguration(
               showDate: true,
               showWeekday: true,
               showSeconds: false,
-              blinkSeparator: false,
+              blinkSeparator: true,
             },
           },
         ],

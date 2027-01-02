@@ -121,7 +121,10 @@ export function buildManifest(root: string, sha: string, version: string): Relea
       .digest("hex");
     files[path] = hash;
   }
-  return { sha: assertReleaseSha(sha), version, supportedSchemaVersions: [1], files };
+  // v1 data is accepted because this release migrates it to v2 on first
+  // startup (archiving the exact v1 bytes); a rollback to a v1-only
+  // release refuses data already at v2 before any switch (MC-004A).
+  return { sha: assertReleaseSha(sha), version, supportedSchemaVersions: [1, 2], files };
 }
 
 export function verifyRelease(

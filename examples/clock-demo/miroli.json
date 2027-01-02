@@ -1,10 +1,12 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "revision": 1,
   "device": {
     "name": "Miroli",
     "language": "ru-RU",
-    "timeZone": "Europe/Moscow"
+    "timeZone": "Europe/Moscow",
+    "hourFormat": "24",
+    "dateFormat": "inherit"
   },
   "display": {
     "rotation": 0
@@ -12,7 +14,10 @@
   "editor": {
     "showGrid": true,
     "snapToGrid": true,
-    "gridSize": 30
+    "gridSize": 30,
+    "snapToCenter": true,
+    "snapToWidgets": true,
+    "showGuides": true
   },
   "activePageId": "10000000-0000-4000-8000-000000000001",
   "pages": [
@@ -36,7 +41,8 @@
               "width": 720,
               "height": 270,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 180,
@@ -44,7 +50,8 @@
               "width": 720,
               "height": 270,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -71,7 +78,11 @@
             "blinkSeparator": false
           }
         }
-      ]
+      ],
+      "autoRotation": {
+        "enabled": true,
+        "intervalSeconds": null
+      }
     },
     {
       "id": "10000000-0000-4000-8000-000000000002",
@@ -93,7 +104,8 @@
               "width": 500,
               "height": 250,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 240,
@@ -101,7 +113,8 @@
               "width": 600,
               "height": 230,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -142,7 +155,8 @@
               "width": 500,
               "height": 250,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 240,
@@ -150,7 +164,8 @@
               "width": 600,
               "height": 230,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -191,7 +206,8 @@
               "width": 500,
               "height": 250,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 240,
@@ -199,7 +215,8 @@
               "width": 600,
               "height": 230,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -227,7 +244,11 @@
             "blinkSeparator": false
           }
         }
-      ]
+      ],
+      "autoRotation": {
+        "enabled": true,
+        "intervalSeconds": null
+      }
     },
     {
       "id": "10000000-0000-4000-8000-000000000003",
@@ -249,7 +270,8 @@
               "width": 800,
               "height": 330,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 160,
@@ -257,7 +279,8 @@
               "width": 760,
               "height": 310,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -297,7 +320,8 @@
               "width": 800,
               "height": 330,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 160,
@@ -305,7 +329,8 @@
               "width": 760,
               "height": 310,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -345,7 +370,8 @@
               "width": 800,
               "height": 330,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 160,
@@ -353,7 +379,8 @@
               "width": 760,
               "height": 310,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -393,7 +420,8 @@
               "width": 800,
               "height": 330,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             },
             "portrait": {
               "x": 160,
@@ -401,7 +429,8 @@
               "width": 760,
               "height": 310,
               "zIndex": 0,
-              "locked": false
+              "locked": false,
+              "source": "user"
             }
           },
           "style": {
@@ -428,7 +457,15 @@
             "blinkSeparator": false
           }
         }
-      ]
+      ],
+      "autoRotation": {
+        "enabled": true,
+        "intervalSeconds": null
+      }
     }
-  ]
+  ],
+  "pageRotation": {
+    "enabled": false,
+    "intervalSeconds": 30
+  }
 }

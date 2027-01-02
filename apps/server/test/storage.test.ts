@@ -279,7 +279,7 @@ describe("reads", () => {
     expect(invalid.status).toBe("invalid");
     if (invalid.status === "invalid") expect(invalid.issues[0]?.path).toBe("revision");
 
-    await writeFile(primaryPath, JSON.stringify({ schemaVersion: 2, any: "future" }), "utf8");
+    await writeFile(primaryPath, JSON.stringify({ schemaVersion: 99, any: "future" }), "utf8");
     const future = await storage.readPrimary();
     expect(future.status).toBe("unsupported-version");
     if (future.status === "unsupported-version") {
@@ -399,7 +399,17 @@ describe("replace sequences", () => {
       settingsVersion: 42,
       name: "Виджет",
       visible: false,
-      layouts: { landscape: { x: 1.5, y: 2, width: 300, height: 100, zIndex: 1, locked: true } },
+      layouts: {
+        landscape: {
+          x: 1.5,
+          y: 2,
+          width: 300,
+          height: 100,
+          zIndex: 1,
+          locked: true,
+          source: "user",
+        },
+      },
       style: {
         opacity: 0.5,
         backgroundColor: "#11223344",
@@ -474,7 +484,7 @@ describe("replace sequences", () => {
     expect(await readFile(join(dir, PRIMARY_FILE_NAME))).toEqual(damaged);
     expect(await readFile(join(dir, BACKUP_FILE_NAME))).toEqual(backupBefore);
 
-    const future = Buffer.from(JSON.stringify({ schemaVersion: 2 }), "utf8");
+    const future = Buffer.from(JSON.stringify({ schemaVersion: 99 }), "utf8");
     await writeFile(join(dir, PRIMARY_FILE_NAME), future);
     const result = await storage.replace(config(3));
     expect(result).toMatchObject({ status: "not-committed", stage: "validate", role: "primary" });

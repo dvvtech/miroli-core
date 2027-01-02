@@ -18,11 +18,17 @@ export {
   type ConfigurationWriteObstacleCode,
   type LoadConfigurationOptions,
 } from "./loader.js";
+export { migrateConfigurationV1toV2 } from "./migrate.js";
+export { panelChangesAdminSections, validateCandidateWidgets } from "./apiValidation.js";
 export {
   DEFAULT_WIDGET_STYLE,
   MAX_SETTINGS_DEPTH,
+  MAX_ROTATION_INTERVAL_SECONDS,
+  MIN_ROTATION_INTERVAL_SECONDS,
   parseConfiguration,
+  parseConfigurationV1,
   type ParseConfigurationResult,
+  type ParseConfigurationV1Result,
 } from "./parse.js";
 export {
   BACKUP_FILE_NAME,

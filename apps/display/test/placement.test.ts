@@ -63,7 +63,16 @@ const BASE_STYLE: WidgetStyle = {
 };
 
 function layout(overrides: Partial<WidgetLayout> = {}): WidgetLayout {
-  return { x: 10, y: 20, width: 440, height: 240, zIndex: 0, locked: false, ...overrides };
+  return {
+    x: 10,
+    y: 20,
+    width: 440,
+    height: 240,
+    zIndex: 0,
+    locked: false,
+    source: "user",
+    ...overrides,
+  };
 }
 
 let seq = 0;
@@ -83,7 +92,13 @@ function widget(overrides: Partial<WidgetInstance> = {}): WidgetInstance {
 }
 
 function page(widgets: WidgetInstance[], color = "#112233"): PageConfiguration {
-  return { id: "page-1", name: "Main", background: { color }, widgets };
+  return {
+    id: "page-1",
+    name: "Main",
+    background: { color },
+    autoRotation: { enabled: true, intervalSeconds: null },
+    widgets,
+  };
 }
 
 async function flush(): Promise<void> {

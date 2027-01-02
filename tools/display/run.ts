@@ -1190,8 +1190,17 @@ async function main(): Promise<number> {
             height: 300,
             zIndex: 0,
             locked: false,
+            source: "user",
           };
-          w.layouts.portrait = { x: 60, y: 300, width: 560, height: 300, zIndex: 0, locked: false };
+          w.layouts.portrait = {
+            x: 60,
+            y: 300,
+            width: 560,
+            height: 300,
+            zIndex: 0,
+            locked: false,
+            source: "user",
+          };
           w.style = {
             ...w.style,
             opacity: 0.5,
@@ -1289,6 +1298,7 @@ async function main(): Promise<number> {
             height: 250,
             zIndex: 0,
             locked: false,
+            source: "user",
           };
           c.pages[1]!.widgets.push(src);
         });
@@ -1394,6 +1404,7 @@ async function main(): Promise<number> {
           id: emptyId,
           name: "Пустая",
           background: { color: "#112233" },
+          autoRotation: { enabled: true, intervalSeconds: null },
           widgets: [],
         });
       });

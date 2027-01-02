@@ -22,6 +22,14 @@ export interface ConfigurationVersion {
 export interface SaveRequest {
   expected: ConfigurationVersion;
   candidate: unknown;
+  /**
+   * Optional synchronous authorization re-check, invoked inside the
+   * manager queue with the still-current configuration immediately
+   * before the write (MC-004A). Returning false rejects the save as
+   * `forbidden` without touching storage; this closes the race between
+   * a transport-level permission check and a concurrent revocation.
+   */
+  authorize?: ((current: MiroliConfiguration) => boolean) | undefined;
 }
 export interface ReadySnapshot {
   status: "ready";
@@ -50,12 +58,18 @@ export type SaveResult =
   | { status: "saved" | "unchanged"; snapshot: ReadySnapshot }
   | { status: "conflict"; current: ConfigurationVersion }
   | Invalid
-  | { status: "not-ready" | "write-blocked" | "revision-overflow" | "busy" }
+  | { status: "not-ready" | "write-blocked" | "revision-overflow" | "busy" | "forbidden" }
   | ({ status: "not-committed" } & Failure<"not-committed">)
   | { status: "commit-uncertain"; diagnostic: Uncertainty };
 
 type Prepared =
-  { status: "valid"; expected: ConfigurationVersion; candidate: MiroliConfiguration } | Invalid;
+  | {
+      status: "valid";
+      expected: ConfigurationVersion;
+      candidate: MiroliConfiguration;
+      authorize?: ((current: MiroliConfiguration) => boolean) | undefined;
+    }
+  | Invalid;
 function prepare(request: SaveRequest): Prepared {
   try {
     const expected = request.expected;
@@ -81,7 +95,13 @@ function prepare(request: SaveRequest): Prepared {
       };
     if (parsed.value.revision !== revision)
       return { status: "invalid", issues: [{ code: "invalid_value", path: "revision" }] };
-    return { status: "valid", expected: { generationId, revision }, candidate: parsed.value };
+    const authorize = request.authorize;
+    return {
+      status: "valid",
+      expected: { generationId, revision },
+      candidate: parsed.value,
+      ...(typeof authorize === "function" ? { authorize } : {}),
+    };
   } catch {
     return { status: "invalid", issues: [{ code: "invalid_value", path: "$" }] };
   }
@@ -219,6 +239,15 @@ export class ConfigurationManager {
     if (isDeepStrictEqual(input.candidate, state.configuration))
       return { status: "unchanged", snapshot: structuredClone(state) };
     if (revision === Number.MAX_SAFE_INTEGER) return { status: "revision-overflow" };
+    if (input.authorize !== undefined) {
+      let allowed: boolean;
+      try {
+        allowed = input.authorize(structuredClone(state.configuration)) === true;
+      } catch {
+        allowed = false;
+      }
+      if (!allowed) return { status: "forbidden" };
+    }
     const next = { ...input.candidate, revision: revision + 1 };
     let written: ConfigurationWriteResult;
     try {

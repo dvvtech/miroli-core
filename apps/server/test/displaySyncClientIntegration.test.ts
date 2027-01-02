@@ -43,6 +43,9 @@ function pageA(): PageConfiguration {
     id: PAGE_A,
     name: "Page A",
     background: { color: "#000000" },
+
+    autoRotation: { enabled: true, intervalSeconds: null },
+
     widgets: [
       {
         id: WIDGET,
@@ -50,7 +53,17 @@ function pageA(): PageConfiguration {
         settingsVersion: 1,
         name: "Clock",
         visible: true,
-        layouts: { landscape: { x: 0, y: 0, width: 400, height: 150, zIndex: 0, locked: false } },
+        layouts: {
+          landscape: {
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 150,
+            zIndex: 0,
+            locked: false,
+            source: "user",
+          },
+        },
         style: { ...DEFAULT_WIDGET_STYLE },
         settings: { showSeconds: true },
       },
@@ -59,7 +72,13 @@ function pageA(): PageConfiguration {
 }
 
 function pageB(): PageConfiguration {
-  return { id: PAGE_B, name: "Page B", background: { color: "#111111" }, widgets: [] };
+  return {
+    id: PAGE_B,
+    name: "Page B",
+    background: { color: "#111111" },
+    autoRotation: { enabled: true, intervalSeconds: null },
+    widgets: [],
+  };
 }
 
 function baseConfig(revision = 8): MiroliConfiguration {
