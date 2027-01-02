@@ -856,79 +856,67 @@ describe("MC-004A-R1 F2: revocation while a save waits or writes", () => {
     expect(response.status, response.text).toBe(200);
   }
 
-  async function settleQueue(): Promise<void> {
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  // Signal only after the actual manager has enqueued the next HTTP save.
+  function observeNextSave() {
+    const manager = built!.configurationManager;
+    const save = manager.save.bind(manager);
+    let signal: () => void = () => undefined;
+    const queued = new Promise<void>((resolve) => {
+      signal = resolve;
+    });
+    let outcome: ReturnType<typeof save> | undefined;
+    manager.save = (request) => {
+      manager.save = save;
+      outcome = save(request);
+      signal();
+      return outcome;
+    };
+    return { queued, result: () => outcome };
   }
 
-  it("queued unchanged/changed saves of a revoked panel return 403 without version or document and write nothing", async () => {
-    const { release, entered } = await startGatedApp();
-    const panel = await enrolPanelOrDisplay("panel");
-    const panelRead = await getConfiguration(panel.secret);
-    const unchangedDoc = structuredClone(panelRead.body.configuration) as MiroliConfiguration;
-    const changedDoc = structuredClone(panelRead.body.configuration) as MiroliConfiguration;
-    changedDoc.pages[0]!.name = "Must not persist";
-
-    const ownerPut = putConfiguration(ownerSecret, (doc) => {
-      doc.device.name = "Owner first";
+  for (const scenario of ["unchanged", "changed", "stale"] as const) {
+    it(`rejects a revoked panel's queued ${scenario} save before disclosing data`, async () => {
+      const { release, entered } = await startGatedApp();
+      const panel = await enrolPanelOrDisplay("panel");
+      const read = await getConfiguration(panel.secret);
+      const doc = structuredClone(read.body.configuration) as MiroliConfiguration;
+      const ownerPut = putConfiguration(ownerSecret, (ownerDoc) => {
+        ownerDoc.device.name = "Owner first";
+      });
+      await entered;
+      // Match the exact post-commit snapshot except in the stale case.
+      if (scenario !== "stale") {
+        doc.device.name = "Owner first";
+        doc.revision += 1;
+      }
+      if (scenario === "changed") doc.pages[0]!.name = "Must not persist";
+      const observer = observeNextSave();
+      const panelPut = call("PUT", "/api/v1/configuration", {
+        secret: panel.secret,
+        action: "configuration-save",
+        body: {
+          generationId: read.body.generationId,
+          revision: doc.revision,
+          configuration: doc,
+        },
+      });
+      try {
+        await observer.queued;
+        await revoke(panel.deviceId);
+      } finally {
+        release();
+      }
+      const owner = await ownerPut;
+      expect(owner.status).toBe(200);
+      const result = await panelPut;
+      expect(await observer.result()).toEqual({ status: "forbidden" });
+      expect(result.status).toBe(403);
+      expect(result.body).toEqual({ code: "forbidden" });
+      const after = await getConfiguration(ownerSecret);
+      expect(after.body.configuration).toEqual(owner.body.configuration);
+      expect(after.body.revision).toBe(2);
     });
-    await entered;
-    const panelUnchanged = call("PUT", "/api/v1/configuration", {
-      secret: panel.secret,
-      action: "configuration-save",
-      body: {
-        generationId: panelRead.body.generationId,
-        revision: panelRead.body.revision,
-        configuration: unchangedDoc,
-      },
-    });
-    await settleQueue();
-    await revoke(panel.deviceId);
-    release();
-
-    expect((await ownerPut).status).toBe(200);
-    const unchangedResult = await panelUnchanged;
-    expect(unchangedResult.status).toBe(403);
-    expect(unchangedResult.body).toEqual({ code: "forbidden" });
-
-    const revived = await enrolPanelOrDisplay("panel");
-    void revived;
-    const after = (await getConfiguration(ownerSecret)).body.configuration as MiroliConfiguration;
-    expect(after.device.name).toBe("Owner first");
-    expect(after.pages[0]!.name).not.toBe("Must not persist");
-    expect(after.revision).toBe(2);
-  });
-
-  it("queued stale save of a revoked panel gets 403, never the current version", async () => {
-    const { release, entered } = await startGatedApp();
-    const panel = await enrolPanelOrDisplay("panel");
-    const panelRead = await getConfiguration(panel.secret);
-    const staleDoc = structuredClone(panelRead.body.configuration) as MiroliConfiguration;
-    staleDoc.pages[0]!.name = "Stale and revoked";
-
-    const ownerPut = putConfiguration(ownerSecret, (doc) => {
-      doc.device.name = "Owner first";
-    });
-    await entered;
-    const panelPut = call("PUT", "/api/v1/configuration", {
-      secret: panel.secret,
-      action: "configuration-save",
-      body: {
-        generationId: panelRead.body.generationId,
-        revision: panelRead.body.revision,
-        configuration: staleDoc,
-      },
-    });
-    await settleQueue();
-    await revoke(panel.deviceId);
-    release();
-
-    expect((await ownerPut).status).toBe(200);
-    const result = await panelPut;
-    expect(result.status).toBe(403);
-    expect(result.body).toEqual({ code: "forbidden" });
-    expect(result.text).not.toContain("generationId");
-    expect(result.text).not.toContain("Must not");
-  });
+  }
 
   it("revocation while the panel write itself is in flight: committed, but no protected data returned", async () => {
     const { release, entered } = await startGatedApp();
@@ -938,8 +926,11 @@ describe("MC-004A-R1 F2: revocation while a save waits or writes", () => {
       doc.pages[0]!.name = "Accepted before revoke";
     });
     await entered;
-    await revoke(panel.deviceId);
-    release();
+    try {
+      await revoke(panel.deviceId);
+    } finally {
+      release();
+    }
 
     const result = await panelPut;
     expect(result.status).toBe(403);
@@ -967,6 +958,7 @@ describe("MC-004A-R1 F2: revocation while a save waits or writes", () => {
     queuedDoc.device.name = "First owner edit";
     queuedDoc.device.language = "en-US";
     queuedDoc.revision = 2;
+    const observer = observeNextSave();
     const queuedPut = call("PUT", "/api/v1/configuration", {
       secret: ownerSecret,
       action: "configuration-save",
@@ -976,21 +968,23 @@ describe("MC-004A-R1 F2: revocation while a save waits or writes", () => {
         configuration: queuedDoc,
       },
     });
-    await settleQueue();
+    try {
+      await observer.queued;
 
-    const propose = await call("POST", "/api/v1/access/ownership/propose", {
-      secret: ownerSecret,
-      body: { targetDeviceId: panel.deviceId },
-    });
-    expect(propose.status, propose.text).toBe(200);
-    const proposalId = (propose.body.ownershipTransfer as { proposalId: string }).proposalId;
-    const accept = await call("POST", "/api/v1/access/ownership/accept", {
-      secret: panel.secret,
-      body: { proposalId },
-    });
-    expect(accept.status, accept.text).toBe(200);
-
-    release();
+      const propose = await call("POST", "/api/v1/access/ownership/propose", {
+        secret: ownerSecret,
+        body: { targetDeviceId: panel.deviceId },
+      });
+      expect(propose.status, propose.text).toBe(200);
+      const proposalId = (propose.body.ownershipTransfer as { proposalId: string }).proposalId;
+      const accept = await call("POST", "/api/v1/access/ownership/accept", {
+        secret: panel.secret,
+        body: { proposalId },
+      });
+      expect(accept.status, accept.text).toBe(200);
+    } finally {
+      release();
+    }
     expect((await firstPut).status).toBe(200);
     const queued = await queuedPut;
     expect(queued.status).toBe(403);
